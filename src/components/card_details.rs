@@ -1065,7 +1065,7 @@ pub fn CardDetailsContent(
                             div {
                                 // without any code tag, no empty code column
                                 class: if products.read().iter().any(|p| p.1) { "product-list" } else { "product-list no-codes" },
-                                for (code , show_code , name , title , date , url) in products
+                                for (code, show_code, name, title, date, url) in products
                                     .read()
                                     .iter()
                                     .take(if *show_all_products.read() { usize::MAX } else { PRODUCTS_SHOWN })
@@ -1116,7 +1116,7 @@ pub fn CardDetailsContent(
                                 }
                             }
                             div { class: "product-list",
-                                for (tag , source) in distribution.read().clone() {
+                                for (tag, source) in distribution.read().clone() {
                                     span {
                                         span { class: "tag", "{tag}" }
                                     }

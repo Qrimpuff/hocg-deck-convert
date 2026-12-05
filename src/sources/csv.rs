@@ -1617,7 +1617,13 @@ pub fn Import(
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     }
-    impl TrackEvent for EventData {}
+    impl TrackEvent for EventData {
+        // the counts change with each edit of the text, so they stay out of the throttle key
+        fn key(&self, event_name: &str) -> String {
+            let data_str = serde_json::to_string(&(&self.format, &self.error)).unwrap_or_default();
+            format!("{event_name}:{data_str}")
+        }
+    }
 
     let mut text = use_persisted(Some("import.csv.csv".into()), String::new);
     let mut file_name = use_signal(String::new);
