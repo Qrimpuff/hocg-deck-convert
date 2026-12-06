@@ -3,11 +3,11 @@ use std::{error::Error, ops::Not};
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::DeckType;
 use crate::sources::DeckOrPile;
+use crate::{CardLanguage, DeckType};
 
 use super::deck_file::{DeckFileExport, DeckFileImport};
-use super::{CardsDatabase, CommonCard, CommonDeck, MergeCommonCards};
+use super::{CardsDatabase, CommonCard, CommonDeck, DeckLike, MergeCommonCards};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OshiCard(String, u32);
@@ -58,7 +58,8 @@ impl DeckCard {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Deck {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // always exported: holoDelta reads `deckName` without checking that it exists.
+    // Optional on import, so files without it still load.
     deck_name: Option<String>,
     oshi: OshiCard,
     deck: Vec<DeckCard>,
@@ -84,7 +85,8 @@ impl Deck {
 
     pub fn from_common_deck(deck: CommonDeck, db: &CardsDatabase) -> Option<Self> {
         Some(Deck {
-            deck_name: deck.name,
+            // holoDelta is in English
+            deck_name: Some(deck.required_deck_name(CardLanguage::English, db)),
             oshi: OshiCard::from_common_card(deck.oshi?, db),
             deck: DeckCard::build_custom_deck(deck.main_deck, db),
             cheer_deck: DeckCard::build_custom_deck(deck.cheer_deck, db),
@@ -134,5 +136,50 @@ pub fn Export(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 "https://holodelta.azurewebsites.net/game/index.html?imported_deck=".to_string(),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_db() -> CardsDatabase {
+        serde_json::from_str(include_str!("testdata/csv_cards.json")).unwrap()
+    }
+
+    fn unnamed_deck(db: &CardsDatabase) -> CommonDeck {
+        CommonDeck {
+            name: None,
+            oshi: Some(CommonCard::from_card_number("hBP01-007".into(), 1, db)),
+            main_deck: vec![CommonCard::from_card_number("hBP01-081".into(), 4, db)],
+            cheer_deck: vec![CommonCard::from_card_number("hY01-001".into(), 20, db)],
+        }
+    }
+
+    #[test]
+    fn exports_deck_name_when_deck_has_none() {
+        let db = fixture_db();
+        let deck = Deck::from_common_deck(unnamed_deck(&db), &db).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&deck.to_text().unwrap()).unwrap();
+        assert_eq!(json["deckName"], "Custom deck - Hoshimachi Suisei");
+
+        // the ?imported_deck= URL encodes the same bytes
+        let json: serde_json::Value = serde_json::from_slice(&deck.to_file().unwrap()).unwrap();
+        assert!(json["deckName"].is_string());
+    }
+
+    #[test]
+    fn imports_deck_without_name() {
+        let db = fixture_db();
+        let deck = Deck::from_text(
+            r#"{"oshi":["hBP01-007",0],"deck":[["hBP01-081",4,0]],"cheerDeck":[["hY01-001",20,0]]}"#,
+        )
+        .unwrap();
+        assert_eq!(Deck::to_common_deck(deck, &db).name, None);
+
+        let deck =
+            Deck::from_text(r#"{"deckName":"  ","oshi":["hBP01-007",0],"deck":[],"cheerDeck":[]}"#)
+                .unwrap();
+        assert_eq!(Deck::to_common_deck(deck, &db).name, None);
     }
 }

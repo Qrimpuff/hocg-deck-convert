@@ -442,7 +442,10 @@ async fn generate_pdf(
     let pages_count = (cards.len() as f32 / layout.cards_per_page as f32).ceil() as usize;
 
     // Create PDF document
-    let title = format!("Proxy sheets for {}", deck.required_deck_name(db));
+    let title = format!(
+        "Proxy sheets for {}",
+        deck.required_deck_name(settings.card_lang, db)
+    );
     let mut doc = PdfDocument::new(&title);
     doc.metadata.info.producer = "hololive OCG Deck Converter".to_string();
     // no metadata date for wasm, printpdf can't do it

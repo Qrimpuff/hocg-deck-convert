@@ -24,9 +24,11 @@ struct DeckCard(String, u32);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DeckArt(String, String);
 
+// holoBuri keys its deck by card number (a later entry overwrites an earlier one) and keeps
+// one art per card number, so each card number must appear once with its total amount.
 fn to_deck_cards(cards: Vec<CommonCard>) -> Vec<DeckCard> {
     cards
-        .merge()
+        .merge_without_rarity()
         .into_iter()
         .map(|c| DeckCard(c.card_number, c.amount))
         .collect()
@@ -225,5 +227,53 @@ mod tests {
 
         let deck = Deck::from_text(CODE_WITH_ARTS).unwrap();
         assert_eq!(deck.to_text().unwrap(), CODE_WITH_ARTS);
+    }
+
+    fn fixture_db() -> CardsDatabase {
+        serde_json::from_str(include_str!("testdata/csv_cards.json")).unwrap()
+    }
+
+    #[test]
+    fn merges_arts_of_one_card_number() {
+        let db = fixture_db();
+        // hBP01-081: illustration 0 has no art key, illustration 4 is "SR"
+        let common = CommonDeck {
+            name: None,
+            oshi: Some(CommonCard::from_card_number_and_illustration_idx(
+                "hBP01-007".into(),
+                0,
+                1,
+            )),
+            main_deck: vec![
+                CommonCard::from_card_number_and_illustration_idx("hBP01-081".into(), 0, 2),
+                CommonCard::from_card_number_and_illustration_idx("hBP01-081".into(), 4, 2),
+                CommonCard::from_card_number_and_illustration_idx("hBP01-021".into(), 0, 0),
+            ],
+            cheer_deck: vec![
+                CommonCard::from_card_number_and_illustration_idx("hY01-001".into(), 0, 10),
+                CommonCard::from_card_number_and_illustration_idx("hY01-001".into(), 1, 10),
+            ],
+        };
+
+        let deck = Deck::from_common_deck(common, &db).unwrap();
+        let json = serde_json::to_value(&deck).unwrap();
+        assert_eq!(json["m"], serde_json::json!([["hBP01-081", 4]]));
+        assert_eq!(json["c"], serde_json::json!([["hY01-001", 20]]));
+        assert_eq!(
+            json["a"],
+            serde_json::json!([["hBP01-007", "OSR"], ["hBP01-081", "SR"]])
+        );
+
+        let deck = Deck::from_text(&deck.to_text().unwrap()).unwrap();
+        let common = Deck::to_common_deck(deck, &db);
+        assert_eq!(
+            common.main_deck,
+            vec![CommonCard::from_card_number_and_illustration_idx(
+                "hBP01-081".into(),
+                4,
+                4
+            )]
+        );
+        assert_eq!(common.cheer_deck.iter().map(|c| c.amount).sum::<u32>(), 20);
     }
 }

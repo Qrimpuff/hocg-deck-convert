@@ -612,6 +612,12 @@ impl MergeCommonCards for Vec<CommonCard> {
         let mut map = IndexMap::with_capacity(self.len());
 
         for card in self {
+            // skip cards with 0 amount
+            if card.amount == 0 {
+                continue;
+            }
+
+            // merge cards with the same card number, whatever their illustration
             map.entry(card.card_number.clone())
                 .and_modify(|c: &mut CommonCard| c.amount += card.amount)
                 .or_insert(card);
@@ -636,11 +642,18 @@ pub trait DeckLike: Clone + Hash {
 
     fn all_cards_mut(&mut self) -> Box<dyn Iterator<Item = &mut CommonCard> + '_>;
 
-    fn required_deck_name(&self, db: &CardsDatabase) -> String {
-        self.required_deck_name_max_length(usize::MAX, db)
+    fn required_deck_name(&self, language: CardLanguage, db: &CardsDatabase) -> String {
+        self.required_deck_name_max_length(usize::MAX, language, db)
     }
 
-    fn required_deck_name_max_length(&self, max_length: usize, db: &CardsDatabase) -> String {
+    /// The deck name, or a default one with the oshi name in `language`, the language of the
+    /// place the deck is going to.
+    fn required_deck_name_max_length(
+        &self,
+        max_length: usize,
+        language: CardLanguage,
+        db: &CardsDatabase,
+    ) -> String {
         if let Some(name) = self
             .name()
             .as_ref()
@@ -649,37 +662,53 @@ pub trait DeckLike: Clone + Hash {
         {
             name.to_string()
         } else {
-            self.default_deck_name(max_length, db)
+            self.default_deck_name(max_length, language, db)
         }
     }
 
-    fn default_deck_name(&self, max_length: usize, db: &CardsDatabase) -> String {
+    // `max_length` counts characters, not bytes
+    fn default_deck_name(
+        &self,
+        max_length: usize,
+        language: CardLanguage,
+        db: &CardsDatabase,
+    ) -> String {
+        let fits = |name: &String| name.chars().count() <= max_length;
+        let custom_deck = match language {
+            CardLanguage::Japanese => "カスタムデッキ",
+            CardLanguage::English => "Custom deck",
+        };
+
         if let Some(oshi) = &self.oshi() {
-            if let Some(oshi) = oshi.card_info(db) {
-                let name = oshi
-                    .name
-                    .english
-                    .as_deref()
-                    .and(oshi.name.japanese.as_deref())
-                    .unwrap_or("Unknown")
-                    .to_string();
-                let name = format!("Custom deck - {name}");
-                if name.len() <= max_length {
+            let other_language = match language {
+                CardLanguage::Japanese => CardLanguage::English,
+                CardLanguage::English => CardLanguage::Japanese,
+            };
+            // the oshi name in the requested language, else in the other one
+            if let Some(name) = oshi.card_info(db).and_then(|info| {
+                info.name
+                    .value(language.into())
+                    .as_ref()
+                    .or(info.name.value(other_language.into()).as_ref())
+            }) {
+                let name = format!("{custom_deck} - {name}");
+                if fits(&name) {
                     return name;
                 }
             }
 
-            let name = format!("Custom deck - {}", oshi.card_number);
-            if name.len() <= max_length {
+            let name = format!("{custom_deck} - {}", oshi.card_number);
+            if fits(&name) {
                 return name;
             }
         }
 
-        "Custom deck".into()
+        custom_deck.into()
     }
 
     fn file_name(&self, db: &CardsDatabase) -> String {
-        let mut name = self.required_deck_name(db);
+        // file names are ASCII only, so use the English oshi name
+        let mut name = self.required_deck_name(CardLanguage::English, db);
         if !name.is_ascii() {
             name = "Custom deck".into();
         }
@@ -1177,5 +1206,65 @@ impl DeckLike for DeckOrPile {
             DeckOrPile::Deck(d) => d.remove_card(card, card_type, db),
             DeckOrPile::Pile(p) => p.remove_card(card, card_type, db),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_db() -> CardsDatabase {
+        serde_json::from_str(include_str!("testdata/csv_cards.json")).unwrap()
+    }
+
+    fn unnamed_deck(db: &CardsDatabase) -> CommonDeck {
+        CommonDeck {
+            name: None,
+            oshi: Some(CommonCard::from_card_number("hBP01-007".into(), 1, db)),
+            main_deck: vec![],
+            cheer_deck: vec![],
+        }
+    }
+
+    #[test]
+    fn default_deck_name_uses_destination_language() {
+        let db = fixture_db();
+        let deck = unnamed_deck(&db);
+        assert_eq!(
+            deck.required_deck_name(CardLanguage::English, &db),
+            "Custom deck - Hoshimachi Suisei"
+        );
+        assert_eq!(
+            deck.required_deck_name(CardLanguage::Japanese, &db),
+            "カスタムデッキ - 星街すいせい"
+        );
+        assert_eq!(deck.file_name(&db), "custom_deck_hoshimachi_suisei");
+    }
+
+    #[test]
+    fn default_deck_name_max_length_counts_characters() {
+        let db = fixture_db();
+        let deck = unnamed_deck(&db);
+        // 16 characters, but 42 bytes
+        assert_eq!(
+            deck.required_deck_name_max_length(25, CardLanguage::Japanese, &db),
+            "カスタムデッキ - 星街すいせい"
+        );
+        // the English name is too long, so fall back to the card number
+        assert_eq!(
+            deck.required_deck_name_max_length(25, CardLanguage::English, &db),
+            "Custom deck - hBP01-007"
+        );
+    }
+
+    #[test]
+    fn deck_name_is_kept_when_set() {
+        let db = fixture_db();
+        let mut deck = unnamed_deck(&db);
+        deck.name = Some("  My deck ".into());
+        assert_eq!(
+            deck.required_deck_name(CardLanguage::Japanese, &db),
+            "My deck"
+        );
     }
 }
