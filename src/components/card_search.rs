@@ -1377,20 +1377,23 @@ pub fn CardSearch(
                                                 selected: *product_filter.read() == FilterProduct::All,
                                                 "All"
                                             }
-                                            for (category , products) in products_by_category(&PRODUCTS_DB.read())
+                                            for (category, products) in products_by_category(&PRODUCTS_DB.read())
                                                 .into_iter()
                                                 .map(|(category, products)| {
                                                     (
                                                         category.map(category_label).unwrap_or_else(|| "Other".into()),
                                                         products
                                                             .into_iter()
-                                                            .map(|(code, product)| (code.clone(), product_label(code, product, *card_lang.read())))
+                                                            .map(|(code, product)| (
+                                                                code.clone(),
+                                                                product_label(code, product, *card_lang.read()),
+                                                            ))
                                                             .collect::<Vec<_>>(),
                                                     )
                                                 })
                                             {
                                                 optgroup { label: "{category}",
-                                                    for (code , label) in products {
+                                                    for (code, label) in products {
                                                         option {
                                                             value: "{code}",
                                                             title: "{label.title}",

@@ -167,7 +167,7 @@ pub fn CardImg(
                 style: "{style}",
                 width: "400",
                 height: "560",
-                loading: loading,
+                loading,
                 src: "{img.src}",
                 "onerror": "{img.onerror}",
             }

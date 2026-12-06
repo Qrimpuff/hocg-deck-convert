@@ -100,7 +100,15 @@ pub fn DeckFileImport(
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     }
-    impl TrackEvent for EventData {}
+    impl TrackEvent for EventData {
+        // parse errors carry the line and column, which change with each edit of the text,
+        // so only whether there was an error goes in the throttle key
+        fn key(&self, event_name: &str) -> String {
+            let data_str =
+                serde_json::to_string(&(&self.format, self.error.is_some())).unwrap_or_default();
+            format!("{event_name}:{data_str}")
+        }
+    }
 
     let import_id = import_name.to_lowercase();
 
