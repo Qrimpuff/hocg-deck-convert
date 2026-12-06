@@ -24,6 +24,7 @@ pub mod deck_log;
 pub mod edit_deck;
 pub mod holoburi;
 pub mod holodelta;
+pub mod oshipocket;
 pub mod price_check;
 pub mod products;
 pub mod proxy_sheets;
@@ -37,6 +38,7 @@ pub enum DeckType {
     HoloDelta,
     TabletopSim,
     HoloBuri,
+    OshiPocket,
     ProxySheets,
     PriceCheck,
     Csv,

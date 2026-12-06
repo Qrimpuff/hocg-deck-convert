@@ -11,7 +11,7 @@ use crate::app_state::use_persisted;
 use serde::Serialize;
 
 use crate::{
-    AUTO_SAVE_DECK, CardLanguage, EventType,
+    AUTO_SAVE_DECK, EventType, PREVIEW_CARD_LANG,
     components::deck_validation::DeckValidation,
     download_file,
     sources::{DeckLike, DeckOrPile},
@@ -19,13 +19,14 @@ use crate::{
     tracker::TrackEvent,
 };
 
-use super::{CardsDatabase, CommonDeck, DeckType, holoburi, holodelta, tabletop_sim};
+use super::{CardsDatabase, CommonDeck, DeckType, holoburi, holodelta, oshipocket, tabletop_sim};
 
 #[derive(Debug, Clone)]
 enum Deck {
     HoloDelta(holodelta::Deck),
     TabletopSim(tabletop_sim::Deck),
     HoloBuri(holoburi::Deck),
+    OshiPocket(oshipocket::Deck),
 }
 
 impl Deck {
@@ -34,6 +35,7 @@ impl Deck {
             DeckType::HoloDelta => Deck::HoloDelta(holodelta::Deck::from_file(bytes)?),
             DeckType::TabletopSim => Deck::TabletopSim(tabletop_sim::Deck::from_file(bytes)?),
             DeckType::HoloBuri => Deck::HoloBuri(holoburi::Deck::from_file(bytes)?),
+            DeckType::OshiPocket => Deck::OshiPocket(oshipocket::Deck::from_file(bytes)?),
             _ => unreachable!("this is not a json deck"),
         })
     }
@@ -43,6 +45,7 @@ impl Deck {
             DeckType::HoloDelta => Deck::HoloDelta(holodelta::Deck::from_text(text)?),
             DeckType::TabletopSim => Deck::TabletopSim(tabletop_sim::Deck::from_text(text)?),
             DeckType::HoloBuri => Deck::HoloBuri(holoburi::Deck::from_text(text)?),
+            DeckType::OshiPocket => Deck::OshiPocket(oshipocket::Deck::from_text(text)?),
             _ => unreachable!("this is not a json deck"),
         })
     }
@@ -52,6 +55,7 @@ impl Deck {
             Deck::HoloDelta(deck) => deck.to_file()?,
             Deck::TabletopSim(deck) => deck.to_file()?,
             Deck::HoloBuri(deck) => deck.to_file()?,
+            Deck::OshiPocket(deck) => deck.to_file()?,
         })
     }
 
@@ -60,6 +64,7 @@ impl Deck {
             Deck::HoloDelta(deck) => deck.to_text()?,
             Deck::TabletopSim(deck) => deck.to_text()?,
             Deck::HoloBuri(deck) => deck.to_text()?,
+            Deck::OshiPocket(deck) => deck.to_text()?,
         })
     }
 
@@ -70,6 +75,7 @@ impl Deck {
                 Deck::TabletopSim(tabletop_sim::Deck::from_common_deck(deck, db)?)
             }
             DeckType::HoloBuri => Deck::HoloBuri(holoburi::Deck::from_common_deck(deck, db)?),
+            DeckType::OshiPocket => Deck::OshiPocket(oshipocket::Deck::from_common_deck(deck, db)?),
             _ => unreachable!("this is not a json deck"),
         })
     }
@@ -79,6 +85,7 @@ impl Deck {
             Deck::HoloDelta(deck) => holodelta::Deck::to_common_deck(deck, db),
             Deck::TabletopSim(deck) => tabletop_sim::Deck::to_common_deck(deck, db),
             Deck::HoloBuri(deck) => holoburi::Deck::to_common_deck(deck, db),
+            Deck::OshiPocket(deck) => oshipocket::Deck::to_common_deck(deck, db),
         }
     }
 }
@@ -319,7 +326,9 @@ pub fn DeckFileExport(
     }
     impl TrackEvent for EventData {}
 
-    let card_lang = use_signal(|| CardLanguage::Japanese);
+    // validate in the language the preview is shown in, so the deck warning and the
+    // per-card highlights agree (Japanese for most formats, English for OshiPocket)
+    let card_lang = PREVIEW_CARD_LANG.signal();
     let export_name = use_signal(|| export_name);
     let export_id = use_signal(|| export_id);
     let direct_import_url = use_signal(|| direct_import_url);

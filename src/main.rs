@@ -476,6 +476,7 @@ fn Form() -> Element {
                                 Some(DeckType::TabletopSim) => ImageOptions::deck_log(),
                                 Some(DeckType::HoloBuri) => ImageOptions::holodelta(),
                                 Some(DeckType::Csv) => ImageOptions::card_details(),
+                                Some(DeckType::OshiPocket) => ImageOptions::holodelta(),
                                 _ => ImageOptions::holodelta(),
                             };
                         },
@@ -523,6 +524,7 @@ fn Form() -> Element {
                                 Some(DeckType::DeckLog) => ImageOptions::deck_log(),
                                 Some(DeckType::HoloDelta) => ImageOptions::holodelta(),
                                 Some(DeckType::HoloBuri) => ImageOptions::holodelta(),
+                                Some(DeckType::OshiPocket) => ImageOptions::holodelta(),
                                 Some(DeckType::TabletopSim) => ImageOptions::deck_log(),
                                 Some(DeckType::ProxySheets) => ImageOptions::proxy_print(),
                                 Some(DeckType::PriceCheck) => ImageOptions::price_check(),
@@ -569,6 +571,7 @@ pub fn ImportPage() -> Element {
                                 "deck_log" => ImageOptions::deck_log(),
                                 "holo_delta" => ImageOptions::holodelta(),
                                 "holoburi" => ImageOptions::holodelta(),
+                                "oshipocket" => ImageOptions::holodelta(),
                                 "hocg_tts" => ImageOptions::deck_log(),
                                 "csv" => ImageOptions::card_details(),
                                 _ => ImageOptions::holodelta(),
@@ -578,6 +581,7 @@ pub fn ImportPage() -> Element {
                                 "deck_log" => Some(DeckType::DeckLog),
                                 "holo_delta" => Some(DeckType::HoloDelta),
                                 "holoburi" => Some(DeckType::HoloBuri),
+                                "oshipocket" => Some(DeckType::OshiPocket),
                                 "hocg_tts" => Some(DeckType::TabletopSim),
                                 "csv" => Some(DeckType::Csv),
                                 "unknown" => Some(DeckType::Unknown),
@@ -610,6 +614,11 @@ pub fn ImportPage() -> Element {
                             "holoburi"
                         }
                         option {
+                            value: "oshipocket",
+                            selected: *import_format.read() == Some(DeckType::OshiPocket),
+                            "OshiPocket"
+                        }
+                        option {
                             value: "hocg_tts",
                             selected: *import_format.read() == Some(DeckType::TabletopSim),
                             "Tabletop Simulator (by Noodlebrain)"
@@ -636,6 +645,9 @@ pub fn ImportPage() -> Element {
             }
             if *import_format.read() == Some(DeckType::HoloBuri) {
                 holoburi::Import { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
+            }
+            if *import_format.read() == Some(DeckType::OshiPocket) {
+                oshipocket::Import { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
             }
             if *import_format.read() == Some(DeckType::TabletopSim) {
                 tabletop_sim::Import { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
@@ -679,6 +691,7 @@ pub fn ExportPage() -> Element {
                             *PRICE_SERVICE.write() = PriceCheckService::Yuyutei;
                             *PREVIEW_CARD_LANG.write() = match ev.value().as_str() {
                                 "proxy_sheets" => CardLanguage::English,
+                                "oshipocket" => CardLanguage::English,
                                 _ => CardLanguage::Japanese,
                             };
                             *PREVIEW_IMAGE_OPTIONS.write() = match ev.value().as_str() {
@@ -687,6 +700,7 @@ pub fn ExportPage() -> Element {
                                 "holo_delta" => ImageOptions::holodelta(),
                                 "hocg_tts" => ImageOptions::deck_log(),
                                 "holoburi" => ImageOptions::holodelta(),
+                                "oshipocket" => ImageOptions::holodelta(),
                                 "proxy_sheets" => ImageOptions::proxy_print(),
                                 "price_check" => ImageOptions::price_check(),
                                 "csv" => ImageOptions::card_details(),
@@ -699,6 +713,7 @@ pub fn ExportPage() -> Element {
                                 "holo_delta" => Some(DeckType::HoloDelta),
                                 "hocg_tts" => Some(DeckType::TabletopSim),
                                 "holoburi" => Some(DeckType::HoloBuri),
+                                "oshipocket" => Some(DeckType::OshiPocket),
                                 "proxy_sheets" => Some(DeckType::ProxySheets),
                                 "price_check" => Some(DeckType::PriceCheck),
                                 "csv" => Some(DeckType::Csv),
@@ -742,6 +757,11 @@ pub fn ExportPage() -> Element {
                             "holoburi"
                         }
                         option {
+                            value: "oshipocket",
+                            selected: *export_format.read() == Some(DeckType::OshiPocket),
+                            "OshiPocket"
+                        }
+                        option {
                             value: "hocg_tts",
                             selected: *export_format.read() == Some(DeckType::TabletopSim),
                             "Tabletop Simulator (by Noodlebrain)"
@@ -763,6 +783,9 @@ pub fn ExportPage() -> Element {
             }
             if *export_format.read() == Some(DeckType::HoloBuri) {
                 holoburi::Export { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
+            }
+            if *export_format.read() == Some(DeckType::OshiPocket) {
+                oshipocket::Export { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
             }
             if *export_format.read() == Some(DeckType::ProxySheets) {
                 proxy_sheets::Export { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
