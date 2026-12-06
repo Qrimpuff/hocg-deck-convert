@@ -15,6 +15,8 @@ Formats supported:
 - Price check (with [Yuyu-tei](https://yuyu-tei.jp/top/hocg) or [TGGPlayer](https://www.tcgplayer.com/categories/trading-and-collectible-card-games/hololive-official-card-game))
 - Card list (CSV), for decks and collections
 
+![hololive OCG Deck Converter](https://qrimpuff.github.io/hocg-deck-convert/assets/image.png)
+
 ### Card list (CSV)
 
 Export a deck or your collection as a spreadsheet, one row per printing (opens in Excel and Google
@@ -24,8 +26,6 @@ English names for Japanese cards.
 Import it back to get the same cards, or import your own list: a `Card Number` and a `Quantity`
 column are enough (add `Rarity` or `Set Code` to pick a printing). A `Deck` column (`Oshi`,
 `Main Deck`, `Cheer Deck`) imports a deck. Rows that can't be matched exactly are listed after the import.
-
-![hololive OCG Deck Converter](https://qrimpuff.github.io/hocg-deck-convert/assets/image.png)
 
 ## Development
 
