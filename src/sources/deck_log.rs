@@ -219,7 +219,7 @@ impl Deck {
     }
 }
 
-fn http_client() -> &'static Client {
+pub(super) fn http_client() -> &'static Client {
     static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
     HTTP_CLIENT.get_or_init(|| ClientBuilder::new().build().unwrap())
 }

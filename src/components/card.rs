@@ -262,6 +262,7 @@ pub fn Card(
         Some(DeckType::DeckLog) => is_unknown || is_unreleased,
         Some(DeckType::HoloDelta) => is_unknown,
         Some(DeckType::TabletopSim) => is_unknown || is_unreleased,
+        Some(DeckType::OshiPocket) => is_unknown || is_unreleased,
         Some(DeckType::ProxySheets) => {
             card.card_type(&db.read()) != Some(CardType::Cheer)
                 && card
