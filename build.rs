@@ -37,6 +37,8 @@ fn main() {
         println!("cargo:rustc-env=GIT_TIMESTAMP={}", git_timestamp);
     }
 
+    embed_changelog();
+
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     let sw_path = Path::new("public/sw.js");
 
@@ -118,4 +120,22 @@ fn collect_files(dir: &Path, base: &Path, files: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Copies the release notes into the build, for the "What's new" popup. `HOCG_CHANGELOG` is the
+/// path to the GitHub releases as JSON Lines (see the GitHub Pages workflow). Without it, the
+/// popup links to the releases on GitHub instead.
+fn embed_changelog() {
+    println!("cargo:rerun-if-env-changed=HOCG_CHANGELOG");
+    let changelog = match env::var("HOCG_CHANGELOG") {
+        Ok(path) if !path.is_empty() => {
+            println!("cargo:rerun-if-changed={path}");
+            fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("Failed to read HOCG_CHANGELOG ({path}): {err}"))
+        }
+        _ => String::new(),
+    };
+    let out_dir = env::var("OUT_DIR").unwrap();
+    fs::write(Path::new(&out_dir).join("changelog.jsonl"), changelog)
+        .expect("Failed to write changelog.jsonl");
 }

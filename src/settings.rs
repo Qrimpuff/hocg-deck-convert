@@ -1,5 +1,6 @@
 use crate::{
-    app_state,
+    VERSION, app_state,
+    components::changelog::{has_unseen_changes, show_changelog},
     tracker::{EventType, TrackEvent, track_event},
 };
 use dioxus::{document::document, prelude::*};
@@ -256,6 +257,24 @@ pub fn SettingsPage() -> Element {
 
     rsx! {
         div { class: "field",
+            label { class: "label", "Version" }
+            p {
+                "v{VERSION} · "
+                a {
+                    href: "#",
+                    role: "button",
+                    onclick: |evt| {
+                        evt.prevent_default();
+                        show_changelog();
+                    },
+                    "What's new"
+                }
+                if has_unseen_changes() {
+                    span { class: "changelog-dot", title: "New version" }
+                }
+            }
+        }
+        div { class: "field mt-5",
             label { class: "label", "Deck preview image size" }
             div { class: "is-flex is-align-items-center",
                 div { class: "buttons has-addons mb-0 is-flex-shrink-0",

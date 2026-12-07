@@ -34,6 +34,7 @@ use web_sys::Url;
 use crate::{
     components::{
         card_search::{FilterRarity, FilterRelease, prepare_text_cache},
+        changelog::{has_unseen_changes, show_changelog},
         modal_popup::ModalPopupStack,
         save_load::{SaveDeckOrPile, SaveLoadPage},
         tooltip::Tooltip,
@@ -350,7 +351,16 @@ fn App() -> Element {
                 p { "Please support the official card game." }
                 p {
                     span {
-                        "v{VERSION}"
+                        a {
+                            href: "#",
+                            role: "button",
+                            title: "What's new",
+                            onclick: |evt| {
+                                evt.prevent_default();
+                                show_changelog();
+                            },
+                            "v{VERSION}"
+                        }
                         if let Some(git_hash) = GIT_HASH {
                             " ("
                             if let Some(git_timestamp) = GIT_TIMESTAMP {
@@ -430,6 +440,10 @@ fn Form() -> Element {
                         },
                         span { class: "icon is-small",
                             i { class: "fa-solid fa-gear" }
+                            // inside the icon, so the button stays square
+                            if has_unseen_changes() {
+                                span { class: "changelog-dot is-on-button", title: "New version" }
+                            }
                         }
                         // only show label on mobile
                         if !show_page_labels && *CURRENT_PAGE.read() == Page::Settings {

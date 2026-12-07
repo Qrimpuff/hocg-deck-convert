@@ -355,3 +355,34 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
+
+.changelog-dot {
+    display: inline-block;
+    width: 0.45rem;
+    height: 0.45rem;
+    margin-left: 0.3rem;
+    border-radius: 50%;
+    background-color: var(--bulma-link);
+    vertical-align: super;
+}
+
+.changelog-dot.is-on-button {
+    position: absolute;
+    top: 0.3rem;
+    right: 0.3rem;
+    margin-left: 0;
+}
+
+.changelog-modal {
+    width: 100% !important;
+    max-width: 40rem;
+}
+
+.changelog .content h3 {
+    font-size: 1rem;
+    margin-bottom: 0.25rem;
+}
+
+.changelog .content ul {
+    margin-top: 0;
+}
