@@ -7,7 +7,7 @@ use gloo::utils::window;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::Cache;
+use web_sys::{Cache, CacheStorage};
 
 const SETTINGS_KEY: &str = "hocg_settings";
 const CARD_IMG_PRESETS: [(&str, u32); 4] = [("S", 80), ("M", 110), ("L", 140), ("XL", 180)];
@@ -130,8 +130,15 @@ fn js_strings(value: JsValue) -> Vec<String> {
     array.iter().filter_map(|v| v.as_string()).collect()
 }
 
+/// The browser's cache storage. Missing outside secure contexts (e.g. plain HTTP on a LAN
+/// address), where `window().caches()` still returns `Ok(undefined)`.
+fn cache_storage() -> Option<CacheStorage> {
+    let storage = window().caches().ok()?;
+    (!storage.is_undefined()).then_some(storage)
+}
+
 async fn clear_card_cache() {
-    let Ok(storage) = window().caches() else {
+    let Some(storage) = cache_storage() else {
         return;
     };
     let Ok(names) = JsFuture::from(storage.keys()).await else {
@@ -145,7 +152,7 @@ async fn clear_card_cache() {
 }
 
 async fn load_cache_stats() -> Option<CacheStats> {
-    let storage = window().caches().ok()?;
+    let storage = cache_storage()?;
     let names = js_strings(JsFuture::from(storage.keys()).await.ok()?);
     let mut card_images = 0;
     let mut price_files = 0;
