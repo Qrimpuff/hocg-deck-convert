@@ -11,6 +11,7 @@ use crate::{
     components::{
         card_details::CardDetailsPopup,
         card_search::{CardSearchPopup, Filters},
+        changelog::ChangelogPopup,
     },
     sources::CommonCard,
 };
@@ -28,6 +29,7 @@ pub enum Popup {
         nav_cards: Vec<(CommonCard, CardType)>,
     },
     CardSearch(Filters),
+    Changelog,
 }
 
 pub fn show_popup(popup: Popup) {
@@ -107,6 +109,9 @@ pub fn ModalPopupStack() -> Element {
                 popup_id: *id,
                 default_filters: filters.clone(),
             }
+        },
+        Popup::Changelog => rsx! {
+            ChangelogPopup { key: "{id}", popup_id: *id }
         },
     });
 

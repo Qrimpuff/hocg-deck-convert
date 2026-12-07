@@ -20,7 +20,19 @@ jobs:
       - name: Install Dioxus-CLI
         run: cargo binstall dioxus-cli --no-confirm --force
       
+      # Release notes for the "What's new" popup, one release per line.
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh api -H "Accept: application/vnd.github.html+json"
+          "repos/${{ github.repository }}/releases?per_page=100" --paginate
+          --jq '.[] | select((.draft or .prerelease) | not) | {tag: .tag_name, date: .created_at, html: .body_html}'
+          > "$RUNNER_TEMP/changelog.jsonl"
+
       - name: Dioxus
+        env:
+          HOCG_CHANGELOG: ${{ runner.temp }}/changelog.jsonl
         run: dx build --release && cp -r ./target/dx/hocg-deck-convert/release/web/public ./dist && cp ./dist/index.html ./dist/404.html
         
       - name: Deploy
