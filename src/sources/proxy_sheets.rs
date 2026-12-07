@@ -2,14 +2,14 @@ use std::error::Error;
 use std::io::Cursor;
 use std::{collections::HashMap, sync::Arc};
 
-use ::image::ImageFormat;
+use ::image::DynamicImage;
+use ::image::codecs::webp::WebPDecoder;
 use ::image::imageops::FilterType;
 use bitflags::bitflags;
 use dioxus::prelude::*;
 use futures::future::try_join_all;
 use futures::lock::Mutex;
 use imageproc::drawing::draw_line_segment_mut;
-use printpdf::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{CardsDatabase, ImageOptions};
@@ -18,6 +18,9 @@ use crate::components::deck_validation::{DeckValidation, has_missing_proxies};
 use crate::components::save_load::SaveDeckOrPile;
 use crate::sources::{DeckLike, DeckOrPile};
 use crate::tracker::TrackEvent;
+mod units;
+use units::{Mm, Px};
+
 use crate::{
     CardLanguage, EventType, PREVIEW_CARD_LANG, download_file, get_local_country, track_event,
 };
@@ -441,14 +444,8 @@ async fn generate_pdf(
 
     let pages_count = (cards.len() as f32 / layout.cards_per_page as f32).ceil() as usize;
 
-    // Create PDF document
-    let title = format!(
-        "Proxy sheets for {}",
-        deck.required_deck_name(settings.card_lang, db)
-    );
-    let mut doc = PdfDocument::new(&title);
-    doc.metadata.info.producer = "hololive OCG Deck Converter".to_string();
-    // no metadata date for wasm, printpdf can't do it
+    let mut doc = lopdf::Document::with_version("1.7");
+    let mut xobjects = lopdf::Dictionary::new();
 
     // Download and cache images once per unique card
     let img_cache = Arc::new(Mutex::new(HashMap::with_capacity(cards.len())));
@@ -464,30 +461,18 @@ async fn generate_pdf(
             };
 
             let image_bytes = reqwest::get(&img_path).await?.bytes().await?;
-            let image = ::image::load_from_memory_with_format(&image_bytes, ImageFormat::WebP)?;
+            let image = DynamicImage::from_decoder(WebPDecoder::new(Cursor::new(image_bytes))?)?;
             let image = image.resize_exact(card_width_px, card_height_px, FilterType::CatmullRom);
 
             // Rotate the image if needed
-            let (image, card_width_px, card_height_px) = if layout.rotated {
-                (image.rotate90(), card_height_px, card_width_px)
+            let image = if layout.rotated {
+                image.rotate90()
             } else {
-                (image, card_width_px, card_height_px)
+                image
             };
 
-            // Convert to PNG bytes, then decode into printpdf RawImage.
-            let mut bytes = Cursor::new(vec![]);
-            ::image::write_buffer_with_format(
-                &mut bytes,
-                image.as_bytes(),
-                card_width_px,
-                card_height_px,
-                image.color(),
-                ImageFormat::Png,
-            )?;
-            let raw = RawImage::decode_from_bytes_async(&bytes.into_inner(), &mut vec![]).await?;
-
             let key = Some((&card.card_number, card.illustration_idx));
-            img_cache.lock().await.insert(key, raw);
+            img_cache.lock().await.insert(key, image);
 
             Ok(())
         }
@@ -496,14 +481,16 @@ async fn generate_pdf(
 
     let img_cache = Arc::try_unwrap(img_cache).unwrap().into_inner();
 
-    // Add the images to the document resources and get their IDs
-    let image_ids: HashMap<_, _> = img_cache
-        .into_iter()
-        .map(|(key, image)| (key, doc.add_image(&image)))
-        .collect();
+    // Add the images to the document resources and get their names and sizes
+    let mut image_ids = HashMap::with_capacity(img_cache.len());
+    for (idx, (key, image)) in img_cache.into_iter().enumerate() {
+        let name = format!("IMG{idx}");
+        xobjects.set(name.as_str(), add_image(&mut doc, &image)?);
+        image_ids.insert(key, (name, image.width(), image.height()));
+    }
 
     // Optional crop marks overlay
-    let overlay_id: Option<XObjectId> = if settings.crop_marks_size != CropMarksSize::None {
+    let overlay_id = if settings.crop_marks_size != CropMarksSize::None {
         let page_w_px = layout.page_width.into_pt().into_px(layout.dpi).0;
         let page_h_px = layout.page_height.into_pt().into_px(layout.dpi).0;
         let crop_mark_thickness = DEFAULT_CROP_MARK_THICKNESS
@@ -609,21 +596,23 @@ async fn generate_pdf(
             }
         }
 
-        let mut overlay_bytes = Cursor::new(vec![]);
-        ::image::DynamicImage::ImageRgba8(overlay)
-            .write_to(&mut overlay_bytes, ImageFormat::Png)?;
-        let overlay_raw =
-            RawImage::decode_from_bytes_async(&overlay_bytes.into_inner(), &mut vec![]).await?;
-        Some(doc.add_image(&overlay_raw))
+        let overlay = DynamicImage::ImageRgba8(overlay);
+        Some((
+            add_image(&mut doc, &overlay)?,
+            overlay.width(),
+            overlay.height(),
+        ))
     } else {
         None
     };
+    if let Some((overlay_id, _, _)) = overlay_id {
+        xobjects.set(OVERLAY_NAME, overlay_id);
+    }
 
     // Build pages
     let pages = (0..pages_count)
         .map(|page_idx| {
-            // Create operations for our page
-            let mut ops = Vec::new();
+            let mut content = Vec::new();
 
             for idx_in_page in 0..layout.cards_per_page {
                 let global_idx = page_idx * layout.cards_per_page + idx_in_page;
@@ -633,103 +622,218 @@ async fn generate_pdf(
 
                 // Place the image on the page
                 let key = Some((&card.card_number, card.illustration_idx));
-                if let Some(image_id) = image_ids.get(&key) {
+                if let Some((name, width, height)) = image_ids.get(&key) {
                     let (tx, ty) = layout.card_translate(idx_in_page);
-                    ops.push(Op::UseXobject {
-                        id: image_id.clone(),
-                        transform: XObjectTransform {
-                            dpi: Some(DPI),
-                            translate_x: Some(tx.into()),
-                            translate_y: Some(ty.into()),
-                            ..Default::default()
-                        },
-                    });
+                    draw_image(&mut content, name, (*width, *height), (tx, ty));
                 }
             }
 
             // Overlay crop marks above everything (optional)
-            if let Some(oid) = overlay_id.clone() {
-                ops.push(Op::UseXobject {
-                    id: oid,
-                    transform: XObjectTransform {
-                        dpi: Some(DPI),
-                        translate_x: Some(Mm(0.0).into()),
-                        translate_y: Some(Mm(0.0).into()),
-                        ..Default::default()
-                    },
-                });
+            if let Some((_, width, height)) = overlay_id {
+                draw_image(
+                    &mut content,
+                    OVERLAY_NAME,
+                    (width, height),
+                    (Mm(0.0), Mm(0.0)),
+                );
             }
 
-            // Create a page with our operations
-            PdfPage::new(page_width, page_height, ops)
+            content
         })
         .collect::<Vec<_>>();
 
-    let pdf = doc.with_pages(pages).save(
-        &PdfSaveOptions {
-            image_optimization: Some(ImageOptimizationOptions {
-                // Don't resize, will lose image quality
-                max_image_size: None,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        &mut Vec::new(),
+    let title = format!(
+        "Proxy sheets for {}",
+        deck.required_deck_name(settings.card_lang, db)
     );
-    // The attachment is a convenience for importing the deck back: keep the PDF without it
-    // rather than failing the export
-    match attach_deck(&pdf, &SaveDeckOrPile::from_deck_or_pile(deck, db)) {
-        Ok(with_deck) => Ok(with_deck),
-        Err(err) => {
-            dioxus::logger::tracing::warn!("Could not attach the deck to the PDF: {err}");
-            Ok(pdf)
-        }
-    }
+    finish_pdf(
+        doc,
+        &title,
+        (page_width, page_height),
+        xobjects,
+        pages,
+        &SaveDeckOrPile::from_deck_or_pile(deck, db),
+    )
 }
 
-/// Name of the file attachment holding the deck in a proxy sheets PDF
-const DECK_ATTACHMENT_NAME: &str = "hocg-deck.json";
+/// Name of the crop marks image, drawn over every page
+const OVERLAY_NAME: &str = "CROPMARKS";
 
-/// Attaches the deck as a JSON file, so the PDF can be imported back
-fn attach_deck(pdf: &[u8], deck: &SaveDeckOrPile) -> Result<Vec<u8>, Box<dyn Error>> {
-    use lopdf::dictionary;
+/// Adds an image to the document, losslessly compressed, as printpdf did: greyscale when it has
+/// no colors, and its transparency as a soft mask
+fn add_image(
+    doc: &mut lopdf::Document,
+    image: &DynamicImage,
+) -> Result<lopdf::ObjectId, Box<dyn Error>> {
+    use lopdf::{Stream, dictionary};
 
-    let mut doc = lopdf::Document::load_mem(pdf)?;
+    let (width, height) = (image.width(), image.height());
+    let image = image.to_rgba8();
+    let pixels = image.pixels();
 
-    let mut file = lopdf::Stream::new(
+    let opaque = pixels.clone().all(|p| p[3] == 255);
+    // Allow small differences in color channels, for compression artifacts
+    let greyscale = pixels
+        .clone()
+        .all(|p| p[0].abs_diff(p[1]) <= 3 && p[0].abs_diff(p[2]) <= 3 && p[1].abs_diff(p[2]) <= 3);
+
+    let image_dict = |color_space: &str| {
         dictionary! {
-            "Type" => "EmbeddedFile",
-            "Subtype" => lopdf::Object::Name(b"application/json".to_vec()),
-        },
-        serde_json::to_vec(deck)?,
-    );
-    file.compress()?;
-    let file_id = doc.add_object(file);
-
-    let file_spec_id = doc.add_object(dictionary! {
-        "Type" => "Filespec",
-        "F" => lopdf::Object::string_literal(DECK_ATTACHMENT_NAME),
-        "Desc" => lopdf::Object::string_literal("Deck list for the hololive OCG Deck Converter"),
-        "EF" => dictionary! { "F" => file_id },
-    });
-
-    let names = dictionary! {
-        "EmbeddedFiles" => dictionary! {
-            "Names" => vec![
-                lopdf::Object::string_literal(DECK_ATTACHMENT_NAME),
-                file_spec_id.into(),
-            ],
-        },
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => width as i64,
+            "Height" => height as i64,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => color_space,
+            "Interpolate" => false,
+        }
     };
-    let root_id = doc.trailer.get(b"Root")?.as_reference()?;
-    doc.get_object_mut(root_id)?
-        .as_dict_mut()?
-        .set("Names", names);
+
+    let mut stream = if greyscale {
+        let grey = pixels
+            .clone()
+            .map(|p| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) as u8)
+            .collect();
+        Stream::new(image_dict("DeviceGray"), grey)
+    } else {
+        let rgb = pixels.clone().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        Stream::new(image_dict("DeviceRGB"), rgb)
+    };
+    stream.compress()?;
+
+    if !opaque {
+        let alpha = pixels.map(|p| p[3]).collect();
+        let mut smask = Stream::new(image_dict("DeviceGray"), alpha);
+        smask.compress()?;
+        stream.dict.set("SMask", doc.add_object(smask));
+    }
+
+    Ok(doc.add_object(stream))
+}
+
+/// Draws an image at its size at `DPI`, its bottom-left corner at `(x, y)`
+fn draw_image(
+    content: &mut Vec<lopdf::content::Operation>,
+    name: &str,
+    (width_px, height_px): (u32, u32),
+    (x, y): (Mm, Mm),
+) {
+    use lopdf::content::Operation;
+
+    let width = Px(width_px as usize).into_pt(DPI);
+    let height = Px(height_px as usize).into_pt(DPI);
+    content.push(Operation::new("q", vec![]));
+    content.push(Operation::new(
+        "cm",
+        vec![
+            width.into(),
+            0.into(),
+            0.into(),
+            height.into(),
+            x.into_pt().into(),
+            y.into_pt().into(),
+        ],
+    ));
+    content.push(Operation::new("Do", vec![lopdf::Object::Name(name.into())]));
+    content.push(Operation::new("Q", vec![]));
+}
+
+/// Assembles the pages into a PDF, with the deck attached as a JSON file to import it back
+fn finish_pdf(
+    mut doc: lopdf::Document,
+    title: &str,
+    (page_width, page_height): (Mm, Mm),
+    xobjects: lopdf::Dictionary,
+    pages: Vec<Vec<lopdf::content::Operation>>,
+    deck: &SaveDeckOrPile,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    use lopdf::{Object, Stream, content::Content, dictionary};
+
+    let pages_id = doc.new_object_id();
+    let resources_id = doc.add_object(dictionary! { "XObject" => xobjects });
+    let media_box: Vec<Object> = vec![
+        0.into(),
+        0.into(),
+        page_width.into_pt().into(),
+        page_height.into_pt().into(),
+    ];
+
+    let mut page_ids = Vec::with_capacity(pages.len());
+    for operations in pages {
+        let mut content = Stream::new(dictionary! {}, Content { operations }.encode()?);
+        content.compress()?;
+        let content_id = doc.add_object(content);
+        page_ids.push(Object::from(doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => media_box.clone(),
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        })));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Count" => page_ids.len() as i64,
+            "Kids" => page_ids,
+        }),
+    );
+
+    let mut catalog = dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    };
+    // The attachment is a convenience for importing the deck back: keep the PDF without it
+    // rather than failing the export
+    match serde_json::to_vec(deck) {
+        Ok(deck) => {
+            let mut file = Stream::new(
+                dictionary! {
+                    "Type" => "EmbeddedFile",
+                    "Subtype" => Object::Name(b"application/json".to_vec()),
+                },
+                deck,
+            );
+            file.compress()?;
+            let file_id = doc.add_object(file);
+            let file_spec_id = doc.add_object(dictionary! {
+                "Type" => "Filespec",
+                "F" => Object::string_literal(DECK_ATTACHMENT_NAME),
+                "Desc" => Object::string_literal("Deck list for the hololive OCG Deck Converter"),
+                "EF" => dictionary! { "F" => file_id },
+            });
+            catalog.set(
+                "Names",
+                dictionary! {
+                    "EmbeddedFiles" => dictionary! {
+                        "Names" => vec![
+                            Object::string_literal(DECK_ATTACHMENT_NAME),
+                            file_spec_id.into(),
+                        ],
+                    },
+                },
+            );
+        }
+        Err(err) => {
+            dioxus::logger::tracing::warn!("Could not attach the deck to the PDF: {err}");
+        }
+    }
+    let catalog_id = doc.add_object(catalog);
+    let info_id = doc.add_object(dictionary! {
+        "Title" => lopdf::text_string(title),
+        "Producer" => Object::string_literal("hololive OCG Deck Converter"),
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.trailer.set("Info", info_id);
 
     let mut out = Vec::new();
     doc.save_to(&mut out)?;
     Ok(out)
 }
+
+/// Name of the file attachment holding the deck in a proxy sheets PDF
+const DECK_ATTACHMENT_NAME: &str = "hocg-deck.json";
 
 /// Reads back the deck attached to a PDF made by `generate_pdf`
 pub fn deck_from_pdf(bytes: &[u8]) -> Option<SaveDeckOrPile> {
@@ -1232,10 +1336,16 @@ mod tests {
 
     use super::*;
 
-    fn empty_pdf() -> Vec<u8> {
-        PdfDocument::new("test")
-            .with_pages(vec![])
-            .save(&PdfSaveOptions::default(), &mut Vec::new())
+    fn deck_pdf(deck: &SaveDeckOrPile) -> Vec<u8> {
+        finish_pdf(
+            lopdf::Document::with_version("1.7"),
+            "test",
+            PaperSize::A4.dimensions(),
+            lopdf::Dictionary::new(),
+            vec![vec![]],
+            deck,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1247,14 +1357,30 @@ mod tests {
             cheer_deck: vec![],
         });
 
-        let pdf = attach_deck(&empty_pdf(), &deck).unwrap();
+        let pdf = deck_pdf(&deck);
 
         assert_eq!(deck_from_pdf(&pdf), Some(deck));
     }
 
     #[test]
     fn pdf_without_deck_attachment_is_not_a_deck() {
-        assert_eq!(deck_from_pdf(&empty_pdf()), None);
+        let mut pdf = lopdf::Document::load_mem(&deck_pdf(&SaveDeckOrPile::Deck(SaveDeck {
+            name: None,
+            oshi: None,
+            main_deck: vec![],
+            cheer_deck: vec![],
+        })))
+        .unwrap();
+        let root = pdf.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        pdf.get_object_mut(root)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .remove(b"Names");
+        let mut without_deck = Vec::new();
+        pdf.save_to(&mut without_deck).unwrap();
+
+        assert_eq!(deck_from_pdf(&without_deck), None);
         assert_eq!(deck_from_pdf(b"not a pdf"), None);
     }
 }
