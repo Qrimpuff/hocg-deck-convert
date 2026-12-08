@@ -73,4 +73,4 @@ lto = true
 codegen-units = 1
 panic = "abort"
 incremental = false
-strip = true
+strip = "debuginfo"
