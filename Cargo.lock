@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "hocg-deck-convert"
-version = "1.8.3"
+version = "1.9.0"
 dependencies = [
  "base64 0.23.1",
  "bitflags",
