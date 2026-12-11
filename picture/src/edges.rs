@@ -1,0 +1,474 @@
+//! Rectangles that could be cards, from the edges of a picture: the sides of cards are on long
+//! straight edges, a bit turned or not (cards on a table are not all straight).
+
+use crate::matcher::Found;
+use crate::rect::{CARD_RATIO, Rect};
+use image::RgbImage;
+
+/// Edge strength (largest difference of a color channel) of a card side.
+const EDGE_THRESHOLD: u8 = 24;
+/// The turns of the sides of cards looked for after the straight ones, in degrees (each one
+/// finds the cards turned up to a degree more or less).
+pub const TURNS: [f32; 10] = [-2.0, 2.0, -4.0, 4.0, -6.0, 6.0, -8.0, 8.0, -10.0, 10.0];
+
+/// Edge strength across columns (`gx`, for vertical edges) and rows (`gy`).
+pub struct Edges {
+    w: usize,
+    h: usize,
+    gx: Vec<u8>,
+    gy: Vec<u8>,
+}
+
+fn diff(a: &[u8], b: &[u8]) -> u8 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+}
+
+impl Edges {
+    pub fn new(img: &RgbImage) -> Self {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let raw = img.as_raw();
+        let px = |x: usize, y: usize| &raw[(y * w + x) * 3..(y * w + x) * 3 + 3];
+        let mut gx = vec![0u8; w * h];
+        let mut gy = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if x > 0 && x + 1 < w {
+                    gx[y * w + x] = diff(px(x - 1, y), px(x + 1, y));
+                }
+                if y > 0 && y + 1 < h {
+                    gy[y * w + x] = diff(px(x, y - 1), px(x, y + 1));
+                }
+            }
+        }
+        Self { w, h, gx, gy }
+    }
+
+    /// Runs of strong edges along columns (vertical) or rows (horizontal), turned clockwise by
+    /// some degrees: a line is where it crosses the middle of the picture (`at`).
+    fn segments(&self, vertical: bool, min_len: usize, degrees: f32) -> Vec<Segment> {
+        let (outer, inner) = if vertical {
+            (self.w, self.h)
+        } else {
+            (self.h, self.w)
+        };
+        // how much a line moves across, along it
+        let slope = if vertical { -1.0 } else { 1.0 } * degrees.to_radians().tan();
+        let extent = (inner as f32 / 2.0 * slope.abs()).ceil() as i64;
+        let mut out = vec![];
+        for at in 1 - extent..outer as i64 - 1 + extent {
+            let on = |i: usize| {
+                let across = at + ((i as f32 - inner as f32 / 2.0) * slope).round() as i64;
+                self.strong(vertical, i, across)
+            };
+            let mut start = None;
+            let mut last_on = 0;
+            for i in 0..inner {
+                if on(i) {
+                    start.get_or_insert(i);
+                    last_on = i;
+                } else if let Some(s) = start
+                    && i - last_on > 2
+                {
+                    if last_on + 1 - s >= min_len {
+                        out.push(Segment {
+                            at,
+                            start: s,
+                            end: last_on + 1,
+                        });
+                    }
+                    start = None;
+                }
+            }
+            if let Some(s) = start
+                && last_on + 1 - s >= min_len
+            {
+                out.push(Segment {
+                    at,
+                    start: s,
+                    end: last_on + 1,
+                });
+            }
+        }
+        thin(out)
+    }
+
+    /// A strong edge across columns (`vertical`) or rows, at a place along and across them.
+    fn strong(&self, vertical: bool, along: usize, across: i64) -> bool {
+        let outer = if vertical { self.w } else { self.h };
+        if across < 1 || across >= outer as i64 - 1 {
+            return false;
+        }
+        let across = across as usize;
+        if vertical {
+            self.gx[along * self.w + across] >= EDGE_THRESHOLD
+        } else {
+            self.gy[across * self.w + along] >= EDGE_THRESHOLD
+        }
+    }
+
+    /// The length of the run of strong edges through a point (like [`Self::segments`]), along
+    /// a line turned by some degrees.
+    fn run_through(&self, vertical: bool, along: usize, across: f32, degrees: f32) -> usize {
+        let inner = if vertical { self.h } else { self.w };
+        let slope = if vertical { -1.0 } else { 1.0 } * degrees.to_radians().tan();
+        let on = |i: usize| {
+            let at = across + (i as f32 - along as f32) * slope;
+            self.strong(vertical, i, at.round() as i64)
+        };
+        let last = |steps: &mut dyn Iterator<Item = usize>| {
+            let mut last = along;
+            for i in steps {
+                if on(i) {
+                    last = i;
+                } else if i.abs_diff(last) > 2 {
+                    break;
+                }
+            }
+            last
+        };
+        let end = last(&mut (along + 1..inner));
+        let start = last(&mut (0..along).rev());
+        end + 1 - start
+    }
+
+    /// Fraction of a side of a rectangle that is on an edge.
+    fn side_support(&self, vertical: bool, at: f32, from: f32, to: f32) -> f32 {
+        let at = at.round() as i64;
+        let (lim_at, lim_along) = if vertical {
+            (self.w, self.h)
+        } else {
+            (self.h, self.w)
+        };
+        let from = (from.max(0.0) as usize).min(lim_along);
+        let to = (to.max(0.0) as usize).min(lim_along);
+        if to <= from {
+            return 0.0;
+        }
+        let on = (from..to)
+            .filter(|&i| {
+                (at - 1..=at + 1)
+                    .filter(|&a| a >= 0 && (a as usize) < lim_at)
+                    .map(|a| {
+                        let a = a as usize;
+                        if vertical {
+                            self.gx[i * self.w + a]
+                        } else {
+                            self.gy[a * self.w + i]
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    >= EDGE_THRESHOLD
+            })
+            .count();
+        on as f32 / (to - from) as f32
+    }
+
+    /// Fraction of a side of a turned rectangle that is on an edge: the side is at `at` from its
+    /// center, from `from` to `to` along it.
+    fn turned_side_support(&self, r: &Rect, vertical: bool, at: f32, from: f32, to: f32) -> f32 {
+        let n = (to - from).max(0.0) as usize;
+        if n == 0 {
+            return 0.0;
+        }
+        let (sin, cos) = r.a.to_radians().sin_cos();
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let on = (0..n)
+            .filter(|&k| {
+                let along = from + k as f32 + 0.5;
+                let (u, v) = if vertical { (at, along) } else { (along, at) };
+                let (x, y) = (cx + u * cos - v * sin, cy + u * sin + v * cos);
+                let (x, y) = (x.round() as i64, y.round() as i64);
+                (-1..=1).any(|d| {
+                    let (x, y) = if vertical { (x + d, y) } else { (x, y + d) };
+                    x >= 0
+                        && y >= 0
+                        && (x as usize) < self.w
+                        && (y as usize) < self.h
+                        && if vertical {
+                            self.gx[y as usize * self.w + x as usize]
+                        } else {
+                            self.gy[y as usize * self.w + x as usize]
+                        } >= EDGE_THRESHOLD
+                })
+            })
+            .count();
+        on as f32 / n as f32
+    }
+
+    /// Average support of the 4 sides, without the rounded corners.
+    pub fn support(&self, r: &Rect) -> f32 {
+        if r.a != 0.0 {
+            let (hw, hh) = (r.w / 2.0, r.h / 2.0);
+            let (my, mx) = (hh - r.h * 0.08, hw - r.w * 0.08);
+            return [
+                self.turned_side_support(r, true, -hw, -my, my),
+                self.turned_side_support(r, true, hw, -my, my),
+                self.turned_side_support(r, false, -hh, -mx, mx),
+                self.turned_side_support(r, false, hh, -mx, mx),
+            ]
+            .iter()
+            .sum::<f32>()
+                / 4.0;
+        }
+        let my = r.h * 0.08;
+        let mx = r.w * 0.08;
+        [
+            self.side_support(true, r.x, r.y + my, r.y + r.h - my),
+            self.side_support(true, r.x + r.w, r.y + my, r.y + r.h - my),
+            self.side_support(false, r.y, r.x + mx, r.x + r.w - mx),
+            self.side_support(false, r.y + r.h, r.x + mx, r.x + r.w - mx),
+        ]
+        .iter()
+        .sum::<f32>()
+            / 4.0
+    }
+
+    /// Moves each side of a rectangle to the strongest edge near it.
+    pub fn snap(&self, r: &Rect) -> Rect {
+        let range = |len: f32| (len * 0.06).ceil() as i64;
+        if r.a != 0.0 {
+            let (hw, hh) = (r.w / 2.0, r.h / 2.0);
+            let (my, mx) = (hh - r.h * 0.08, hw - r.w * 0.08);
+            let best = |vertical: bool, at: f32, along: f32, range: i64| {
+                (-range..=range)
+                    .map(|d| at + d as f32)
+                    .map(|a| {
+                        let support = self.turned_side_support(r, vertical, a, -along, along);
+                        (support, -(a - at).abs(), a)
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+                    .map_or(at, |best| best.2)
+            };
+            return r.with_sides(
+                best(true, -hw, my, range(r.w)),
+                best(false, -hh, mx, range(r.h)),
+                best(true, hw, my, range(r.w)),
+                best(false, hh, mx, range(r.h)),
+            );
+        }
+        let my = r.h * 0.08;
+        let mx = r.w * 0.08;
+        let best = |vertical: bool, at: f32, from: f32, to: f32, range: i64| {
+            (-range..=range)
+                .map(|d| at + d as f32)
+                .map(|a| (self.side_support(vertical, a, from, to), -(a - at).abs(), a))
+                .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+                .map_or(at, |best| best.2)
+        };
+        let left = best(true, r.x, r.y + my, r.y + r.h - my, range(r.w));
+        let right = best(true, r.x + r.w, r.y + my, r.y + r.h - my, range(r.w));
+        let top = best(false, r.y, r.x + mx, r.x + r.w - mx, range(r.h));
+        let bottom = best(false, r.y + r.h, r.x + mx, r.x + r.w - mx, range(r.h));
+        Rect {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+            a: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Segment {
+    /// position across the segment (x for vertical segments, y for horizontal ones), in the
+    /// middle of the picture
+    at: i64,
+    start: usize,
+    end: usize,
+}
+
+impl Segment {
+    fn len(&self) -> usize {
+        self.end - self.start
+    }
+}
+
+/// Keeps one segment of the adjacent parallel ones (an edge is a few pixels wide).
+fn thin(mut segments: Vec<Segment>) -> Vec<Segment> {
+    segments.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut kept: Vec<Segment> = vec![];
+    for s in segments {
+        if !kept
+            .iter()
+            .any(|k| k.at.abs_diff(s.at) <= 2 && s.start + 2 >= k.start && s.end <= k.end + 2)
+        {
+            kept.push(s);
+        }
+    }
+    kept
+}
+
+/// Rectangles that could be cards, with how well their sides are on edges, best first: with
+/// their sides turned by these degrees, not on the cards found.
+pub fn hypotheses(
+    img: &RgbImage,
+    edges: &Edges,
+    turns: &[f32],
+    found: &[Found],
+) -> Vec<(f32, Rect)> {
+    let all = turns
+        .iter()
+        .flat_map(|&a| turned_hypotheses(img, edges, a, turns, found))
+        .collect();
+    best_apart(all)
+}
+
+/// The rectangles turned by `a` degrees that could be cards (of the `turns` looked for), with
+/// how well their sides are on edges.
+pub fn turned_hypotheses(
+    img: &RgbImage,
+    edges: &Edges,
+    a: f32,
+    turns: &[f32],
+    found: &[Found],
+) -> Vec<(f32, Rect)> {
+    let (w, h) = img.dimensions();
+    let min_len = (w.min(h) as usize / 40).max(20);
+    let mut rects = vec![];
+    // each segment could be a side of a card, shortened by its rounded corners
+    // a side turned a bit is found at the next turns too, shorter: keep the longest
+    let longest = |vertical: bool, s: &Segment, a: f32| {
+        let inner = if vertical { h } else { w } as f32;
+        let slope = if vertical { -1.0 } else { 1.0 } * a.to_radians().tan();
+        let along = (s.start + s.end) / 2;
+        let across = s.at as f32 + (along as f32 - inner / 2.0) * slope;
+        [a - 2.0, a + 2.0]
+            .into_iter()
+            .filter(|b| b.abs() <= TURNS[TURNS.len() - 1])
+            .filter(|b| *b == 0.0 || turns.contains(b))
+            .all(|b| edges.run_through(vertical, along, across, b) <= s.len())
+    };
+    {
+        let (sin, cos) = a.to_radians().sin_cos();
+        let segments = |vertical: bool, min_len: usize| {
+            let all = edges.segments(vertical, min_len, a);
+            all.into_iter().filter(move |s| longest(vertical, s, a))
+        };
+        for s in segments(true, min_len) {
+            // the middle of the side, and the length of the card
+            let y = (s.start + s.end) as f32 / 2.0;
+            let x = s.at as f32 - (y - h as f32 / 2.0) * sin / cos;
+            let full = s.len() as f32 / cos * 1.06;
+            let cw = full * CARD_RATIO;
+            // the card is on one side or the other
+            for side in [1.0, -1.0] {
+                let (cx, cy) = (x + side * cw / 2.0 * cos, y + side * cw / 2.0 * sin);
+                rects.push(Rect {
+                    x: cx - cw / 2.0,
+                    y: cy - full / 2.0,
+                    w: cw,
+                    h: full,
+                    a,
+                });
+            }
+        }
+        for s in segments(false, (min_len as f32 * CARD_RATIO) as usize) {
+            let x = (s.start + s.end) as f32 / 2.0;
+            let y = s.at as f32 + (x - w as f32 / 2.0) * sin / cos;
+            let full = s.len() as f32 / cos * 1.06;
+            let ch = full / CARD_RATIO;
+            for side in [1.0, -1.0] {
+                let (cx, cy) = (x - side * ch / 2.0 * sin, y + side * ch / 2.0 * cos);
+                rects.push(Rect {
+                    x: cx - full / 2.0,
+                    y: cy - ch / 2.0,
+                    w: full,
+                    h: ch,
+                    a,
+                });
+            }
+        }
+    }
+    let in_picture = |r: &Rect| {
+        r.x >= -r.w * 0.05
+            && r.y >= -r.h * 0.05
+            && r.x + r.w <= w as f32 + r.w * 0.05
+            && r.y + r.h <= h as f32 + r.h * 0.05
+            && r.w >= 20.0
+    };
+    rects
+        .into_iter()
+        .filter(|r| in_picture(r) && !found.iter().any(|f| f.rect.overlap(r) > 0.3))
+        // (turned rectangles are many: only the ones on edges already are moved to them)
+        .filter(|r| r.a == 0.0 || edges.support(r) >= 0.35)
+        .map(|r| edges.snap(&r))
+        .filter(|r| (0.62..0.8).contains(&(r.w / r.h)) && in_picture(r))
+        .map(|r| (edges.support(&r), r))
+        .filter(|(support, _)| *support >= 0.4)
+        .collect()
+}
+
+/// Rectangles, best first, without the near identical ones.
+pub fn best_apart(mut scored: Vec<(f32, Rect)>) -> Vec<(f32, Rect)> {
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // without the near identical ones (their centers are close: the kept ones are found by
+    // their centers)
+    const CELL: f32 = 16.0;
+    let cell = |r: &Rect| {
+        let (x, y) = r.at(0.0, 0.0);
+        ((x / CELL).floor() as i64, (y / CELL).floor() as i64)
+    };
+    let mut kept: Vec<(f32, Rect)> = vec![];
+    let mut cells: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
+    for (support, r) in scored {
+        let (cx, cy) = cell(&r);
+        let near = (cx - 1..=cx + 1)
+            .flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y)))
+            .filter_map(|c| cells.get(&c))
+            .flatten();
+        if !near.into_iter().any(|&k| kept[k].1.iou(&r) > 0.92) {
+            cells.entry((cx, cy)).or_default().push(kept.len());
+            kept.push((support, r));
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turned_cards_are_hypotheses() {
+        // a card turned 6 degrees clockwise, light on a dark table (antialiased, with rounded
+        // corners of 3 mm)
+        let card = Rect {
+            x: 120.0,
+            y: 80.0,
+            w: 143.0,
+            h: 200.0,
+            a: 6.0,
+        };
+        let (sin, cos) = card.a.to_radians().sin_cos();
+        let (cx, cy) = (card.x + card.w / 2.0, card.y + card.h / 2.0);
+        let img = RgbImage::from_fn(400, 360, |x, y| {
+            const N: u32 = 4;
+            let inside = (0..N * N)
+                .filter(|i| {
+                    let px = x as f32 + ((i % N) as f32 + 0.5) / N as f32 - cx;
+                    let py = y as f32 + ((i / N) as f32 + 0.5) / N as f32 - cy;
+                    let (u, v) = (px * cos + py * sin, -px * sin + py * cos);
+                    let radius = card.h * 3.0 / 88.0;
+                    let du = (u.abs() - (card.w / 2.0 - radius)).max(0.0);
+                    let dv = (v.abs() - (card.h / 2.0 - radius)).max(0.0);
+                    u.abs() < card.w / 2.0 && v.abs() < card.h / 2.0 && du.hypot(dv) < radius
+                })
+                .count() as u32;
+            image::Rgb([(40 + inside * 180 / (N * N)) as u8; 3])
+        });
+        let edges = Edges::new(&img);
+        let straight = hypotheses(&img, &edges, &[0.0], &[]);
+        assert!(!straight.iter().any(|(_, r)| r.iou(&card) > 0.9));
+        let turned = hypotheses(&img, &edges, &TURNS, &[]);
+        let (support, found) = turned
+            .iter()
+            .find(|(_, r)| r.iou(&card) > 0.9)
+            .expect("the card is a hypothesis");
+        assert_eq!(found.a, 6.0);
+        assert!(*support > 0.9, "{support}");
+    }
+}

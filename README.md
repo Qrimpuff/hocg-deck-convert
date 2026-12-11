@@ -15,6 +15,7 @@ Formats supported:
 - Proxy sheets (PDF)
 - Price check (with [Yuyu-tei](https://yuyu-tei.jp/top/hocg) or [TGGPlayer](https://www.tcgplayer.com/categories/trading-and-collectible-card-games/hololive-official-card-game))
 - Card list (CSV), for decks and collections
+- Picture of a deck (import only): a screenshot of a deck builder, or a photo
 
 ![hololive OCG Deck Converter](https://qrimpuff.github.io/hocg-deck-convert/assets/image.png)
 
@@ -27,6 +28,13 @@ English names for Japanese cards.
 Import it back to get the same cards, or import your own list: a `Card Number` and a `Quantity`
 column are enough (add `Rarity` or `Set Code` to pick a printing). A `Deck` column (`Oshi`,
 `Main Deck`, `Cheer Deck`) imports a deck. Rows that can't be matched exactly are listed after the import.
+
+### Picture
+
+Import a deck from a picture people post: load it, paste it, or drag and drop it onto the app. Screenshots of deck builders work
+best; photos work when the cards are flat, straight and large enough. The cards are recognized by
+their art, and the number of copies is read from the labels next to them (e.g. "x3"). The cards
+found are outlined on the picture so you can check them. The picture stays on your device.
 
 ## Development
 

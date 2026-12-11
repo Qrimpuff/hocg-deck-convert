@@ -375,6 +375,7 @@ fn App() -> Element {
             }
 
             ModalPopupStack {}
+            picture::DropOverlay {}
         }
     }
 }
@@ -490,6 +491,7 @@ fn Form() -> Element {
                                 Some(DeckType::TabletopSim) => ImageOptions::deck_log(),
                                 Some(DeckType::HoloBuri) => ImageOptions::holodelta(),
                                 Some(DeckType::Csv) => ImageOptions::card_details(),
+                                Some(DeckType::Picture) => ImageOptions::card_details(),
                                 Some(DeckType::OshiPocket) => ImageOptions::holodelta(),
                                 _ => ImageOptions::holodelta(),
                             };
@@ -588,6 +590,7 @@ pub fn ImportPage() -> Element {
                                 "oshipocket" => ImageOptions::holodelta(),
                                 "hocg_tts" => ImageOptions::deck_log(),
                                 "csv" => ImageOptions::card_details(),
+                                "picture" => ImageOptions::card_details(),
                                 _ => ImageOptions::holodelta(),
                             };
                             *import_format.write() = match ev.value().as_str() {
@@ -598,6 +601,7 @@ pub fn ImportPage() -> Element {
                                 "oshipocket" => Some(DeckType::OshiPocket),
                                 "hocg_tts" => Some(DeckType::TabletopSim),
                                 "csv" => Some(DeckType::Csv),
+                                "picture" => Some(DeckType::Picture),
                                 "unknown" => Some(DeckType::Unknown),
                                 _ => None,
                             };
@@ -621,6 +625,11 @@ pub fn ImportPage() -> Element {
                             value: "csv",
                             selected: *import_format.read() == Some(DeckType::Csv),
                             "Card list (CSV)"
+                        }
+                        option {
+                            value: "picture",
+                            selected: *import_format.read() == Some(DeckType::Picture),
+                            "Picture (screenshot or photo)"
                         }
                         option {
                             value: "holoburi",
@@ -672,6 +681,9 @@ pub fn ImportPage() -> Element {
                     db: CARDS_DB.signal(),
                     products: PRODUCTS_DB.signal(),
                 }
+            }
+            if *import_format.read() == Some(DeckType::Picture) {
+                picture::Import { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
             }
             if *import_format.read() == Some(DeckType::Unknown) {
                 UnknownImport { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
