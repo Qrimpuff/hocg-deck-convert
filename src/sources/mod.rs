@@ -25,6 +25,7 @@ pub mod edit_deck;
 pub mod holoburi;
 pub mod holodelta;
 pub mod oshipocket;
+pub mod picture;
 pub mod price_check;
 pub mod products;
 pub mod proxy_sheets;
@@ -42,6 +43,7 @@ pub enum DeckType {
     ProxySheets,
     PriceCheck,
     Csv,
+    Picture,
     Unknown,
 }
 

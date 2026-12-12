@@ -6,8 +6,12 @@ publish = false
 license = "MIT"
 edition = "2024"
 
+[workspace]
+members = ["picture"]
+
 [dependencies]
-hocg-fan-sim-assets-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-assets" }
+hocg-deck-convert-picture = { path = "picture" }
+hocg-fan-sim-assets-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-assets", branch = "feat/art-hash" }
 hocg-fan-sim-prices-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-prices" }
 
 base64 = "0.23.1"
@@ -52,7 +56,25 @@ web-sys = { version = "0.3.107", features = [
     "MediaQueryList",
     "Cache",
     "CacheStorage",
+    "Blob",
+    "CanvasRenderingContext2d",
+    "ClipboardEvent",
+    "DataTransfer",
+    "DataTransferItem",
+    "DataTransferItemList",
+    "Document",
+    "DragEvent",
+    "File",
+    "FileList",
+    "HtmlCanvasElement",
+    "ImageBitmap",
+    "ImageData",
+    "Url",
 ] }
+
+[dev-dependencies]
+# to read test pictures
+image = { version = "0.25.10", default-features = false, features = ["webp", "png", "jpeg"] }
 
 [profile]
 
@@ -65,6 +87,16 @@ inherits = "dev"
 
 [profile.android-dev]
 inherits = "dev"
+
+# reading pictures is several times slower when optimized for size, for little size
+[profile.dev.package.hocg-deck-convert-picture]
+opt-level = 2
+
+[profile.wasm-dev.package.hocg-deck-convert-picture]
+opt-level = 2
+
+[profile.release.package.hocg-deck-convert-picture]
+opt-level = 2
 
 [profile.release]
 opt-level = "z"
