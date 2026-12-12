@@ -1951,10 +1951,12 @@ dependencies = [
 [[package]]
 name = "hocg-fan-sim-assets-cardhash"
 version = "0.1.0"
+source = "git+https://github.com/Qrimpuff/hocg-fan-sim-assets?branch=feat%2Fart-hash#e09d86524ff549f56f7e999f2414a37e0ad0041b"
 
 [[package]]
 name = "hocg-fan-sim-assets-model"
 version = "0.1.0"
+source = "git+https://github.com/Qrimpuff/hocg-fan-sim-assets?branch=feat%2Fart-hash#e09d86524ff549f56f7e999f2414a37e0ad0041b"
 dependencies = [
  "base64 0.22.1",
  "hocg-fan-sim-assets-cardhash",

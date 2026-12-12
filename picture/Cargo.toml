@@ -8,7 +8,7 @@ edition = "2024"
 description = "Finds the hololive OCG cards in a picture, and their number of copies"
 
 [dependencies]
-hocg-fan-sim-assets-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-assets" }
+hocg-fan-sim-assets-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-assets", branch = "feat/art-hash" }
 image = { version = "0.25.10", default-features = false }
 
 [dev-dependencies]

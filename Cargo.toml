@@ -11,7 +11,7 @@ members = ["picture"]
 
 [dependencies]
 hocg-deck-convert-picture = { path = "picture" }
-hocg-fan-sim-assets-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-assets" }
+hocg-fan-sim-assets-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-assets", branch = "feat/art-hash" }
 hocg-fan-sim-prices-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-prices" }
 
 base64 = "0.23.1"
