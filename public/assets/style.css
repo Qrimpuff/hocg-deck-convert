@@ -451,3 +451,82 @@
     background-color: #ff922b;
     color: #1f2937;
 }
+
+.live-camera {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    align-items: flex-start;
+}
+
+.live-camera-view {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    line-height: 0;
+    background-color: #0a0a0a;
+    border-radius: 4px;
+}
+
+.live-camera-view video {
+    max-width: 100%;
+    max-height: 60vh;
+}
+
+/* the video outside the frame is darker */
+.live-camera-frame {
+    position: absolute;
+    border: 3px dashed rgba(255, 255, 255, 0.85);
+    border-radius: 5%;
+    box-shadow: 0 0 0 100vmax rgba(10, 10, 10, 0.35);
+    pointer-events: none;
+}
+
+.live-camera-frame.is-found {
+    border: 3px solid #48c78e;
+}
+
+/* a card is seen, but not recognized for sure */
+.live-camera-frame.is-maybe {
+    border: 3px dashed #ff9f43;
+}
+
+.live-camera-cards {
+    flex: 1 1 16rem;
+    min-width: 0;
+}
+
+.live-camera-card {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.35rem;
+    border: 2px solid transparent;
+    border-radius: 6px;
+}
+
+.live-camera-card.is-found {
+    border-color: #48c78e;
+}
+
+.live-camera-card-details {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: 0;
+    color: inherit;
+}
+
+.live-camera-card img {
+    width: 3rem;
+    height: auto;
+    flex-shrink: 0;
+}
+
+.live-camera-card-name {
+    flex: 1;
+    min-width: 0;
+    line-height: 1.25;
+}
