@@ -4,6 +4,8 @@
 //! Everything runs in the browser: the picture is decoded by the browser (no image codecs in
 //! the app), and never uploaded.
 
+mod camera;
+
 use dioxus::logger::tracing::debug;
 use dioxus::prelude::*;
 use futures::StreamExt;
@@ -388,6 +390,9 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
     let mut progress = use_signal(|| Option::<(f32, bool)>::None);
     let mut error = use_signal(String::new);
     let mut result = use_signal(|| Option::<Shown>::None);
+    let mut camera = use_signal(|| false);
+    // the cards added with the camera, since it is opened
+    let mut camera_added = use_signal(|| 0u32);
 
     let pictures = use_coroutine(
         move |mut pictures: UnboundedReceiver<(web_sys::Blob, ImportMode)>| async move {
@@ -592,7 +597,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
             }
         }
 
-        div { class: "field",
+        div { class: "field is-grouped is-grouped-multiline",
             div { class: "control",
                 div {
                     class: "file",
@@ -617,9 +622,35 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     }
                 }
             }
+            div { class: "control",
+                button {
+                    r#type: "button",
+                    class: "button",
+                    class: if *camera.read() { "is-link is-selected" },
+                    title: if *camera.read() { "Close the camera" } else { "Recognize cards held in front of the camera, one at a time" },
+                    onclick: move |_| {
+                        camera_added.set(0);
+                        camera.toggle();
+                    },
+                    span { class: "icon",
+                        i { class: "fa-solid fa-camera" }
+                    }
+                    if *camera.read() {
+                        span { "Close the camera" }
+                    } else {
+                        span { "Use the camera" }
+                    }
+                }
+            }
+        }
+        div { class: "field",
             p { class: "help",
                 "A screenshot of a deck builder works best, or a photo of cards laid flat. "
-                "You can also paste or drag and drop a picture anywhere into the app. It stays on your device."
+                "You can also paste or drag and drop a picture anywhere into the app, "
+                "or hold cards in front of the camera one at a time. It all stays on your device."
+            }
+            if *camera.read() {
+                camera::Camera { common_deck, db, added: camera_added }
             }
             if let Some((done, sideways)) = *progress.read() {
                 p { class: "help",

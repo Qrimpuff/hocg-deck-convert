@@ -14,6 +14,7 @@ mod hash;
 mod integral;
 mod keystone;
 mod labels;
+mod live;
 mod matcher;
 mod rect;
 mod search;
@@ -24,6 +25,8 @@ pub use image::RgbImage;
 use image::imageops;
 use matcher::Matcher;
 use search::Search;
+
+pub use live::{Guess, Lens};
 
 /// With fewer cards, the picture may be sideways (e.g. a photo taken in portrait of cards in
 /// landscape): it is also read turned a quarter turn each way.

@@ -67,8 +67,14 @@ web-sys = { version = "0.3.107", features = [
     "File",
     "FileList",
     "HtmlCanvasElement",
+    "HtmlMediaElement",
+    "HtmlVideoElement",
     "ImageBitmap",
     "ImageData",
+    "MediaDevices",
+    "MediaStream",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
     "Url",
 ] }
 
@@ -96,6 +102,16 @@ opt-level = 2
 opt-level = 2
 
 [profile.release.package.hocg-deck-convert-picture]
+opt-level = 2
+
+# (the hashes of the pictures and their distances, compared with every card)
+[profile.dev.package.hocg-fan-sim-assets-model]
+opt-level = 2
+
+[profile.wasm-dev.package.hocg-fan-sim-assets-model]
+opt-level = 2
+
+[profile.release.package.hocg-fan-sim-assets-model]
 opt-level = 2
 
 [profile.release]

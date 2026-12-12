@@ -35,7 +35,7 @@ const ART_CANDIDATES: usize = 20;
 const ART_MIN_ACTIVE: usize = 32;
 const ART_MIN_MAG: f32 = 6.0;
 /// A rectangle is a card at this artwork distance at most (cos >= 0.60),
-const ART_ACCEPT: u32 = 196;
+pub const ART_ACCEPT: u32 = 196;
 /// this much closer than any other card's artwork (borderline matches with margin below
 /// `ART_STRONG_MARGIN` also need reasonable whole-card support).
 const ART_MARGIN: u32 = 85;
@@ -82,7 +82,7 @@ impl Matcher {
         }
     }
 
-    fn hash(&self, img: &Integral, r: &Rect) -> ImgHash {
+    pub fn hash(&self, img: &Integral, r: &Rect) -> ImgHash {
         self.hasher.hash(&img.crop(r))
     }
 
