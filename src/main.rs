@@ -21,7 +21,7 @@ use gloo::{
 };
 use hocg_fan_sim_assets_model::{self as hocg, CardOrderingOptions};
 use hocg_fan_sim_assets_model::{CardsDatabase, Language, ProductsDatabase, QnaDatabase};
-use icu_timezone::TimeZoneIdMapper;
+use icu_time::TimeZone;
 use itertools::Itertools;
 use price_check::PriceCache;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -1102,9 +1102,10 @@ pub fn get_local_country() -> Option<String> {
     let local_iana_zone = js_sys::eval("Intl.DateTimeFormat().resolvedOptions().timeZone")
         .ok()?
         .as_string()?;
-    let mapper = TimeZoneIdMapper::new();
-    let borrowed_mapper = mapper.as_borrowed();
-    let bcp47_id = borrowed_mapper.iana_to_bcp47(&local_iana_zone)?;
+    let bcp47_id = TimeZone::from_iana_id(&local_iana_zone);
+    if bcp47_id.is_unknown() {
+        return None;
+    }
     let bcp47_str = bcp47_id.0.as_str();
     if bcp47_str.len() >= 2 {
         // Extract the prefix (e.g., "ca") and convert it to uppercase ("CA")

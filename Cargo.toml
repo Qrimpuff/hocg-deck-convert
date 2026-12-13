@@ -16,7 +16,7 @@ dioxus = { version = "0.7.10", features = ["web", "router"] }
 dioxus-sdk-time = "0.7.0"
 futures = "0.3.34"
 gloo = "0.12.0"
-icu_timezone = { version = "1.5.0", features = ["compiled_data"] }
+icu_time = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # only the codecs the proxy sheets use: no default features, they bring every other format
 image = { version = "0.25.10", default-features = false, features = ["webp"] }
 imageproc = { version = "0.27.0", default-features = false }
