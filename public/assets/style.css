@@ -356,6 +356,99 @@
     white-space: nowrap;
 }
 
+/* card details: the official Q&As */
+.qna-section {
+    border-top: 1px solid var(--bulma-border-weak, #ededed);
+    margin-top: 1rem;
+    padding-top: 0.75rem;
+}
+
+.qna-toggle {
+    align-items: center;
+    display: inline-flex;
+    font-weight: 600;
+}
+
+.qna-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    margin-top: 0.75rem;
+}
+
+.qna {
+    background-color: var(--bulma-scheme-main-bis, #fafafa);
+    border: 1px solid var(--bulma-border-weak, #ededed);
+    border-radius: var(--bulma-radius, 0.375rem);
+    padding: 0.625rem 0.75rem;
+}
+
+.qna-meta {
+    align-items: center;
+    color: var(--bulma-text-weak);
+    display: flex;
+    flex-wrap: wrap;
+    font-size: 0.8em;
+    font-variant-numeric: tabular-nums;
+    gap: 0 0.5rem;
+    margin-bottom: 0.375rem;
+}
+
+/* "Q12 · 2024-09-21" */
+.qna-meta > span + span::before {
+    content: "·";
+    margin-right: 0.5rem;
+}
+
+.qna-meta .tag {
+    font-size: 0.85em;
+    height: 1.6em;
+}
+
+.qna-row {
+    display: grid;
+    gap: 0.5rem;
+    grid-template-columns: 1.5rem 1fr;
+}
+
+.qna-row + .qna-row {
+    margin-top: 0.375rem;
+}
+
+.qna-mark {
+    align-items: center;
+    border-radius: 50%;
+    color: var(--bulma-white, #fff);
+    display: inline-flex;
+    font-size: 0.75rem;
+    font-weight: 700;
+    height: 1.5rem;
+    justify-content: center;
+    width: 1.5rem;
+}
+
+.qna-mark-q {
+    background-color: var(--bulma-link, #485fc7);
+}
+
+.qna-mark-a {
+    background-color: var(--bulma-success, #48c78e);
+}
+
+.qna-question {
+    font-weight: 600;
+    white-space: pre-line;
+}
+
+.qna-answer {
+    white-space: pre-line;
+}
+
+/* "hSD11-006" isn't split on two lines */
+.qna-card-number {
+    white-space: nowrap;
+}
+
 .changelog-dot {
     display: inline-block;
     width: 0.45rem;

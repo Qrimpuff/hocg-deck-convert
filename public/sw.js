@@ -15,13 +15,15 @@ const PRICE_BASE_URL = 'https://qrimpuff.github.io/hocg-fan-sim-prices/';
 
 const CARDS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_cards.json';
 const PRODUCTS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_products.json';
+const QNAS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_qnas.json';
 
 // Databases served from the cache and checked for updates in the background, with the message
-// that tells the pages to load a newer one. The product catalog is optional: while it is missing
-// (an error response), nothing is cached and the pages work without it.
+// that tells the pages to load a newer one. The product catalog and the Q&As are optional: while
+// one is missing (an error response), nothing is cached and the pages work without it.
 const DATABASES = new Map([
   [CARDS_DB_URL, 'CARDS_DB_UPDATED'],
-  [PRODUCTS_DB_URL, 'PRODUCTS_DB_UPDATED']
+  [PRODUCTS_DB_URL, 'PRODUCTS_DB_UPDATED'],
+  [QNAS_DB_URL, 'QNAS_DB_UPDATED']
 ]);
 
 // Static assets that should always be available offline.

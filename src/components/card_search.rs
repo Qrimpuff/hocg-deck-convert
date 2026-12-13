@@ -1,5 +1,7 @@
 use dioxus::{logger::tracing::debug, prelude::*, web::WebEventExt};
-use hocg_fan_sim_assets_model::{self as hocg, CardRarity, CardsDatabase, Localized, SupportType};
+use hocg_fan_sim_assets_model::{
+    self as hocg, CardRarity, CardsDatabase, Localized, QnaDatabase, SupportType,
+};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -9,7 +11,7 @@ use crate::app_state::use_persisted;
 
 use crate::{
     ALL_CARDS_SORTED, CARDS_DB, COMMON_DECK, CardLanguage, CardType, EDIT_DECK, GLOBAL_RARITY,
-    GLOBAL_RELEASE, PRODUCTS_DB,
+    GLOBAL_RELEASE, PRODUCTS_DB, QNAS_DB,
     components::{
         card::{Card, CardNavList},
         modal_popup::ModelPopup,
@@ -402,13 +404,41 @@ pub fn prepare_text_cache(card: &hocg::Card) -> (String, String) {
     )
 }
 
+/// The Q&A searched for, e.g. "Q123", "q123" or "Ｑ123" are "Q123"
+fn qna_number_of(text: &str) -> Option<String> {
+    let text = text.nfkc().collect::<String>();
+    let number = text.strip_prefix(['Q', 'q'])?;
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("Q{}", number.parse::<u32>().ok()?))
+}
+
 // return a list of cards that match the filters
 fn filter_cards(
     all_cards: &[(hocg::Card, (String, String))],
+    qnas: &QnaDatabase,
     filters: Filters,
 ) -> Vec<(hocg::CardIllustration, usize)> {
     let mut filters_texts = filters.texts.into_iter().into_group_map_by(|f| f.field);
     let mut filters_all_card = filters_texts.remove(&FilterField::All);
+    // a Q&A number finds the cards it's about, instead of the text
+    let mut qnas_cards = vec![];
+    if let Some(filters) = filters_all_card.as_mut() {
+        filters.retain(|f| {
+            let qna = (!f.exact_match)
+                .then(|| qna_number_of(&f.text.0))
+                .flatten()
+                .and_then(|number| qnas.get(&number.into()));
+            if let Some(qna) = qna {
+                qnas_cards.push(&qna.referenced_cards);
+            }
+            qna.is_none()
+        });
+        if filters.is_empty() {
+            filters_all_card = None;
+        }
+    }
     let mut filters_all_illust = filters_all_card.clone();
     let mut filters_card_name = filters_texts.remove(&FilterField::CardName);
     let mut filters_oshi_skill = filters_texts.remove(&FilterField::OshiSkill);
@@ -417,6 +447,12 @@ fn filter_cards(
 
     all_cards
         .iter()
+        // filter by Q&A, if specified
+        .filter(|(card, _)| {
+            qnas_cards
+                .iter()
+                .all(|cards| cards.contains(&card.card_number))
+        })
         // filter by card name, if specified
         .filter(|(card, _)| {
             // extract "CardName" filter
@@ -792,7 +828,7 @@ pub fn CardSearch(
             default_filters.clone()
         };
 
-        filter_cards(&all_cards, filters)
+        filter_cards(&all_cards, &QNAS_DB.read(), filters)
     });
 
     // full filtered list (not limited by card_amount) for popup navigation
@@ -1603,8 +1639,30 @@ mod tests {
             .collect()
     }
 
+    fn fixture_qnas() -> QnaDatabase {
+        serde_json::from_str(
+            r#"{
+                "Q1": {
+                    "qna_number": "Q1",
+                    "date": { "jp": "2024-09-21", "en": "2024-11-08" },
+                    "question": { "jp": "Q1", "en": "Q1" },
+                    "answer": { "jp": "A1", "en": "A1" },
+                    "referenced_cards": ["hBP01-007", "hBP01-021"]
+                },
+                "Q2": {
+                    "qna_number": "Q2",
+                    "date": { "jp": "2024-09-21", "en": "2024-11-08" },
+                    "question": { "jp": "Q2", "en": "Q2" },
+                    "answer": { "jp": "A2", "en": "A2" },
+                    "referenced_cards": ["hBP01-021"]
+                }
+            }"#,
+        )
+        .unwrap()
+    }
+
     fn found(filters: Filters) -> Vec<(String, String)> {
-        filter_cards(&fixture_cards(), filters)
+        filter_cards(&fixture_cards(), &fixture_qnas(), filters)
             .into_iter()
             .map(|(illust, _)| (illust.card_number, illust.rarity.to_string()))
             .collect()
@@ -1650,5 +1708,31 @@ mod tests {
         assert!(
             search("basic pr pack vol 13").contains(&("hBP09-094".to_string(), "P".to_string()))
         );
+    }
+
+    #[test]
+    fn search_by_qna_number() {
+        let search = |text: &str| {
+            found(Filters {
+                texts: TextFilter::from_text_field(text),
+                ..Default::default()
+            })
+            .into_iter()
+            .map(|(number, _)| number)
+            .unique()
+            .sorted()
+            .collect_vec()
+        };
+        assert_eq!(search("Q1"), vec!["hBP01-007", "hBP01-021"]);
+        // any case, width, or leading zero
+        assert_eq!(search("q1"), search("Q1"));
+        assert_eq!(search("Ｑ１"), search("Q1"));
+        assert_eq!(search("Q01"), search("Q1"));
+        // with other words
+        assert_eq!(search("Q1 hBP01-007"), vec!["hBP01-007"]);
+        assert_eq!(search("Q1 Q2"), vec!["hBP01-021"]);
+        // not a Q&A: searched as text
+        assert!(search("Q9").is_empty());
+        assert!(search("\"Q1\"").is_empty());
     }
 }
