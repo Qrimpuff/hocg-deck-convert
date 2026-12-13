@@ -449,6 +449,23 @@
     white-space: nowrap;
 }
 
+/* card details: the card named in a Q&A, on hover */
+.qna-card-preview {
+    background-color: var(--bulma-scheme-main-ter, #f5f5f5);
+    border-radius: 4.9% / 3.5%;
+    box-shadow: var(--bulma-shadow, 0 0.5em 1em -0.125em rgba(10, 10, 10, 0.1));
+    overflow: hidden;
+    pointer-events: none;
+    position: fixed;
+    z-index: 100;
+}
+
+.qna-card-preview img {
+    display: block;
+    height: 100%;
+    width: 100%;
+}
+
 .changelog-dot {
     display: inline-block;
     width: 0.45rem;

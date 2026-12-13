@@ -1,6 +1,7 @@
 use std::{cmp::Reverse, ops::Not, sync::OnceLock, vec};
 
 use dioxus::{document::document, prelude::*};
+use gloo::utils::window;
 use hocg_fan_sim_assets_model::{
     self as hocg, Art, CardsDatabase, Keyword, KeywordEffect, OshiSkill, QnaDatabase,
 };
@@ -2144,38 +2145,144 @@ fn QnaText(
                     }
                 }
                 QnaSegment::Card { card_number, name } => rsx! {
-                    a {
-                        href: "#",
-                        role: "button",
-                        class: "qna-card-ref",
-                        title: "Show card details for {card_number}",
-                        onclick: move |evt| {
-                            evt.prevent_default();
-                            let db = CARDS_DB.read();
-                            let mut card = CommonCard::from_card_number(card_number.clone(), 0, &db);
-                            card.amount = COMMON_DECK
-                                .read()
-                                .card_amount(&card.card_number, card.illustration_idx);
-                            let card_type = card.card_type(&db).unwrap_or(CardType::Main);
-                            show_popup(Popup::CardDetails {
-                                card,
-                                card_type,
-                                is_edit: *is_edit.read(),
-                                show_price: *show_price.read(),
-                                nav_cards: vec![],
-                            });
-                            track_event(
-                                EventType::EditDeck,
-                                EventData {
-                                    action: "Q&A card details".into(),
-                                    filter_type: None,
-                                },
-                            );
-                        },
-                        span { class: "qna-card-number", "{card_number}" }
-                        "{name}"
+                    QnaCardLink {
+                        card_number,
+                        name,
+                        is_edit,
+                        show_price,
                     }
                 },
+            }
+        }
+    }
+}
+
+/// How long the card preview is shown before it counts as looked at.
+const QNA_PREVIEW_LOOKED_AT: jiff::SignedDuration = jiff::SignedDuration::from_millis(500);
+
+/// The size of the card preview, in pixels.
+const QNA_PREVIEW_WIDTH: f64 = 200.0;
+const QNA_PREVIEW_HEIGHT: f64 = QNA_PREVIEW_WIDTH * 88.0 / 63.0;
+
+/// Where the card preview goes: above the mouse, or below if there's no room, inside the
+/// window. Not below by default, where the link's tooltip is.
+fn qna_preview_position(x: f64, y: f64) -> (f64, f64) {
+    let gap = 16.0;
+    let (width, height) = (
+        window()
+            .inner_width()
+            .ok()
+            .and_then(|w| w.as_f64())
+            .unwrap_or(f64::MAX),
+        window()
+            .inner_height()
+            .ok()
+            .and_then(|h| h.as_f64())
+            .unwrap_or(f64::MAX),
+    );
+    // centered on the mouse
+    let left = (x - QNA_PREVIEW_WIDTH / 2.0)
+        .min(width - gap - QNA_PREVIEW_WIDTH)
+        .max(gap);
+    let top = if y - gap - QNA_PREVIEW_HEIGHT >= 0.0 || y + gap + QNA_PREVIEW_HEIGHT > height {
+        y - gap - QNA_PREVIEW_HEIGHT
+    } else {
+        y + gap
+    };
+    (left, top.max(0.0))
+}
+
+/// A card named in a Q&A: shows the card on hover, and its details on click.
+#[component]
+fn QnaCardLink(
+    card_number: String,
+    name: String,
+    is_edit: Signal<bool>,
+    show_price: Signal<bool>,
+) -> Element {
+    let mut preview = use_signal(|| None::<(f64, f64)>);
+    // when the preview was shown: cleared by a click, which is tracked on its own
+    let mut preview_since = use_signal(|| None::<jiff::Timestamp>);
+    // with the blurred placeholder while it loads, like the other card images
+    let img = {
+        let db = CARDS_DB.read();
+        let card = CommonCard::from_card_number(card_number.clone(), 0, &db);
+        let img_path =
+            card.image_path(&db, *CARD_DETAILS_LANG.read(), ImageOptions::card_details());
+        let card_type = card.card_type(&db).unwrap_or(CardType::Main);
+        CardImageSource::new(Some(&card), img_path, card_type, &db)
+    };
+
+    // only with a mouse: on touch, the tap shows the details
+    let mut move_preview = move |evt: PointerEvent| {
+        if evt.pointer_type() == "mouse" {
+            let point = evt.client_coordinates();
+            preview.set(Some(qna_preview_position(point.x, point.y)));
+        }
+    };
+    let hide_preview = move |_| {
+        preview.set(None);
+        let looked_at = preview_since.take().is_some_and(|since| {
+            jiff::Timestamp::now().duration_since(since) >= QNA_PREVIEW_LOOKED_AT
+        });
+        if looked_at {
+            track_event(
+                EventType::EditDeck,
+                EventData {
+                    action: "Q&A card preview".into(),
+                    filter_type: None,
+                },
+            );
+        }
+    };
+
+    rsx! {
+        a {
+            href: "#",
+            role: "button",
+            class: "qna-card-ref",
+            title: "Show card details for {card_number}",
+            onpointerenter: move |evt: PointerEvent| {
+                if evt.pointer_type() == "mouse" {
+                    preview_since.set(Some(jiff::Timestamp::now()));
+                }
+                move_preview(evt);
+            },
+            onpointermove: move_preview,
+            onpointerleave: hide_preview,
+            onclick: move |evt| {
+                evt.prevent_default();
+                preview.set(None);
+                preview_since.set(None);
+                let db = CARDS_DB.read();
+                let mut card = CommonCard::from_card_number(card_number.clone(), 0, &db);
+                card.amount = COMMON_DECK
+                    .read()
+                    .card_amount(&card.card_number, card.illustration_idx);
+                let card_type = card.card_type(&db).unwrap_or(CardType::Main);
+                show_popup(Popup::CardDetails {
+                    card,
+                    card_type,
+                    is_edit: *is_edit.read(),
+                    show_price: *show_price.read(),
+                    nav_cards: vec![],
+                });
+                track_event(
+                    EventType::EditDeck,
+                    EventData {
+                        action: "Q&A card details".into(),
+                        filter_type: None,
+                    },
+                );
+            },
+            span { class: "qna-card-number", "{card_number}" }
+            "{name}"
+            if let Some((left, top)) = *preview.read() {
+                span {
+                    class: "qna-card-preview",
+                    style: "left: {left}px; top: {top}px; width: {QNA_PREVIEW_WIDTH}px; height: {QNA_PREVIEW_HEIGHT}px;",
+                    CardImg { img, eager: true }
+                }
             }
         }
     }
