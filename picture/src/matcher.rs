@@ -16,7 +16,14 @@ const MIN_MARGIN: u32 = 30;
 const GRID_ACCEPT: u32 = 180;
 const GRID_MARGIN: u32 = 10;
 /// Hashes closer than this are the same artwork (e.g. reprints, rarities without a foil).
-const SAME_ART: u32 = 100;
+pub(crate) const SAME_ART: u32 = 100;
+/// Maximum whole-card distance between two printings to treat them as the same card layout
+/// (e.g. `C`/`U` vs `S` foil or same-art `P`). Full-art parallels (`SR`/`UR`/`OUR`/`SEC`/`HR`)
+/// differ from standard-frame printings by > 80 even when they share the inner artwork.
+pub(crate) const SAME_LAYOUT: u32 = 80;
+/// Maximum whole-card distance penalty tolerated to prefer a more common printing of the same
+/// layout (scaled down at low distances so crisp digital screenshots keep distinct promos).
+pub(crate) const COMMON_MARGIN: u32 = 20;
 /// The copies of a card are given the printing that is closest to all of them, unless one is
 /// closer to another printing by this much (whole-card distance).
 const PRINTING_MARGIN: u32 = 25;
@@ -50,9 +57,16 @@ const ART_GOOD_MAX_CARD: u32 = 260;
 const GRID_ART_ACCEPT: u32 = 140;
 const GRID_ART_MAX_CARD: u32 = 220;
 /// Artworks closer than this are the same shape (reprints, rarities, color-swapped cheers),
-const ART_SAME: u32 = 120;
+pub(crate) const ART_SAME: u32 = 120;
 /// and are told apart by the whole-card hash when their artwork is about as close.
 const ART_CLOSE: u32 = 36;
+
+/// Distance tolerance for preferring a more common printing at a given match distance: tiny on
+/// crisp digital screenshots (`dist` near 0) and up to [`COMMON_MARGIN`] on noisy photos/frames.
+#[inline]
+pub(crate) fn common_margin(dist: u32) -> u32 {
+    (dist / 4).min(COMMON_MARGIN)
+}
 
 /// A card found in a picture.
 #[derive(Debug, Clone)]
@@ -124,6 +138,29 @@ impl Matcher {
             .filter_map(|&i| Some((art.dist(self.index.entries[i].art.as_ref()?), i)))
             .min()
             .unwrap_or((u32::MAX, 0))
+    }
+
+    /// Picks the most common rarity among `candidates` whose `(distance, entry)` is within
+    /// [`common_margin`] of `best_dist` and shares the same card layout as `best_entry`
+    /// (`<= SAME_LAYOUT`, so full-art parallels are never downgraded to standard-frame printings).
+    pub(crate) fn prefer_common(
+        &self,
+        best_dist: u32,
+        best_entry: usize,
+        candidates: impl IntoIterator<Item = (u32, usize)>,
+    ) -> usize {
+        let best_hash = self.index.entries[best_entry].hash;
+        let limit = best_dist.saturating_add(common_margin(best_dist));
+        candidates
+            .into_iter()
+            .filter(|&(d, i)| {
+                d <= limit && hash::dist(&self.index.entries[i].hash, &best_hash) <= SAME_LAYOUT
+            })
+            .min_by(|&(da, a), &(db, b)| {
+                let (ea, eb) = (&self.index.entries[a], &self.index.entries[b]);
+                (&ea.rarity, da, ea.illustration_idx).cmp(&(&eb.rarity, db, eb.illustration_idx))
+            })
+            .map_or(best_entry, |(_, i)| i)
     }
 
     /// Moves the sides of a rectangle (and turns it when `turns` is true) while it gets closer to
@@ -228,17 +265,30 @@ impl Matcher {
         if dist > accept {
             return None;
         }
-        // the closest match with another artwork (reprints and cheers share artworks)
+        // the closest match with another artwork (reprints and cheers share artworks), while also
+        // preferring a more common printing of the same artwork when visually near-tied
         let hash = self.hash(img, &rect);
         let art = self.index.entries[entry].hash;
-        let second = self
-            .index
-            .entries
-            .iter()
-            .filter(|e| hash::dist(&e.hash, &art) > SAME_ART)
-            .map(|e| hash::dist(&hash, &e.hash))
-            .min()
-            .unwrap_or(1000);
+        let common_limit = dist.saturating_add(common_margin(dist));
+        let mut second = 1000u32;
+        let mut preferred = (
+            &self.index.entries[entry].rarity,
+            dist,
+            self.index.entries[entry].illustration_idx,
+            entry,
+        );
+        for (i, e) in self.index.entries.iter().enumerate() {
+            let d = hash::dist(&hash, &e.hash);
+            let art_dist = hash::dist(&e.hash, &art);
+            if art_dist > SAME_ART {
+                second = second.min(d);
+            } else if art_dist <= SAME_LAYOUT && d <= common_limit {
+                let key = (&e.rarity, d, e.illustration_idx, i);
+                if key < preferred {
+                    preferred = key;
+                }
+            }
+        }
         if second < dist + margin {
             return None;
         }
@@ -267,7 +317,7 @@ impl Matcher {
         Some(Found {
             rect,
             dist,
-            entry,
+            entry: preferred.3,
             second,
             uncertain,
         })
@@ -365,10 +415,13 @@ impl Matcher {
             .collect();
         let card_hash = self.hash(img, &rect);
         let (card_dist, entry) = if same.len() > 1 {
-            same.iter()
+            let scored: Vec<(u32, usize)> = same
+                .iter()
                 .map(|&i| (hash::dist(&card_hash, &self.index.entries[i].hash), i))
-                .min()
-                .unwrap_or((u32::MAX, 0))
+                .collect();
+            let (min_d, min_i) = scored.iter().copied().min().unwrap_or((u32::MAX, entry));
+            let chosen = self.prefer_common(min_d, min_i, scored);
+            (min_d, chosen)
         } else {
             (
                 hash::dist(&card_hash, &self.index.entries[entry].hash),
@@ -434,9 +487,30 @@ impl Matcher {
                 .filter(|&j| !done[j] && !counted[j] && printings.contains(&found[j].entry))
                 .collect();
             let dist = |j: usize, e: usize| hash::dist(&hashes[j], &entries[e].hash);
-            let Some(&best) = printings
+            let sums: Vec<(u32, usize)> = printings
                 .iter()
-                .min_by_key(|&&e| copies.iter().map(|&j| dist(j, e)).sum::<u32>())
+                .map(|&e| (copies.iter().map(|&j| dist(j, e)).sum::<u32>(), e))
+                .collect();
+            let Some(&(min_sum, min_e)) = sums.iter().min() else {
+                continue;
+            };
+            let min_hash = entries[min_e].hash;
+            let per_copy_avg = min_sum / (copies.len() as u32).max(1);
+            let sum_limit =
+                min_sum.saturating_add(common_margin(per_copy_avg) * copies.len() as u32);
+            let Some(&(_, best)) = sums
+                .iter()
+                .filter(|&&(s, e)| {
+                    s <= sum_limit && hash::dist(&entries[e].hash, &min_hash) <= SAME_LAYOUT
+                })
+                .min_by(|&&(sa, a), &&(sb, b)| {
+                    let (ea, eb) = (&entries[a], &entries[b]);
+                    (&ea.rarity, sa, ea.illustration_idx).cmp(&(
+                        &eb.rarity,
+                        sb,
+                        eb.illustration_idx,
+                    ))
+                })
             else {
                 continue;
             };
@@ -449,5 +523,192 @@ impl Matcher {
             }
         }
         entry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::{CardHasher, Entry};
+    use crate::integral::tests::pattern;
+    use hocg_fan_sim_assets_model::CardRarity;
+    use image::RgbImage;
+
+    fn hash_from_bits(flips: usize) -> ImgHash {
+        let mut bytes = [0u8; 72];
+        for bit in 0..flips {
+            bytes[bit / 8] |= 1 << (bit % 8);
+        }
+        ImgHash::new(&bytes, Some([128, 128, 128])).expect("valid hash")
+    }
+
+    /// Creates a real card hash at roughly `target` distance from `img`'s hash by tinting the
+    /// pattern (a realistic proxy for lighting/printing differences in photos).
+    fn hash_near(img: &RgbImage, target: u32) -> ImgHash {
+        let hasher = CardHasher::new();
+        let rect = Rect::upright(0.0, 0.0, img.width() as f32, img.height() as f32);
+        let base = hasher.hash(&Integral::new(img).crop(&rect));
+        let mut best = base;
+        let mut best_err = base.dist(&base).abs_diff(target as u64);
+        for step in 0..=255i16 {
+            let shifted = RgbImage::from_fn(img.width(), img.height(), |x, y| {
+                let [r, g, b] = img.get_pixel(x, y).0;
+                image::Rgb([
+                    (r as i16 + step).clamp(0, 255) as u8,
+                    (g as i16 - step / 2).clamp(0, 255) as u8,
+                    (b as i16 + (step / 3) * if (x + y) % 2 == 0 { 1 } else { -1 }).clamp(0, 255)
+                        as u8,
+                ])
+            });
+            let h = hasher.hash(&Integral::new(&shifted).crop(&rect));
+            let err = hash::dist(&base, &h).abs_diff(target) as u64;
+            if err < best_err {
+                best = h;
+                best_err = err;
+                if err <= 2 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    fn make_entry(
+        card_number: &str,
+        illustration_idx: usize,
+        rarity: CardRarity,
+        hash: ImgHash,
+    ) -> Entry {
+        Entry {
+            card_number: card_number.into(),
+            illustration_idx,
+            rarity,
+            hash,
+            art: None,
+        }
+    }
+
+    fn test_matcher(entries: Vec<Entry>) -> Matcher {
+        Matcher::new(HashIndex {
+            entries,
+            arts: vec![],
+        })
+    }
+
+    #[test]
+    fn prefer_common_respects_scaled_margin() {
+        let m = test_matcher(vec![
+            make_entry("hBP01-009", 1, CardRarity::Promo, hash_from_bits(0)),
+            make_entry("hBP01-009", 0, CardRarity::Common, hash_from_bits(20)),
+        ]);
+        // Noisy photo (dist 80 vs 92, within common_margin(80) == 20): prefers Common.
+        assert_eq!(m.prefer_common(80, 0, [(80, 0), (92, 1)]), 1);
+        // Distinct parallel (dist 60 vs 95, outside common_margin(60) == 15): keeps rarer.
+        assert_eq!(m.prefer_common(60, 0, [(60, 0), (95, 1)]), 0);
+        // Crisp digital screenshot (dist 4 vs 12, outside common_margin(4) == 1): keeps Promo.
+        assert_eq!(m.prefer_common(4, 0, [(4, 0), (12, 1)]), 0);
+    }
+
+    #[test]
+    fn prefer_common_keeps_full_art_when_layout_differs() {
+        // Simulate a full-art SR vs standard-frame RR whose whole-card hashes differ by > SAME_LAYOUT
+        // (like hBP02-033 #2 SR vs #0 RR at distance 154): even when a noisy photo lands within
+        // common_margin of the RR, the full-art SR must not be downgraded.
+        let sr = hash_from_bits(0);
+        let rr = hash_from_bits(180);
+        assert!(hash::dist(&sr, &rr) > SAME_LAYOUT);
+        let m = test_matcher(vec![
+            make_entry("hBP02-033", 2, CardRarity::SpecialRare, sr),
+            make_entry("hBP02-033", 0, CardRarity::DoubleRare, rr),
+        ]);
+        assert_eq!(m.prefer_common(110, 0, [(110, 0), (120, 1)]), 0);
+    }
+
+    #[test]
+    fn prefers_common_printing_when_near_tied() {
+        let img = pattern(120, 168);
+        let integral = Integral::new(&img);
+        let rect = Rect::upright(0.0, 0.0, 120.0, 168.0);
+        let base = CardHasher::new().hash(&integral.crop(&rect));
+        // Noisy photo: Promo is ~80 away, Common is ~90 away (within common_margin(80) == 20),
+        // and both are the same artwork (<= SAME_ART apart).
+        let promo_hash = hash_near(&img, 80);
+        let common_hash = hash_near(&img, 90);
+        assert!(hash::dist(&promo_hash, &common_hash) <= SAME_ART);
+        assert!(hash::dist(&base, &promo_hash) < hash::dist(&base, &common_hash));
+        let other_hash = hash_from_bits(450);
+        let m = test_matcher(vec![
+            make_entry("hBP01-009", 1, CardRarity::Promo, promo_hash),
+            make_entry("hBP01-009", 0, CardRarity::Common, common_hash),
+            make_entry("hBP01-010", 0, CardRarity::Common, other_hash),
+        ]);
+
+        let found = m.try_rect(&integral, rect, false).expect("should match");
+        assert_eq!(m.index.entries[found.entry].rarity, CardRarity::Common);
+        assert_eq!(m.index.entries[found.entry].illustration_idx, 0);
+    }
+
+    #[test]
+    fn keeps_rarer_printing_when_clearly_better_or_crisp_screenshot() {
+        let img = pattern(120, 168);
+        let integral = Integral::new(&img);
+        let rect = Rect::upright(0.0, 0.0, 120.0, 168.0);
+        let other_hash = hash_from_bits(450);
+
+        // (1) Distinct parallel (SR at ~60 beats R at ~95 by > common_margin(60)).
+        let sr_hash = hash_near(&img, 60);
+        let r_hash = hash_near(&img, 95);
+        let m_parallel = test_matcher(vec![
+            make_entry("hBP01-012", 0, CardRarity::Rare, r_hash),
+            make_entry("hBP01-012", 1, CardRarity::SpecialRare, sr_hash),
+            make_entry("hBP01-013", 0, CardRarity::Common, other_hash),
+        ]);
+        let found = m_parallel
+            .try_rect(&integral, rect, false)
+            .expect("should match SR");
+        assert_eq!(
+            m_parallel.index.entries[found.entry].rarity,
+            CardRarity::SpecialRare
+        );
+
+        // (2) Crisp digital screenshot of Promo (dist ~4 vs Common ~18; common_margin(4) == 1).
+        let crisp_promo = hash_near(&img, 4);
+        let crisp_common = hash_near(&img, 18);
+        let m_crisp = test_matcher(vec![
+            make_entry("hBP01-009", 0, CardRarity::Common, crisp_common),
+            make_entry("hBP01-009", 1, CardRarity::Promo, crisp_promo),
+            make_entry("hBP01-010", 0, CardRarity::Common, other_hash),
+        ]);
+        let found = m_crisp
+            .try_rect(&integral, rect, false)
+            .expect("should match crisp Promo");
+        assert_eq!(m_crisp.index.entries[found.entry].rarity, CardRarity::Promo);
+    }
+
+    #[test]
+    fn printings_prefers_common_when_copy_sums_within_tolerance() {
+        let img = pattern(120, 168);
+        let integral = Integral::new(&img);
+        let rect = Rect::upright(0.0, 0.0, 120.0, 168.0);
+
+        // 3 copies in a photo: Promo is ~80 away each, Common is ~90 away each (within tolerance).
+        let promo_hash = hash_near(&img, 80);
+        let common_hash = hash_near(&img, 90);
+        assert!(hash::dist(&promo_hash, &common_hash) <= SAME_ART);
+        let m = test_matcher(vec![
+            make_entry("hBP01-009", 1, CardRarity::Promo, promo_hash),
+            make_entry("hBP01-009", 0, CardRarity::Common, common_hash),
+        ]);
+        let found: Vec<Found> = (0..3)
+            .map(|_| Found {
+                rect,
+                dist: 80,
+                entry: 0,
+                second: 250,
+                uncertain: false,
+            })
+            .collect();
+        let chosen = m.printings(&integral, &found, &[false; 3]);
+        assert_eq!(chosen, vec![1, 1, 1]);
     }
 }

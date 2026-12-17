@@ -7,7 +7,7 @@
 //! the DCT precomputed for that size: it is much faster, and gives the same bits.
 
 use crate::art::ArtTable;
-use hocg_fan_sim_assets_model::{ArtHash, CardsDatabase, ImgHash};
+use hocg_fan_sim_assets_model::{ArtHash, CardRarity, CardsDatabase, ImgHash};
 #[cfg(test)]
 use image::RgbImage;
 
@@ -26,6 +26,7 @@ const WORDS: usize = 9;
 pub struct Entry {
     pub card_number: String,
     pub illustration_idx: usize,
+    pub rarity: CardRarity,
     pub hash: ImgHash,
     /// the hash of its artwork, if it is known
     pub art: Option<ArtHash>,
@@ -48,6 +49,7 @@ impl HashIndex {
                 Some(Entry {
                     card_number: illust.card_number.clone(),
                     illustration_idx,
+                    rarity: illust.rarity.clone(),
                     hash: ImgHash::parse(&illust.img_hash)?,
                     // (the database doesn't have the hashes of the artworks yet)
                     art: ArtHash::parse(&illust.art_hash).or_else(|| table.get(&illust.img_hash)),
