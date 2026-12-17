@@ -637,68 +637,108 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         .map_or((&[][..], ""), |r| (&r.cards[..], &r.summary));
     let unsure = cards.iter().filter(|c| c.unsure).count();
     let uncertain = cards.iter().filter(|c| c.uncertain).count();
+    let is_reading = progress.read().is_some();
+    let has_picture = picture_url.read().is_some() || is_reading;
 
     rsx! {
-        div { class: "field",
-            div { class: "control",
-                div { class: "buttons has-addons",
-                    button {
-                        r#type: "button",
-                        class: "button is-small",
-                        class: if *mode.read() == ImportMode::Replace { "is-link is-selected" },
-                        title: "Replace the current cards",
-                        onclick: move |_| *mode.write() = ImportMode::Replace,
-                        span { class: "icon is-small",
-                            i { class: "fa-solid fa-arrows-rotate" }
-                        }
-                        span { "Replace" }
+        div { class: "picture-header",
+            span { class: "picture-header-label", "Import mode" }
+            div { class: "buttons has-addons mb-0",
+                button {
+                    r#type: "button",
+                    class: "button is-small",
+                    class: if *mode.read() == ImportMode::Replace { "is-link is-selected" },
+                    title: "Replace the current cards",
+                    onclick: move |_| *mode.write() = ImportMode::Replace,
+                    span { class: "icon is-small",
+                        i { class: "fa-solid fa-arrows-rotate" }
                     }
-                    button {
-                        r#type: "button",
-                        class: "button is-small",
-                        class: if *mode.read() == ImportMode::Add { "is-link is-selected" },
-                        title: "Add to the current cards",
-                        onclick: move |_| *mode.write() = ImportMode::Add,
-                        span { class: "icon is-small",
-                            i { class: "fa-solid fa-plus" }
-                        }
-                        span { "Add" }
+                    span { "Replace" }
+                }
+                button {
+                    r#type: "button",
+                    class: "button is-small",
+                    class: if *mode.read() == ImportMode::Add { "is-link is-selected" },
+                    title: "Add to the current cards",
+                    onclick: move |_| *mode.write() = ImportMode::Add,
+                    span { class: "icon is-small",
+                        i { class: "fa-solid fa-plus" }
                     }
+                    span { "Add" }
                 }
             }
         }
 
         div { class: "field",
-            div { class: "control",
-                div {
-                    class: "file",
-                    class: if !file_name.read().is_empty() { "has-name" },
-                    label { "for": "picture_import_file", class: "file-label",
+            if !has_picture {
+                label { "for": "picture_import_file", class: "picture-dropzone",
+                    input {
+                        id: "picture_import_file",
+                        r#type: "file",
+                        class: "picture-file-input",
+                        accept: "image/*",
+                        onchange: from_file,
+                    }
+                    span { class: "icon is-medium picture-dropzone-icon",
+                        i { class: "fa-solid fa-image fa-lg" }
+                    }
+                    span { class: "picture-dropzone-title",
+                        "Choose a picture, drop it here, or paste"
+                    }
+                    span { class: "picture-dropzone-hint",
+                        "Deck builder screenshot or photo of cards laid flat · stays on your device"
+                    }
+                }
+            } else {
+                div { class: "picture-toolbar",
+                    label {
+                        "for": "picture_import_file",
+                        class: "button is-small picture-toolbar-load",
                         input {
                             id: "picture_import_file",
                             r#type: "file",
-                            class: "file-input",
+                            class: "picture-file-input",
                             accept: "image/*",
                             onchange: from_file,
                         }
-                        span { class: "file-cta",
-                            span { class: "file-icon",
-                                i { class: "fa-solid fa-image" }
+                        span { class: "icon is-small",
+                            i { class: "fa-solid fa-image" }
+                        }
+                        span { "Load another…" }
+                    }
+                    if !file_name.read().is_empty() {
+                        span {
+                            class: "picture-toolbar-name",
+                            title: "{file_name}",
+                            "{file_name}"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "button is-small is-light picture-toolbar-clear",
+                        title: "Clear picture",
+                        "aria-label": "Clear picture",
+                        disabled: is_reading,
+                        onclick: move |_| {
+                            *file_name.write() = String::new();
+                            *error.write() = String::new();
+                            *result.write() = None;
+                            if let Some(url) = picture_url.write().take() {
+                                let _ = web_sys::Url::revoke_object_url(&url);
                             }
-                            span { class: "file-label", " Load a picture… " }
+                        },
+                        span { class: "icon is-small",
+                            i { class: "fa-solid fa-xmark" }
                         }
-                        if !file_name.read().is_empty() {
-                            span { class: "file-name", "{file_name}" }
-                        }
+                        span { "Clear" }
                     }
                 }
             }
-            p { class: "help",
-                "A screenshot of a deck builder works best, or a photo of cards laid flat. "
-                "You can also paste or drag and drop a picture anywhere into the app. It stays on your device."
-            }
-            if let Some(p) = *progress.read() {
-                p { class: "help",
+        }
+
+        if let Some(p) = *progress.read() {
+            div { class: "field picture-progress",
+                p { class: "help mt-0 mb-1",
                     if p.sideways {
                         "Few cards found, reading the picture sideways…"
                     } else if p.adjusting_angle {
@@ -713,8 +753,13 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     value: "{(p.done * 100.0).round()}",
                 }
             }
-            p { class: "help is-danger", "{error}" }
-            p { class: "help is-success", "{summary}" }
+        }
+
+        if !error.read().is_empty() {
+            p { class: "help is-danger mb-2", "{error}" }
+        }
+        if !summary.is_empty() {
+            p { class: "help is-success mb-2", "{summary}" }
         }
 
         if unsure > 0 || uncertain > 0 {
@@ -737,7 +782,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             "{uncertain} cards were uncertain matches (highlighted in orange)."
                         }
                     }
-                    " Check them in the deck below."
+                    " Tap a highlighted card on the picture to inspect it, or check the deck."
                 }
             }
         }
@@ -811,6 +856,9 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             }
                         }
                     }
+                }
+                if !cards.is_empty() {
+                    p { class: "help mt-1", "Tap any highlighted card to view details." }
                 }
             }
         }
