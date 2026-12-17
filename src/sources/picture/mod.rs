@@ -8,7 +8,7 @@ use dioxus::logger::tracing::debug;
 use dioxus::prelude::*;
 use futures::StreamExt;
 use gloo::events::{EventListener, EventListenerOptions};
-use hocg_deck_convert_picture::{FoundCard, Reading, RgbImage};
+use hocg_deck_convert_picture::{FoundCard, Library, Reading, RgbImage};
 use serde::Serialize;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -17,6 +17,7 @@ use super::{
     CardsDatabase, CommonCard, CommonDeck, DeckLike, DeckOrPile, DeckType, ImageOptions,
     MergeCommonCards, PileOfCards,
 };
+use crate::components::modal_popup::{Popup, show_popup};
 use crate::tracker::TrackEvent;
 use crate::{
     AUTO_SAVE_DECK, CURRENT_PAGE, CardType, EDIT_DECK, EventType, IMPORT_FORMAT,
@@ -31,6 +32,46 @@ struct DroppedPicture {
 }
 
 static PENDING_PICTURE: GlobalSignal<Option<DroppedPicture>> = Signal::global(|| None);
+static CACHED_LIBRARY: GlobalSignal<Option<(u64, Library)>> = Signal::global(|| None);
+
+/// Order-independent fingerprint of the card-image hashes in `db`, so the precomputed
+/// [`Library`] is reused across imports while the database is unchanged.
+fn db_fingerprint(db: &CardsDatabase) -> u64 {
+    let mut acc = 0u64;
+    let mut count = 0u64;
+    for card in db.values() {
+        for (idx, illust) in card.illustrations.iter().enumerate() {
+            let mut h: u64 = 0xcbf29ce484222325;
+            let mut mix = |bytes: &[u8]| {
+                for &b in bytes {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                h ^= 0xff;
+                h = h.wrapping_mul(0x100000001b3);
+            };
+            mix(&(idx as u64).to_le_bytes());
+            mix(illust.card_number.as_bytes());
+            mix(illust.img_hash.as_bytes());
+            mix(illust.art_hash.as_bytes());
+            acc = acc.wrapping_add(h);
+            count += 1;
+        }
+    }
+    acc ^ count.wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+fn cached_library(db: &CardsDatabase) -> Library {
+    let fp = db_fingerprint(db);
+    if let Some((cached_fp, lib)) = CACHED_LIBRARY.peek().as_ref()
+        && *cached_fp == fp
+    {
+        return lib.clone();
+    }
+    let lib = Library::new(db);
+    *CACHED_LIBRARY.write() = Some((fp, lib.clone()));
+    lib
+}
 
 /// Whether a file name has a common picture extension (when its type is unknown).
 fn is_image_file_name(name: &str) -> bool {
@@ -198,6 +239,30 @@ struct Shown {
     summary: String,
 }
 
+/// Progress while reading a picture.
+#[derive(Clone, Copy, PartialEq)]
+struct ReadProgress {
+    done: f32,
+    sideways: bool,
+    adjusting_angle: bool,
+}
+
+/// Deduplicated `(card, card_type)` list in photo order for navigating [`Popup::CardDetails`].
+fn picture_nav_cards(cards: &[PictureCard], db: &CardsDatabase) -> Vec<(CommonCard, CardType)> {
+    let mut nav: Vec<(CommonCard, CardType)> = Vec::new();
+    for c in cards {
+        let Some(card_type) = c.card.card_type(db) else {
+            continue;
+        };
+        if !nav.iter().any(|(n, _)| {
+            n.card_number == c.card.card_number && n.illustration_idx == c.card.illustration_idx
+        }) {
+            nav.push((c.card.clone(), card_type));
+        }
+    }
+    nav
+}
+
 /// The cards found in a `w` x `h` picture. It is a deck if it has one oshi, otherwise a card
 /// list.
 fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> PictureImport {
@@ -363,9 +428,11 @@ async fn decode(blob: &web_sys::Blob) -> Result<RgbImage, String> {
         draw()
     };
     bitmap.close();
-    let rgb = (rgba?.0.as_chunks::<4>().0.iter())
-        .flat_map(|p| [p[0], p[1], p[2]])
-        .collect();
+    let rgba = rgba?;
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for p in rgba.0.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&p[..3]);
+    }
     RgbImage::from_raw(w, h, rgb).ok_or_else(|| "This picture is too big.".into())
 }
 
@@ -384,8 +451,8 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
     let mut mode = use_signal(|| ImportMode::Replace);
     let mut file_name = use_signal(String::new);
     let mut picture_url = use_signal(|| Option::<String>::None);
-    // while a picture is read: its progress (0 to 1), and if it is read sideways
-    let mut progress = use_signal(|| Option::<(f32, bool)>::None);
+    // while a picture is read: its progress (0 to 1) and active fallback stage
+    let mut progress = use_signal(|| Option::<ReadProgress>::None);
     let mut error = use_signal(String::new);
     let mut result = use_signal(|| Option::<Shown>::None);
 
@@ -404,7 +471,11 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 while let Ok(newer) = pictures.try_recv() {
                     (blob, pic_mode) = newer;
                 }
-                *progress.write() = Some((0.0, false));
+                *progress.write() = Some(ReadProgress {
+                    done: 0.0,
+                    sideways: false,
+                    adjusting_angle: false,
+                });
                 *error.write() = String::new();
                 *result.write() = None;
                 if let Some(url) = picture_url.write().take() {
@@ -421,7 +492,8 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 let imported = match picture {
                     Ok(picture) => {
                         let (w, h) = picture.dimensions();
-                        let mut reading = Reading::new(picture, &db.read());
+                        let library = cached_library(&db.read());
+                        let mut reading = Reading::with_library(picture, library);
                         // a little at a time, so the page stays responsive
                         loop {
                             let start = js_sys::Date::now();
@@ -432,7 +504,11 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             if done {
                                 break;
                             }
-                            *progress.write() = Some((reading.progress(), reading.is_sideways()));
+                            *progress.write() = Some(ReadProgress {
+                                done: reading.progress(),
+                                sideways: reading.is_sideways(),
+                                adjusting_angle: reading.is_adjusting_angle(),
+                            });
                             pause().await;
                             // a new picture replaces this one
                             if let Ok(newer) = pictures.try_recv() {
@@ -621,10 +697,12 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 "A screenshot of a deck builder works best, or a photo of cards laid flat. "
                 "You can also paste or drag and drop a picture anywhere into the app. It stays on your device."
             }
-            if let Some((done, sideways)) = *progress.read() {
+            if let Some(p) = *progress.read() {
                 p { class: "help",
-                    if sideways {
+                    if p.sideways {
                         "Few cards found, reading the picture sideways…"
+                    } else if p.adjusting_angle {
+                        "Adjusting photo angle…"
                     } else {
                         "Reading the picture…"
                     }
@@ -632,7 +710,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 progress {
                     class: "progress is-small is-link",
                     max: "100",
-                    value: "{(done * 100.0).round()}",
+                    value: "{(p.done * 100.0).round()}",
                 }
             }
             p { class: "help is-danger", "{error}" }
@@ -669,37 +747,66 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 div { class: "picture-preview",
                     img { src: "{url}", alt: "Imported picture" }
                     for (i, c) in cards.iter().enumerate() {
-                        div {
-                            key: "{i}",
-                            class: "picture-card",
-                            class: if c.unsure { "is-unsure" },
-                            class: if c.uncertain { "is-uncertain" },
-                            title: if c.uncertain {
-                                format!("{} (uncertain match)", c.card.card_number)
-                            } else {
-                                c.card.card_number.clone()
-                            },
-                            style: format!(
-                                "left: {:.2}%; top: {:.2}%; width: {:.2}%; height: {:.2}%; transform: rotate({:.1}deg);",
-                                c.area[0],
-                                c.area[1],
-                                c.area[2],
-                                c.area[3],
-                                c.angle,
-                            ),
-                            span {
-                                class: "tag is-rounded",
-                                class: if c.unsure {
-                                    "is-warning"
-                                } else if c.uncertain {
-                                    "is-uncertain"
-                                } else {
-                                    "is-success"
-                                },
-                                if c.unsure {
-                                    "?"
-                                } else {
-                                    "×{c.card.amount}"
+                        {
+                            let card = c.card.clone();
+                            rsx! {
+                                button {
+                                    key: "{i}",
+                                    r#type: "button",
+                                    class: "picture-card",
+                                    class: if c.unsure { "is-unsure" },
+                                    class: if c.uncertain { "is-uncertain" },
+                                    title: if c.uncertain {
+                                        format!("{} (uncertain match)", c.card.card_number)
+                                    } else {
+                                        c.card.card_number.clone()
+                                    },
+                                    "aria-label": if c.uncertain {
+                                        format!("Inspect {} (uncertain match)", c.card.card_number)
+                                    } else {
+                                        format!("Inspect {}", c.card.card_number)
+                                    },
+                                    style: format!(
+                                        "left: {:.2}%; top: {:.2}%; width: {:.2}%; height: {:.2}%; transform: rotate({:.1}deg);",
+                                        c.area[0],
+                                        c.area[1],
+                                        c.area[2],
+                                        c.area[3],
+                                        c.angle,
+                                    ),
+                                    onclick: move |_| {
+                                        let db = db.read();
+                                        let Some(card_type) = card.card_type(&db) else {
+                                            return;
+                                        };
+                                        let nav_cards = result
+                                            .read()
+                                            .as_ref()
+                                            .map(|shown| picture_nav_cards(&shown.cards, &db))
+                                            .unwrap_or_default();
+                                        show_popup(Popup::CardDetails {
+                                            card: card.clone(),
+                                            card_type,
+                                            is_edit: false,
+                                            show_price: *SHOW_PRICE.read(),
+                                            nav_cards,
+                                        });
+                                    },
+                                    span {
+                                        class: "tag is-rounded",
+                                        class: if c.unsure {
+                                            "is-warning"
+                                        } else if c.uncertain {
+                                            "is-uncertain"
+                                        } else {
+                                            "is-success"
+                                        },
+                                        if c.unsure {
+                                            "?"
+                                        } else {
+                                            "×{c.card.amount}"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -865,6 +972,45 @@ mod tests {
         let result = apply_import(&existing, &imported, ImportMode::Add, &db);
         assert!(matches!(result, DeckOrPile::Pile(_)));
         assert_eq!(result.name().as_deref(), Some("Draft"));
+    }
+
+    #[test]
+    fn nav_cards_deduplicates_in_photo_order() {
+        let db = fixture_db();
+        let imported = to_import(
+            &[
+                found("hBP01-021", 0, None),
+                found("hBP01-007", 0, None),
+                found("hBP01-021", 0, None),
+                found("hY01-001", 0, None),
+            ],
+            100,
+            100,
+            &db,
+        );
+        let nav = picture_nav_cards(&imported.cards, &db);
+        let summary: Vec<(&str, CardType)> = nav
+            .iter()
+            .map(|(c, t)| (c.card_number.as_str(), *t))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("hBP01-021", CardType::Main),
+                ("hBP01-007", CardType::Oshi),
+                ("hY01-001", CardType::Cheer),
+            ]
+        );
+    }
+
+    #[test]
+    fn db_fingerprint_changes_when_card_changes() {
+        let db = fixture_db();
+        let fp1 = db_fingerprint(&db);
+        assert_eq!(fp1, db_fingerprint(&db));
+        let mut modified = db.clone();
+        modified.remove("hBP01-021");
+        assert_ne!(fp1, db_fingerprint(&modified));
     }
 
     /// Reads the pictures of a folder, and prints what is found in each:

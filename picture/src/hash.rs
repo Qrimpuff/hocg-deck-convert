@@ -8,6 +8,7 @@
 
 use crate::art::ArtTable;
 use hocg_fan_sim_assets_model::{ArtHash, CardsDatabase, ImgHash};
+#[cfg(test)]
 use image::RgbImage;
 
 /// Size a card is reduced to before hashing.
@@ -61,23 +62,55 @@ impl HashIndex {
         Self { entries, arts }
     }
 
-    /// The `n` closest illustrations, closest first: (distance, index of the entry).
-    pub fn closest(&self, hash: &ImgHash, n: usize) -> Vec<(u32, usize)> {
-        let mut all: Vec<_> = self
-            .entries
+    /// The distance to the closest illustration (`u32::MAX` if the index is empty).
+    pub fn min_dist(&self, hash: &ImgHash) -> u32 {
+        self.entries
             .iter()
-            .enumerate()
-            .map(|(i, e)| (dist(hash, &e.hash), i))
-            .collect();
-        let n = n.min(all.len());
-        if n == 0 {
-            return vec![];
-        }
-        all.select_nth_unstable(n - 1);
-        all.truncate(n);
-        all.sort_unstable();
-        all
+            .map(|e| dist(hash, &e.hash))
+            .min()
+            .unwrap_or(u32::MAX)
     }
+
+    /// The `N` closest illustrations, closest first: (distance, index of the entry), and how many
+    /// were found (up to `N`).
+    pub fn closest_top<const N: usize>(&self, hash: &ImgHash) -> ([(u32, usize); N], usize) {
+        top_k(
+            self.entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (dist(hash, &e.hash), i)),
+        )
+    }
+}
+
+/// The `N` smallest `(distance, index)` items in ascending order, without allocating.
+pub(crate) fn top_k<const N: usize>(
+    items: impl Iterator<Item = (u32, usize)>,
+) -> ([(u32, usize); N], usize) {
+    let mut buf = [(u32::MAX, usize::MAX); N];
+    let mut len = 0;
+    if N == 0 {
+        return (buf, 0);
+    }
+    for item in items {
+        if len < N {
+            let mut i = len;
+            while i > 0 && item < buf[i - 1] {
+                buf[i] = buf[i - 1];
+                i -= 1;
+            }
+            buf[i] = item;
+            len += 1;
+        } else if item < buf[N - 1] {
+            let mut i = N - 1;
+            while i > 0 && item < buf[i - 1] {
+                buf[i] = buf[i - 1];
+                i -= 1;
+            }
+            buf[i] = item;
+        }
+    }
+    (buf, len)
 }
 
 /// Distance between two image hashes (see [`ImgHash::dist`]), mostly from 0 to 1000.
@@ -172,14 +205,22 @@ impl CardHasher {
     }
 
     /// The hash of a card of the work size.
+    #[cfg(test)]
     pub fn hash(&self, card: &RgbImage) -> ImgHash {
         debug_assert_eq!(card.dimensions(), (WORK_W, WORK_H));
-        let (w, h) = (WORK_W as usize, WORK_H as usize);
+        self.hash_raw(card.as_raw())
+    }
+
+    /// The hash of a card of the work size, from its raw RGB pixels.
+    pub fn hash_raw(&self, raw: &[u8]) -> ImgHash {
+        const W: usize = WORK_W as usize;
+        const H: usize = WORK_H as usize;
+        debug_assert_eq!(raw.len(), W * H * 3);
         // "saturation gray" and average color, in "CYM" as the assets CLI writes it: its second
         // value is the magenta, and its third the yellow
-        let mut gray = vec![0u8; w * h];
+        let mut gray = [0u8; W * H];
         let mut sums = [0u32; 3];
-        for (g, p) in gray.iter_mut().zip(card.as_raw().as_chunks::<3>().0) {
+        for (g, p) in gray.iter_mut().zip(raw.as_chunks::<3>().0) {
             let max = p[0].max(p[1]).max(p[2]) as usize;
             let min = p[0].min(p[1]).min(p[2]) as usize;
             *g = self.gray[max << 8 | min];
@@ -188,29 +229,29 @@ impl CardHasher {
                 *sum += cmy[*v as usize] as u32;
             }
         }
-        let color = sums.map(|sum| (sum / (w * h) as u32) as u8);
+        let color = sums.map(|sum| (sum / (W * H) as u32) as u8);
         // the middle of the card is blurred (where "SAMPLE" is written on preview images): the
         // CLI blurs 558 pixel high images with a sigma of 20
-        let (top, bottom) = (h * 170 / 560, h * 340 / 560);
+        let (top, bottom) = (H * 170 / 560, H * 340 / 560);
         fast_blur(
-            &mut gray[top * w..bottom * w],
-            w,
+            &mut gray[top * W..bottom * W],
+            W,
             bottom - top,
-            20.0 * h as f32 / 558.0,
+            20.0 * H as f32 / 558.0,
         );
         // resize to the DCT size like the image crate: rows first in floats, then columns
         // rounded to bytes
-        let mut rows = vec![0f32; DCT_SIDE * w];
-        for (out, (top, weights)) in rows.chunks_exact_mut(w).zip(&self.rows) {
+        let mut rows = [0f32; DCT_SIDE * W];
+        for (out, (top, weights)) in rows.as_chunks_mut::<W>().0.iter_mut().zip(&self.rows) {
             for (i, weight) in weights.iter().enumerate() {
-                let src = &gray[(top + i) * w..(top + i + 1) * w];
+                let src = &gray[(top + i) * W..(top + i + 1) * W];
                 for (o, v) in out.iter_mut().zip(src) {
                     *o += *v as f32 * weight;
                 }
             }
         }
         let mut small = [[0f32; DCT_SIDE]; DCT_SIDE];
-        for (row, src) in small.iter_mut().zip(rows.chunks_exact(w)) {
+        for (row, src) in small.iter_mut().zip(rows.as_chunks::<W>().0) {
             for (value, (left, weights)) in row.iter_mut().zip(&self.columns) {
                 let sum: f32 = weights
                     .iter()
@@ -253,7 +294,10 @@ impl CardHasher {
                 push(rows[0][x] < rows[1][x]);
             }
         }
-        let bytes: Vec<u8> = bits.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut bytes = [0u8; WORDS * 8];
+        for (dst, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(bits) {
+            *dst = word.to_le_bytes();
+        }
         ImgHash::new(&bytes, Some(color)).expect("short enough")
     }
 }
@@ -265,22 +309,49 @@ fn fast_blur(pixels: &mut [u8], w: usize, h: usize, sigma: f32) {
     if w == 0 || h == 0 {
         return;
     }
-    let mut line = vec![];
-    let mut sums = vec![0u32; w];
-    for radius in boxes_for_gauss(sigma, 3) {
+    const MAX_W: usize = WORK_W as usize;
+    const MAX_BUF: usize = WORK_W as usize * WORK_H as usize;
+    let radii = boxes_for_gauss(sigma);
+    let max_line = radii
+        .iter()
+        .map(|&r| w + r * 2 + 1)
+        .max()
+        .unwrap_or(0)
+        .max(w * h);
+    if w <= MAX_W && max_line <= MAX_BUF {
+        let mut line = [0u8; MAX_BUF];
+        let mut sums = [0u32; MAX_W];
+        fast_blur_with(pixels, w, h, radii, &mut line[..max_line], &mut sums[..w]);
+    } else {
+        let mut line = vec![0u8; max_line];
+        let mut sums = vec![0u32; w];
+        fast_blur_with(pixels, w, h, radii, &mut line, &mut sums);
+    }
+}
+
+fn fast_blur_with(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    radii: [usize; 3],
+    line: &mut [u8],
+    sums: &mut [u32],
+) {
+    for radius in radii {
         let weight = 1f32 / (radius * 2 + 1) as f32;
         let average = |sum: u32| (sum as f32 * weight + 0.5) as u8;
         // along the rows, with the edge pixels repeated
+        let row_len = w + radius * 2 + 1;
+        let buf = &mut line[..row_len];
         for row in pixels.chunks_exact_mut(w) {
-            line.clear();
-            line.extend(std::iter::repeat_n(row[0], radius));
-            line.extend_from_slice(row);
-            line.extend(std::iter::repeat_n(row[w - 1], radius + 1));
-            let mut sum: u32 = line[..radius * 2 + 1].iter().map(|v| *v as u32).sum();
+            buf[..radius].fill(row[0]);
+            buf[radius..radius + w].copy_from_slice(row);
+            buf[radius + w..row_len].fill(row[w - 1]);
+            let mut sum: u32 = buf[..radius * 2 + 1].iter().map(|v| *v as u32).sum();
             for (x, out) in row.iter_mut().enumerate() {
                 *out = average(sum);
-                sum += line[x + radius * 2 + 1] as u32;
-                sum -= line[x] as u32;
+                sum += buf[x + radius * 2 + 1] as u32;
+                sum -= buf[x] as u32;
             }
         }
         // along the columns: the sums of all the columns at once, a row at a time
@@ -289,37 +360,43 @@ fn fast_blur(pixels: &mut [u8], w: usize, h: usize, sigma: f32) {
             *sum = pixels[x] as u32 * (radius as u32 + 1)
                 + (1..=radius).map(|y| pixels[at(y) + x] as u32).sum::<u32>();
         }
-        line.clear();
-        line.extend_from_slice(pixels);
+        let snap = &mut line[..w * h];
+        snap.copy_from_slice(pixels);
         for y in 0..h {
             let (next, previous) = (at(y + radius + 1), at(y.saturating_sub(radius)));
             let out = &mut pixels[y * w..(y + 1) * w];
-            for (x, (out, sum)) in out.iter_mut().zip(&mut sums).enumerate() {
+            let next_row = &snap[next..next + w];
+            let prev_row = &snap[previous..previous + w];
+            for (((out, sum), &n), &p) in out
+                .iter_mut()
+                .zip(sums.iter_mut())
+                .zip(next_row)
+                .zip(prev_row)
+            {
                 *out = average(*sum);
-                *sum += line[next + x] as u32;
-                *sum -= line[previous + x] as u32;
+                *sum += n as u32;
+                *sum -= p as u32;
             }
         }
     }
 }
 
-/// The radii of box blurs that make a gaussian blur, as in the image crate.
-fn boxes_for_gauss(sigma: f32, n: usize) -> Vec<usize> {
-    let w_ideal = f32::sqrt((12.0 * sigma.powi(2) / (n as f32)) + 1.0);
+/// The radii of the 3 box blurs that make a gaussian blur, as in the image crate.
+fn boxes_for_gauss(sigma: f32) -> [usize; 3] {
+    const N: usize = 3;
+    let w_ideal = f32::sqrt((12.0 * sigma.powi(2) / (N as f32)) + 1.0);
     let mut w_l = w_ideal.floor();
     if w_l % 2.0 == 0.0 {
         w_l -= 1.0;
     }
     let w_u = w_l + 2.0;
-    let m_ideal = 0.25 * (n as f32) * (w_l + 3.0) - 3.0 * sigma.powi(2) * (w_l + 1.0).recip();
+    let m_ideal = 0.25 * (N as f32) * (w_l + 3.0) - 3.0 * sigma.powi(2) * (w_l + 1.0).recip();
     let m = f32::round(m_ideal) as usize;
-    (0..n)
-        .map(|i| if i < m { w_l as usize } else { w_u as usize })
-        .map(|w| {
-            let r = w.saturating_sub(1) / 2;
-            if r % 2 == 0 { r + 1 } else { r }
-        })
-        .collect()
+    std::array::from_fn(|i| {
+        let w = if i < m { w_l as usize } else { w_u as usize };
+        let r = w.saturating_sub(1) / 2;
+        if r % 2 == 0 { r + 1 } else { r }
+    })
 }
 
 #[cfg(test)]
@@ -395,5 +472,18 @@ mod tests {
             let expected = ImgHash::new(expected.as_bytes(), Some(average_color(&card)));
             assert_eq!(Some(hash), expected);
         }
+    }
+
+    #[test]
+    fn top_k_matches_sort() {
+        let items: Vec<(u32, usize)> = (0..200).map(|i| (((i * 73 + 19) % 47) as u32, i)).collect();
+        let mut expected = items.clone();
+        expected.sort_unstable();
+        expected.truncate(15);
+        let (got, len) = top_k::<15>(items.into_iter());
+        assert_eq!(&got[..len], expected.as_slice());
+
+        let (small, small_len) = top_k::<15>([(5, 1), (2, 0), (5, 0)].into_iter());
+        assert_eq!(&small[..small_len], &[(2, 0), (5, 0), (5, 1)]);
     }
 }

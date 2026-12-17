@@ -3,7 +3,7 @@
 //! than the whole card in photos (glossy, worn, foiled...).
 
 use crate::art;
-use crate::hash::{self, CardHasher, HashIndex};
+use crate::hash::{self, CardHasher, HashIndex, WORK_H, WORK_W};
 use crate::integral::Integral;
 use crate::rect::Rect;
 use hocg_fan_sim_assets_model::{ArtHash, ImgHash};
@@ -35,7 +35,7 @@ const ART_CANDIDATES: usize = 20;
 const ART_MIN_ACTIVE: usize = 32;
 const ART_MIN_MAG: f32 = 6.0;
 /// A rectangle is a card at this artwork distance at most (cos >= 0.60),
-const ART_ACCEPT: u32 = 196;
+pub const ART_ACCEPT: u32 = 196;
 /// this much closer than any other card's artwork (borderline matches with margin below
 /// `ART_STRONG_MARGIN` also need reasonable whole-card support).
 const ART_MARGIN: u32 = 85;
@@ -82,17 +82,10 @@ impl Matcher {
         }
     }
 
-    fn hash(&self, img: &Integral, r: &Rect) -> ImgHash {
-        self.hasher.hash(&img.crop(r))
-    }
-
-    /// The distance of a rectangle to the closest illustration.
-    pub fn dist(&self, img: &Integral, r: &Rect) -> u32 {
-        let hash = self.hash(img, r);
-        (self.index.entries.iter())
-            .map(|e| hash::dist(&hash, &e.hash))
-            .min()
-            .unwrap_or(u32::MAX)
+    pub fn hash(&self, img: &Integral, r: &Rect) -> ImgHash {
+        let mut raw = [0u8; (WORK_W * WORK_H * 3) as usize];
+        img.crop_into(r, &mut raw);
+        self.hasher.hash_raw(&raw)
     }
 
     /// The hash of the artwork of a rectangle, if it has enough details to be one (not a flat
@@ -196,6 +189,20 @@ impl Matcher {
     /// Checks if a rectangle is a card, after moving it closer to the card (farther with a
     /// place of a grid of cards: `in_grid`).
     pub fn try_rect(&self, img: &Integral, r: Rect, in_grid: bool) -> Option<Found> {
+        let hash = self.hash(img, &r);
+        let min_d = self.index.min_dist(&hash);
+        self.try_rect_hashed(img, r, &hash, min_d, in_grid)
+    }
+
+    /// Like [`Self::try_rect`], reusing an already-computed hash and closest distance for `r`.
+    pub(crate) fn try_rect_hashed(
+        &self,
+        img: &Integral,
+        r: Rect,
+        hash: &ImgHash,
+        min_d: u32,
+        in_grid: bool,
+    ) -> Option<Found> {
         let (accept, margin) = if in_grid {
             (GRID_ACCEPT, GRID_MARGIN)
         } else {
@@ -203,14 +210,21 @@ impl Matcher {
         };
         // (turned rectangles are on the sides of a card already, when they are on one)
         let near = if r.a == 0.0 { NEAR } else { 10 };
-        let closest = self.index.closest(&self.hash(img, &r), 30);
-        if closest.first()?.0 > accept + near {
+        if min_d > accept + near {
             return None;
         }
-        let candidates: Vec<usize> = closest.into_iter().map(|c| c.1).collect();
+        let (closest, len) = self.index.closest_top::<30>(hash);
+        if len == 0 {
+            return None;
+        }
+        let mut candidates = [0usize; 30];
+        for (dst, &(_, idx)) in candidates[..len].iter_mut().zip(&closest[..len]) {
+            *dst = idx;
+        }
+        let candidates = &candidates[..len];
         // (straight rectangles stay straight: deck lists are)
         let (rect, dist, entry) =
-            self.refine(r, r.a != 0.0, |c| self.closest_of(img, c, &candidates));
+            self.refine(r, r.a != 0.0, |c| self.closest_of(img, c, candidates));
         if dist > accept {
             return None;
         }
@@ -264,46 +278,50 @@ impl Matcher {
     /// for larger or edge-cropped Oshi/Cheer cards in deck-builder screenshots).
     pub fn try_art(&self, img: &Integral, r: Rect, in_columns: bool) -> Option<Found> {
         let art = self.art_hash(img, &r)?;
-        let mut closest: Vec<(u32, usize)> = self.art_distances(&art).collect();
-        if closest.is_empty() {
+        if self.closest_art(&art)? > ART_NEAR {
             return None;
         }
+        const POOL: usize = ART_CANDIDATES * 4;
         // Keep the top distinct card numbers so multi-rarity cards or color-swapped cheers don't
         // crowd out the true card during refinement.
-        let pool = (ART_CANDIDATES * 4).min(closest.len());
-        closest.select_nth_unstable(pool - 1);
-        closest.truncate(pool);
-        closest.sort_unstable();
-        if closest[0].0 > ART_NEAR {
+        let (closest, len) = hash::top_k::<POOL>(self.art_distances(&art));
+        if len == 0 {
             return None;
         }
-        let mut candidates: Vec<usize> = Vec::with_capacity(ART_CANDIDATES);
-        for &(_, i) in &closest {
+        let closest = &closest[..len];
+        let mut candidates = [0usize; ART_CANDIDATES];
+        let mut cand_len = 0;
+        for &(_, i) in closest {
             let cn = self.index.entries[i].card_number.as_str();
-            if !candidates
+            if !candidates[..cand_len]
                 .iter()
                 .any(|&j| self.index.entries[j].card_number == cn)
             {
-                candidates.push(i);
-                if candidates.len() >= ART_CANDIDATES {
+                candidates[cand_len] = i;
+                cand_len += 1;
+                if cand_len >= ART_CANDIDATES {
                     break;
                 }
             }
         }
+        let candidates = &candidates[..cand_len];
         // (with all their printings in the pool: the images of a printing, e.g. in another
         // language, are a bit different, and any of them may be the closest once refined)
-        let printings: Vec<usize> = closest
-            .iter()
-            .map(|&(_, i)| i)
-            .filter(|&i| {
-                let cn = &self.index.entries[i].card_number;
-                candidates
-                    .iter()
-                    .any(|&j| &self.index.entries[j].card_number == cn)
-            })
-            .collect();
+        let mut printings = [0usize; POOL];
+        let mut print_len = 0;
+        for &(_, i) in closest {
+            let cn = &self.index.entries[i].card_number;
+            if candidates
+                .iter()
+                .any(|&j| &self.index.entries[j].card_number == cn)
+            {
+                printings[print_len] = i;
+                print_len += 1;
+            }
+        }
+        let printings = &printings[..print_len];
         let (rect, dist, entry) =
-            self.refine(r, !in_columns, |c| self.closest_art_of(img, c, &printings));
+            self.refine(r, !in_columns, |c| self.closest_art_of(img, c, printings));
         let max_dist = if in_columns {
             GRID_ART_ACCEPT
         } else {
@@ -345,11 +363,15 @@ impl Matcher {
             })
             .map(|&(_, i)| i)
             .collect();
+        let card_hash = self.hash(img, &rect);
         let (card_dist, entry) = if same.len() > 1 {
-            self.closest_of(img, &rect, &same)
+            same.iter()
+                .map(|&i| (hash::dist(&card_hash, &self.index.entries[i].hash), i))
+                .min()
+                .unwrap_or((u32::MAX, 0))
         } else {
             (
-                hash::dist(&self.hash(img, &rect), &self.index.entries[entry].hash),
+                hash::dist(&card_hash, &self.index.entries[entry].hash),
                 entry,
             )
         };
@@ -364,11 +386,10 @@ impl Matcher {
         // When multiple distinct card numbers share the same artwork shape (e.g. color-swapped
         // cheers), flag as uncertain if CardHash cannot cleanly separate the top two card numbers.
         let color_ambiguous = if same.len() > 1 {
-            let h = self.hash(img, &rect);
             let best_cn = self.index.entries[entry].card_number.as_str();
             same.iter()
                 .filter(|&&i| self.index.entries[i].card_number != best_cn)
-                .map(|&i| hash::dist(&h, &self.index.entries[i].hash))
+                .map(|&i| hash::dist(&card_hash, &self.index.entries[i].hash))
                 .min()
                 .is_some_and(|other| other < card_dist + 20)
         } else {

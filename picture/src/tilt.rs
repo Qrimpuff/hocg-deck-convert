@@ -16,10 +16,22 @@ const BINS_PER_DEGREE: f32 = 4.0;
 const EDGE_THRESHOLD: f32 = 400.0;
 
 /// How much the lines of a picture are turned clockwise, in degrees, if it is tilted.
+#[cfg(test)]
 pub fn measure(img: &RgbImage) -> Option<f32> {
+    measure_with(img, |_, _, _, _, _| {})
+}
+
+/// How much the lines of a picture are turned clockwise, in degrees, if it is tilted, while also
+/// passing each strong edge `(x, y, gx, gy, strength)` to `on_edge` so a caller can reuse the
+/// same edge pass (e.g. for [`crate::keystone`]) when the picture is not tilted.
+pub(crate) fn measure_with(
+    img: &RgbImage,
+    mut on_edge: impl FnMut(usize, usize, f32, f32, f32),
+) -> Option<f32> {
     let bins = (2.0 * MAX_TILT * BINS_PER_DEGREE) as usize + 1;
     let mut hist = vec![0.0f32; bins];
-    for_each_edge(img, |_, _, gx, gy, strength| {
+    for_each_edge(img, |x, y, gx, gy, strength| {
+        on_edge(x, y, gx, gy, strength);
         // the direction across the edge, the same for edges a quarter turn apart
         let angle = gy.atan2(gx).to_degrees().rem_euclid(90.0);
         let angle = if angle > 45.0 { angle - 90.0 } else { angle };
@@ -64,7 +76,7 @@ pub fn for_each_edge(img: &RgbImage, mut f: impl FnMut(usize, usize, f32, f32, f
         .pixels()
         .map(|p| p.0[0] as f32 * 0.299 + p.0[1] as f32 * 0.587 + p.0[2] as f32 * 0.114)
         .collect();
-    let luma = blur(&blur(&luma, w, h, 1), w, h, w);
+    let luma = blur_cols(&blur_rows(&luma, w), w, h);
     for y in 1..h - 1 {
         for x in 1..w - 1 {
             let l = |dx: usize, dy: usize| luma[(y + dy - 1) * w + x + dx - 1];
@@ -78,23 +90,49 @@ pub fn for_each_edge(img: &RgbImage, mut f: impl FnMut(usize, usize, f32, f32, f
     }
 }
 
-/// The values blurred along a direction (`step`: 1 along rows, the width along columns), with
-/// a 1 4 6 4 1 kernel (the sides are kept).
-fn blur(values: &[f32], w: usize, h: usize, step: usize) -> Vec<f32> {
-    let len = if step == 1 { w } else { h };
-    (0..values.len())
-        .map(|i| {
-            let at = if step == 1 { i % w } else { i / w };
-            if at < 2 || at + 2 >= len {
-                return values[i];
-            }
-            (values[i - 2 * step]
-                + values[i + 2 * step]
-                + 4.0 * (values[i - step] + values[i + step])
-                + 6.0 * values[i])
-                / 16.0
-        })
-        .collect()
+/// Blurs along each row with a `1 4 6 4 1` kernel (keeping the 2 border columns), using
+/// contiguous loops so LLVM can auto-vectorize without per-pixel divisions.
+fn blur_rows(values: &[f32], w: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; values.len()];
+    for (src, dst) in values.chunks_exact(w).zip(out.chunks_exact_mut(w)) {
+        if w < 5 {
+            dst.copy_from_slice(src);
+            continue;
+        }
+        dst[0] = src[0];
+        dst[1] = src[1];
+        for x in 2..w - 2 {
+            dst[x] =
+                (src[x - 2] + src[x + 2] + 4.0 * (src[x - 1] + src[x + 1]) + 6.0 * src[x]) / 16.0;
+        }
+        dst[w - 2] = src[w - 2];
+        dst[w - 1] = src[w - 1];
+    }
+    out
+}
+
+/// Blurs along each column with a `1 4 6 4 1` kernel (keeping the 2 border rows), sweeping
+/// row-by-row for stride-1 SIMD vectorization.
+fn blur_cols(values: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; values.len()];
+    if h < 5 {
+        out.copy_from_slice(values);
+        return out;
+    }
+    out[..2 * w].copy_from_slice(&values[..2 * w]);
+    for y in 2..h - 2 {
+        let r0 = &values[(y - 2) * w..(y - 1) * w];
+        let r1 = &values[(y - 1) * w..y * w];
+        let r2 = &values[y * w..(y + 1) * w];
+        let r3 = &values[(y + 1) * w..(y + 2) * w];
+        let r4 = &values[(y + 2) * w..(y + 3) * w];
+        let dst = &mut out[y * w..(y + 1) * w];
+        for x in 0..w {
+            dst[x] = (r0[x] + r4[x] + 4.0 * (r1[x] + r3[x]) + 6.0 * r2[x]) / 16.0;
+        }
+    }
+    out[(h - 2) * w..].copy_from_slice(&values[(h - 2) * w..]);
+    out
 }
 
 /// A picture turned clockwise by some degrees, on a canvas that holds all of it.

@@ -279,15 +279,23 @@ impl Search {
                 let (r, between) = all[i];
                 // the place in the grid, or the card sides next to it
                 let snapped = self.edges.snap(&r);
-                let r = if (snapped.w / r.w - 1.0).abs() < 0.05
+                let r_hash = m.hash(img, &r);
+                let r_dist = m.index.min_dist(&r_hash);
+                let (r, hash, min_d) = if snapped != r
+                    && (snapped.w / r.w - 1.0).abs() < 0.05
                     && (snapped.h / r.h - 1.0).abs() < 0.05
-                    && m.dist(img, &snapped) < m.dist(img, &r)
                 {
-                    snapped
+                    let s_hash = m.hash(img, &snapped);
+                    let s_dist = m.index.min_dist(&s_hash);
+                    if s_dist < r_dist {
+                        (snapped, s_hash, s_dist)
+                    } else {
+                        (r, r_hash, r_dist)
+                    }
                 } else {
-                    r
+                    (r, r_hash, r_dist)
                 };
-                match m.try_rect(img, r, between) {
+                match m.try_rect_hashed(img, r, &hash, min_d, between) {
                     // far matches need to look like a card too
                     Some(f) => {
                         if (f.dist <= ACCEPT || self.edges.support(&f.rect) >= 0.4)

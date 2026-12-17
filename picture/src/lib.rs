@@ -24,6 +24,7 @@ pub use image::RgbImage;
 use image::imageops;
 use matcher::Matcher;
 use search::Search;
+use std::sync::Arc;
 
 /// With fewer cards, the picture may be sideways (e.g. a photo taken in portrait of cards in
 /// landscape): it is also read turned a quarter turn each way.
@@ -47,14 +48,28 @@ pub struct FoundCard {
     pub uncertain: bool,
 }
 
+/// Precomputed card-database hashes and lookup tables, reusable across pictures.
+#[derive(Clone)]
+pub struct Library {
+    matcher: Arc<Matcher>,
+}
+
+impl Library {
+    pub fn new(db: &CardsDatabase) -> Self {
+        Self {
+            matcher: Arc::new(Matcher::new(hash::HashIndex::new(db))),
+        }
+    }
+}
+
 /// What is done before the search of the cards.
-#[derive(Debug, Clone, Copy, PartialEq)]
 enum Prepared {
     Nothing,
-    /// the tilt of the picture is measured, if it is tilted
-    Tilt(Option<f32>),
-    /// the picture is straightened
-    Straight,
+    /// the tilt of the picture is measured, if it is tilted (with near-upright edges kept for
+    /// keystone if the picture wasn't tilted)
+    Tilt(Option<f32>, Option<keystone::Samples>),
+    /// the picture is straightened (carrying near-upright edges if it wasn't tilted)
+    Straight(Option<keystone::Samples>),
     /// how much narrower its top is than its bottom, if it is a photo taken at an angle
     Keystone(Option<f32>),
     /// the picture is seen from above
@@ -73,16 +88,6 @@ enum Turn {
     Left,
 }
 
-/// A search of the picture, as it was read.
-struct Best {
-    turn: Turn,
-    search: Search,
-    /// the view from above it was done in, if the picture was taken at an angle
-    above: Option<keystone::Keystone>,
-    /// the size of the picture (before it is turned sideways)
-    size: (u32, u32),
-}
-
 /// The reading of a picture, a step at a time: each step is short (a few milliseconds), so a
 /// page can stay responsive between steps.
 ///
@@ -92,7 +97,7 @@ struct Best {
 /// let cards = reading.cards();
 /// ```
 pub struct Reading {
-    matcher: Matcher,
+    matcher: Arc<Matcher>,
     /// the size of the picture
     size: (u32, u32),
     /// the picture, straightened when it is tilted
@@ -110,16 +115,20 @@ pub struct Reading {
     above: Option<keystone::Keystone>,
     turn: Turn,
     search: Search,
-    /// the best search done
-    best: Option<Best>,
+    /// the cards of the best search done (mapped back through its view from above, if any)
+    best: Option<Vec<FoundCard>>,
     cards: Vec<FoundCard>,
     done: bool,
 }
 
 impl Reading {
     pub fn new(picture: RgbImage, db: &CardsDatabase) -> Self {
+        Self::with_library(picture, Library::new(db))
+    }
+
+    pub fn with_library(picture: RgbImage, library: Library) -> Self {
         Self {
-            matcher: Matcher::new(hash::HashIndex::new(db)),
+            matcher: library.matcher,
             size: picture.dimensions(),
             picture,
             prepared: Prepared::Nothing,
@@ -137,62 +146,80 @@ impl Reading {
 
     /// Does a step of the reading. Returns `true` when it is done.
     pub fn step(&mut self) -> bool {
-        match self.prepared {
-            Prepared::Nothing => {
-                self.prepared = Prepared::Tilt(tilt::measure(&self.picture));
-                return false;
-            }
-            Prepared::Tilt(tilt) => {
-                if let Some(degrees) = tilt {
+        if !matches!(self.prepared, Prepared::Search) {
+            match std::mem::replace(&mut self.prepared, Prepared::Search) {
+                Prepared::Nothing => {
                     let (w, h) = self.picture.dimensions();
-                    let turned = tilt::Turned::new(-degrees, w, h);
-                    self.picture = turned.turn(&self.picture);
-                    self.straightened = Some((turned, degrees));
+                    let mut samples = keystone::Samples::new(w, h);
+                    let tilt = tilt::measure_with(&self.picture, |x, y, gx, gy, strength| {
+                        samples.push(x, y, gx, gy, strength);
+                    });
+                    self.prepared = Prepared::Tilt(tilt, tilt.is_none().then_some(samples));
                 }
-                self.prepared = Prepared::Straight;
-                return false;
-            }
-            Prepared::Straight => {
-                self.prepared = Prepared::Keystone(keystone::measure(&self.picture));
-                return false;
-            }
-            Prepared::Keystone(top) => {
-                if let Some(top) = top {
-                    let straight = std::mem::take(&mut self.picture);
-                    let (w, h) = straight.dimensions();
-                    let above = keystone::Keystone::new(top, w, h, keystone::TALLER[0]);
-                    self.picture = above.warp(&straight);
-                    self.above = Some(above);
-                    self.keystone = Some((top, straight));
+                Prepared::Tilt(tilt, samples) => {
+                    let samples = if let Some(degrees) = tilt {
+                        let (w, h) = self.picture.dimensions();
+                        let turned = tilt::Turned::new(-degrees, w, h);
+                        self.picture = turned.turn(&self.picture);
+                        self.straightened = Some((turned, degrees));
+                        None
+                    } else {
+                        samples
+                    };
+                    self.prepared = Prepared::Straight(samples);
                 }
-                self.prepared = Prepared::Above;
-                return false;
+                Prepared::Straight(samples) => {
+                    let top = match samples {
+                        Some(samples) => samples.measure(),
+                        None => keystone::measure(&self.picture),
+                    };
+                    self.prepared = Prepared::Keystone(top);
+                }
+                Prepared::Keystone(top) => {
+                    if let Some(top) = top {
+                        let straight = std::mem::take(&mut self.picture);
+                        let (w, h) = straight.dimensions();
+                        let above = keystone::Keystone::new(top, w, h, keystone::TALLER[0]);
+                        self.picture = above.warp(&straight);
+                        self.above = Some(above);
+                        self.keystone = Some((top, straight));
+                    }
+                    self.prepared = Prepared::Above;
+                }
+                Prepared::Above => {
+                    self.search = Search::new(self.picture.clone());
+                    self.prepared = Prepared::Search;
+                }
+                Prepared::Search => unreachable!(),
             }
-            Prepared::Above => {
-                self.search = Search::new(self.picture.clone());
-                self.prepared = Prepared::Search;
-                return false;
-            }
-            Prepared::Search => {}
+            return false;
         }
         if self.done || !self.search.step(&self.matcher) {
             return self.done;
         }
-        // keep the search that found the most cards
+        // keep the cards of the search that found the most, and drop the search buffers right away
         let search = std::mem::replace(&mut self.search, Search::new(RgbImage::new(0, 0)));
         let count = search.found().len();
-        let best_count = |best: &Option<Best>| best.as_ref().map_or(0, |b| b.search.found().len());
-        if (self.turn == Turn::Upright || count >= SIDEWAYS_CARDS) && count > best_count(&self.best)
+        let best_count = self.best.as_ref().map_or(0, Vec::len);
+        if (self.turn == Turn::Upright || count >= SIDEWAYS_CARDS) && count > best_count
             || self.best.is_none()
         {
-            self.best = Some(Best {
-                turn: self.turn,
-                search,
-                above: self.above.clone(),
-                size: self.picture.dimensions(),
-            });
+            let size = if self.turn == Turn::Upright {
+                search.image().dimensions()
+            } else {
+                self.picture.dimensions()
+            };
+            let mut cards = found_cards(&self.matcher, &search, self.turn, size);
+            // where the cards are in the photo taken at an angle
+            if let Some(above) = &self.above {
+                for card in &mut cards {
+                    card.rect = above.rect_back(card.rect);
+                }
+            }
+            self.best = Some(cards);
         }
-        let few = best_count(&self.best) < FEW_CARDS;
+        drop(search);
+        let few = self.best.as_ref().map_or(0, Vec::len) < FEW_CARDS;
         let next = match self.turn {
             Turn::Upright if few => Some(Turn::Right),
             Turn::Right if few => Some(Turn::Left),
@@ -205,28 +232,28 @@ impl Reading {
             };
             self.turn = turn;
             self.search = Search::new(picture);
-        } else if let Some((top, straight)) = &self.keystone
-            && let Some(&taller) = keystone::TALLER.get(self.view + 1)
+        } else if let Some(&taller) = keystone::TALLER.get(self.view + 1)
+            && self.keystone.is_some()
         {
-            // the next view from above, taller
+            // the next view from above, taller (drop view 0's picture first to cap peak memory)
+            self.picture = RgbImage::new(0, 0);
+            let last_view = keystone::TALLER.get(self.view + 2).is_none();
+            let (top, straight) = if last_view {
+                self.keystone.take().expect("checked is_some")
+            } else {
+                let (top, straight) = self.keystone.as_ref().expect("checked is_some");
+                (*top, straight.clone())
+            };
             let (w, h) = straight.dimensions();
-            let above = keystone::Keystone::new(*top, w, h, taller);
-            self.picture = above.warp(straight);
+            let above = keystone::Keystone::new(top, w, h, taller);
+            let warped = above.warp(&straight);
+            drop(straight);
             self.above = Some(above);
             self.view += 1;
             self.turn = Turn::Upright;
-            self.search = Search::new(self.picture.clone());
+            self.search = Search::new(warped);
         } else {
-            self.cards = self.best.as_ref().map_or(vec![], |best| {
-                let mut cards = found_cards(&self.matcher, &best.search, best.turn, best.size);
-                // where the cards are in the photo taken at an angle
-                if let Some(above) = &best.above {
-                    for card in &mut cards {
-                        card.rect = above.rect_back(card.rect);
-                    }
-                }
-                cards
-            });
+            self.cards = self.best.take().unwrap_or_default();
             // where the cards are in the original picture (inside its bounds)
             let (orig_w, orig_h) = self.size;
             if let Some((turned, degrees)) = &self.straightened {
@@ -241,6 +268,8 @@ impl Reading {
                 let (x1, y1) = ((x + rw).min(orig_w as f32), (y + rh).min(orig_h as f32));
                 card.rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
             }
+            self.picture = RgbImage::new(0, 0);
+            self.keystone = None;
             self.done = true;
         }
         self.done
@@ -248,7 +277,7 @@ impl Reading {
 
     /// From 0 to 1, for the current turn of the picture.
     pub fn progress(&self) -> f32 {
-        match (self.done, self.prepared) {
+        match (self.done, &self.prepared) {
             (true, _) => 1.0,
             (_, Prepared::Search) => self.search.progress(),
             _ => 0.0,
@@ -258,6 +287,11 @@ impl Reading {
     /// The picture is read turned sideways, because few cards were found upright.
     pub fn is_sideways(&self) -> bool {
         self.turn != Turn::Upright
+    }
+
+    /// The picture is being reread with a taller perspective correction.
+    pub fn is_adjusting_angle(&self) -> bool {
+        self.view > 0
     }
 
     /// The cards in the picture, row by row (when done).
@@ -360,5 +394,17 @@ mod tests {
                 [5.0, 2.0, 4.0, 6.0]
             );
         }
+    }
+
+    #[test]
+    fn reading_with_shared_library_finishes() {
+        let db = CardsDatabase::new();
+        let library = Library::new(&db);
+        let picture = RgbImage::from_pixel(40, 30, image::Rgb([128; 3]));
+        let mut reading = Reading::with_library(picture, library.clone());
+        assert!(!reading.is_adjusting_angle());
+        while !reading.step() {}
+        assert!(reading.cards().is_empty());
+        assert_eq!(reading.progress(), 1.0);
     }
 }

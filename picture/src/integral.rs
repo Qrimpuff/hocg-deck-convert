@@ -38,45 +38,78 @@ impl Integral {
 
     /// A rectangle of the picture reduced (or enlarged) to the size cards are hashed at, each
     /// pixel the average of its area.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn crop(&self, r: &Rect) -> RgbImage {
+        let mut out = vec![0u8; (WORK_W * WORK_H * 3) as usize];
+        self.crop_into(r, (&mut out[..]).try_into().unwrap());
+        RgbImage::from_raw(WORK_W, WORK_H, out).unwrap_or_default()
+    }
+
+    /// Writes the reduced RGB pixels of `r` directly into a caller-supplied buffer (zero heap
+    /// allocations).
+    pub fn crop_into(&self, r: &Rect, out: &mut [u8; (WORK_W * WORK_H * 3) as usize]) {
         if r.a == 0.0 {
-            self.crop_upright(r.x, r.y, r.w, r.h)
+            self.crop_upright_into(r.x, r.y, r.w, r.h, out);
         } else {
-            self.crop_turned(r.x, r.y, r.w, r.h, r.a)
+            self.crop_turned_into(r.x, r.y, r.w, r.h, r.a, out);
         }
     }
 
+    #[cfg(test)]
     fn crop_upright(&self, x: f32, y: f32, w: f32, h: f32) -> RgbImage {
+        let mut out = vec![0u8; (WORK_W * WORK_H * 3) as usize];
+        self.crop_upright_into(x, y, w, h, (&mut out[..]).try_into().unwrap());
+        RgbImage::from_raw(WORK_W, WORK_H, out).unwrap_or_default()
+    }
+
+    fn crop_upright_into(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        out: &mut [u8; (WORK_W * WORK_H * 3) as usize],
+    ) {
+        const W: usize = WORK_W as usize;
+        const H: usize = WORK_H as usize;
         // the areas of the pixels, at least a pixel of the picture
-        let areas = |start: f32, len: f32, steps: u32, limit: usize| -> Vec<(usize, usize)> {
-            let at = |i: u32| {
-                let v = (start + len * i as f32 / steps as f32).round().max(0.0) as usize;
+        let area = |start: f32, len: f32, steps: usize, limit: usize, i: usize| {
+            let at = |k: usize| {
+                let v = (start + len * k as f32 / steps as f32).round().max(0.0) as usize;
                 v.min(limit)
             };
-            (0..steps)
-                .map(|i| {
-                    let from = at(i).min(limit - 1);
-                    (from, at(i + 1).max(from + 1))
-                })
-                .collect()
+            let from = at(i).min(limit - 1);
+            (from, at(i + 1).max(from + 1))
         };
-        let columns = areas(x, w, WORK_W, self.width);
-        let rows = areas(y, h, WORK_H, self.height);
+        let raw_cols: [(usize, usize); W] = std::array::from_fn(|i| area(x, w, W, self.width, i));
+        let rows: [(usize, usize); H] = std::array::from_fn(|i| area(y, h, H, self.height, i));
         // the sums of the rows of an area, at each side of the columns
-        let mut sides: Vec<usize> = columns.iter().flat_map(|c| [c.0, c.1]).collect();
+        let mut sides = [0usize; W * 2];
+        for (i, &(x0, x1)) in raw_cols.iter().enumerate() {
+            sides[i * 2] = x0;
+            sides[i * 2 + 1] = x1;
+        }
         sides.sort_unstable();
-        sides.dedup();
+        let mut n_sides = 0usize;
+        for i in 0..sides.len() {
+            if n_sides == 0 || sides[i] != sides[n_sides - 1] {
+                sides[n_sides] = sides[i];
+                n_sides += 1;
+            }
+        }
+        let sides = &sides[..n_sides];
         let side = |x: usize| sides.binary_search(&x).unwrap_or_default();
-        let columns: Vec<_> = columns
-            .iter()
-            .map(|&(x0, x1)| (side(x0), side(x1), x1 - x0))
-            .collect();
-        let mut sums = vec![[0u32; 3]; sides.len()];
+        let columns: [(usize, usize, usize); W] = std::array::from_fn(|i| {
+            let (x0, x1) = raw_cols[i];
+            (side(x0), side(x1), x1 - x0)
+        });
+        let mut sums = [[0u32; 3]; W * 2];
+        let sums = &mut sums[..sides.len()];
         let stride = self.width + 1;
-        let mut out = Vec::with_capacity((WORK_W * WORK_H * 3) as usize);
+        let mut dst = 0usize;
         for &(y0, y1) in &rows {
             let (top, bottom) = (&self.sums[y0 * stride..], &self.sums[y1 * stride..]);
-            for (sum, &x) in sums.iter_mut().zip(&sides) {
+            for (sum, &x) in sums.iter_mut().zip(sides) {
                 // the sums of large pictures overflow, but their differences are right
                 *sum = [0, 1, 2].map(|c| bottom[x][c].wrapping_sub(top[x][c]));
             }
@@ -85,18 +118,33 @@ impl Integral {
                 // the rounded average: (sum + n / 2) / n, without integer divisions (exact:
                 // the quotient is at least 0.5 / n from a whole number)
                 let inverse = 1.0 / n as f32;
-                out.extend([0, 1, 2].map(|c| {
+                for c in 0..3 {
                     let v = sums[right][c].wrapping_sub(sums[left][c]);
-                    (((v + n / 2) as f32 + 0.5) * inverse) as u8
-                }));
+                    out[dst + c] = (((v + n / 2) as f32 + 0.5) * inverse) as u8;
+                }
+                dst += 3;
             }
         }
+    }
+
+    #[cfg(test)]
+    fn crop_turned(&self, x: f32, y: f32, w: f32, h: f32, degrees: f32) -> RgbImage {
+        let mut out = vec![0u8; (WORK_W * WORK_H * 3) as usize];
+        self.crop_turned_into(x, y, w, h, degrees, (&mut out[..]).try_into().unwrap());
         RgbImage::from_raw(WORK_W, WORK_H, out).unwrap_or_default()
     }
 
-    /// Like [`Self::crop_upright`], for a rectangle turned clockwise by some degrees about its
+    /// Like [`Self::crop_upright_into`], for a rectangle turned clockwise by some degrees about its
     /// center (each pixel is the average of an upright area: for small turns, about the same).
-    fn crop_turned(&self, x: f32, y: f32, w: f32, h: f32, degrees: f32) -> RgbImage {
+    fn crop_turned_into(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        degrees: f32,
+        out: &mut [u8; (WORK_W * WORK_H * 3) as usize],
+    ) {
         let (sin, cos) = degrees.to_radians().sin_cos();
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
         let (cell_w, cell_h) = (w / WORK_W as f32, h / WORK_H as f32);
@@ -108,7 +156,7 @@ impl Integral {
         };
         let stride = self.width + 1;
         let sum = |x: usize, y: usize| self.sums[y * stride + x];
-        let mut out = Vec::with_capacity((WORK_W * WORK_H * 3) as usize);
+        let mut dst = 0usize;
         for row in 0..WORK_H {
             let v = (row as f32 + 0.5) * cell_h - h / 2.0;
             for column in 0..WORK_W {
@@ -117,16 +165,16 @@ impl Integral {
                 let (x0, x1) = span(px, cell_w, self.width);
                 let (y0, y1) = span(py, cell_h, self.height);
                 let n = ((x1 - x0) * (y1 - y0)) as u32;
-                out.extend([0, 1, 2].map(|c| {
+                for c in 0..3 {
                     let v = sum(x1, y1)[c]
                         .wrapping_sub(sum(x0, y1)[c])
                         .wrapping_sub(sum(x1, y0)[c])
                         .wrapping_add(sum(x0, y0)[c]);
-                    ((v + n / 2) / n) as u8
-                }));
+                    out[dst + c] = ((v + n / 2) / n) as u8;
+                }
+                dst += 3;
             }
         }
-        RgbImage::from_raw(WORK_W, WORK_H, out).unwrap_or_default()
     }
 
     /// The light of `cols` x `rows` cells of a part of a rectangle (`part`: left, top, width,

@@ -427,8 +427,19 @@
 
 .picture-card {
     position: absolute;
+    padding: 0;
+    background: transparent;
     border: 2px solid #48c78e;
     border-radius: 6%;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+}
+
+.picture-card:hover,
+.picture-card:focus-visible {
+    background-color: rgba(255, 255, 255, 0.18);
+    outline: 2px solid var(--bulma-link);
+    outline-offset: 1px;
 }
 
 .picture-card.is-unsure {
