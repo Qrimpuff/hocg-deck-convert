@@ -308,7 +308,7 @@ fn amounts_with(reader: &Reader, img: &RgbImage, cards: &[Rect], dark: bool) -> 
     });
     let x_prefix = with_x >= 2 && with_x * 2 > multi;
     same_font(read.iter_mut().flat_map(|(_, _, chars)| chars));
-    (0..cards.len())
+    let mut out: Vec<Option<u32>> = (0..cards.len())
         .map(|i| {
             // prefer "x"-prefixed badges (when the deck builder uses "xN" labels), then the
             // biggest number, closest to fonts
@@ -323,7 +323,53 @@ fn amounts_with(reader: &Reader, img: &RgbImage, cards: &[Rect], dark: bool) -> 
                 .max_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.3.total_cmp(&a.3)))
                 .map(|(_, _, n, _)| n)
         })
-        .collect()
+        .collect();
+    // Retry cards that still have no readable label with a stricter white threshold (200), in
+    // case anti-aliased white text with a thin dark outline bled diagonally into a bright white
+    // card border at threshold 160.
+    if !dark && out.iter().any(Option::is_none) && out.iter().any(Option::is_some) {
+        for (i, slot) in out.iter_mut().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            let card = &cards[i];
+            let mut gs: Vec<Glyph> = label_areas(card)
+                .into_iter()
+                .flat_map(|area| glyphs_at(img, area, card.h, 200, false))
+                .collect();
+            gs.sort_by_key(|g| (g.x, g.y));
+            gs.dedup_by_key(|g| (g.x, g.y));
+            *slot = self::words(gs)
+                .into_iter()
+                .filter_map(|word| {
+                    let last = &word[word.len() - 1];
+                    let cx = (word[0].x + last.x + last.w) as f32 / 2.0;
+                    let cy = word[0].y as f32 + word[0].h as f32 / 2.0;
+                    let around = |c: &Rect| label_areas(c).iter().any(|a| a.contains(cx, cy));
+                    if cards.iter().any(|c| c.contains(cx, cy) && !around(c)) {
+                        return None;
+                    }
+                    let owner = cards
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| around(c))
+                        .min_by(|(_, a), (_, b)| a.distance(cx, cy).total_cmp(&b.distance(cx, cy)))
+                        .map_or(i, |(idx, _)| idx);
+                    if owner != i {
+                        return None;
+                    }
+                    let height = word.iter().map(|g| g.h).max().unwrap_or(0);
+                    let chars = reader.read(&word);
+                    parse(&chars, x_prefix).map(|(n, d)| {
+                        let has_x = x_prefix && chars.first().is_some_and(|c| c.ch == 'x');
+                        (has_x, height, n, d)
+                    })
+                })
+                .max_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.3.total_cmp(&a.3)))
+                .map(|(_, _, n, _)| n);
+        }
+    }
+    out
 }
 
 /// A character is read for sure: close to a font, and much closer than to other characters.
@@ -746,5 +792,71 @@ mod tests {
         };
         let cs = reader.chars(&g);
         assert_eq!(cs.iter().map(|c| c.ch).collect::<String>(), "11");
+    }
+
+    #[test]
+    fn white_label_bleeding_into_card_border_recovers_at_higher_threshold() {
+        let mut img = RgbImage::from_pixel(300, 220, image::Rgb([40, 60, 80]));
+        let cards = [
+            Rect::upright(20.0, 40.0, 100.0, 140.0),
+            Rect::upright(150.0, 40.0, 100.0, 140.0),
+        ];
+        // Draw a white card border on card 1 (like Cheer cards) and draw white outlined "x4" and
+        // "x6" labels over the top-right corners; on card 1, add a luma-175 anti-aliased bridge
+        // connecting the bottom of "x6" diagonally to the white card border (which floods at 160
+        // but disconnects at 200).
+        for y in 40..180 {
+            for x in 150..250 {
+                if !(154..246).contains(&x) || !(44..176).contains(&y) {
+                    img.put_pixel(x, y, image::Rgb([240, 240, 240]));
+                }
+            }
+        }
+        let reader = Reader::new();
+        let draw_outlined = |img: &mut RgbImage, (x0, y0): (u32, u32), text: &str| {
+            let mut gx = x0;
+            for ch in text.chars() {
+                let t = reader.templates.iter().find(|t| t.ch == ch).unwrap();
+                let w = (t.aspect * TH as f32).round().max(3.0) as u32;
+                let mut mask = vec![false; (w * TH as u32) as usize];
+                for y in 0..TH as u32 {
+                    for x in 0..w {
+                        let tx = (x as usize * TW / w as usize).min(TW - 1);
+                        mask[(y * w + x) as usize] = t.cells[y as usize * TW + tx] >= 128;
+                    }
+                }
+                for y in 0..TH as u32 {
+                    for x in 0..w {
+                        if mask[(y * w + x) as usize] {
+                            for dy in -1..=1i32 {
+                                for dx in -1..=1i32 {
+                                    let (px, py) = ((gx + x) as i32 + dx, (y0 + y) as i32 + dy);
+                                    if px >= 0 && py >= 0 {
+                                        img.put_pixel(px as u32, py as u32, image::Rgb([5, 5, 5]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for y in 0..TH as u32 {
+                    for x in 0..w {
+                        if mask[(y * w + x) as usize] {
+                            img.put_pixel(gx + x, y0 + y, image::Rgb([255, 255, 255]));
+                        }
+                    }
+                }
+                gx += w + 2;
+            }
+        };
+        draw_outlined(&mut img, (105, 28), "x4");
+        draw_outlined(&mut img, (235, 26), "x6");
+        // Bridge every bottom pixel of "x6" at y=40 to the white card border with luma 175.
+        for x in 234..258 {
+            if luma(img.get_pixel(x, 39).0) > 200 || luma(img.get_pixel(x, 38).0) > 200 {
+                img.put_pixel(x, 40, image::Rgb([175, 175, 175]));
+            }
+        }
+        assert_eq!(amounts(&img, &cards), vec![Some(4), Some(6)]);
     }
 }

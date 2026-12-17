@@ -786,7 +786,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     }
                     button {
                         r#type: "button",
-                        class: "button is-small is-light picture-toolbar-clear",
+                        class: "button is-small picture-toolbar-clear",
                         title: "Clear picture",
                         "aria-label": "Clear picture",
                         disabled: is_reading,
