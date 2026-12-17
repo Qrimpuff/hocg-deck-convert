@@ -37,6 +37,10 @@ if ('serviceWorker' in navigator) {
                 // The app loads the product catalog again.
                 window.dispatchEvent(new Event('hocg-products-db-updated'));
             }
+            if (event.data && event.data.type === 'QNAS_DB_UPDATED') {
+                // The app loads the Q&As again.
+                window.dispatchEvent(new Event('hocg-qnas-db-updated'));
+            }
         });
 
         navigator.serviceWorker.register(SW_PATH).then((registration) => {

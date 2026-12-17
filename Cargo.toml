@@ -19,15 +19,15 @@ bitflags = "2.13.2"
 dioxus = { version = "0.7.10", features = ["web", "router"] }
 dioxus-sdk-time = "0.7.0"
 futures = "0.3.34"
-gloo = "0.12.0"
-icu_timezone = { version = "1.5.0", features = ["compiled_data"] }
+gloo = "0.13.0"
+icu_time = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # only the codecs the proxy sheets use: no default features, they bring every other format
 image = { version = "0.25.10", default-features = false, features = ["webp"] }
 imageproc = { version = "0.27.0", default-features = false }
 indexmap = { version = "2.14.2", features = ["serde"] }
 itertools = "0.15.0"
 js-sys = "0.3.107"
-jiff = { version = "0.2.39", features = ["js", "serde"] }
+jiff = { version = "1.1.1", features = ["js", "serde"] }
 lopdf = { version = "0.44.0", default-features = false }
 regex = { version = "1.13.1", default-features = false, features = [
     "std",

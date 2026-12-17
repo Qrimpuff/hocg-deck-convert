@@ -1,16 +1,18 @@
 use std::{cmp::Reverse, ops::Not, sync::OnceLock, vec};
 
 use dioxus::{document::document, prelude::*};
+use gloo::utils::window;
 use hocg_fan_sim_assets_model::{
-    self as hocg, Art, CardsDatabase, Keyword, KeywordEffect, OshiSkill,
+    self as hocg, Art, CardsDatabase, Keyword, KeywordEffect, OshiSkill, QnaDatabase,
 };
 use itertools::Itertools;
 use regex::Regex;
 use serde::Serialize;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     CARDS_DB, COMMON_DECK, CardLanguage, CardType, EXPORT_FORMAT, GLOBAL_RARITY, GLOBAL_RELEASE,
-    PREVIEW_CARD_LANG, PRICE_SERVICE, PRODUCTS_DB,
+    PREVIEW_CARD_LANG, PRICE_SERVICE, PRODUCTS_DB, QNAS_DB,
     components::{
         card::{Card, CardImageSource, CardImg},
         card_search::{FilterField, FilterRelease, Filters, TextFilter},
@@ -28,6 +30,47 @@ use crate::{
 
 /// Products listed before "Show more".
 const PRODUCTS_SHOWN: usize = 4;
+
+/// An official Q&A, as shown in the card details.
+#[derive(Debug, Clone, PartialEq)]
+struct QnaEntry {
+    number: String,
+    date: Option<String>,
+    question: String,
+    answer: String,
+    /// Not translated in the card language: shown in the other one.
+    other_lang: bool,
+}
+
+/// The official Q&As about a card, in Q&A order, in the card language when translated.
+fn card_qnas(qnas: &QnaDatabase, card_number: &str, lang: CardLanguage) -> Vec<QnaEntry> {
+    qnas.values()
+        .filter(|qna| qna.referenced_cards.iter().any(|c| c == card_number))
+        .filter_map(|qna| {
+            let text = |l: CardLanguage| {
+                Some((
+                    qna.question.value(l.into()).clone()?,
+                    qna.answer.value(l.into()).clone()?,
+                ))
+            };
+            let (shown_lang, (question, answer)) = text(lang)
+                .map(|t| (lang, t))
+                .or_else(|| text(other_lang(lang)).map(|t| (other_lang(lang), t)))?;
+            Some(QnaEntry {
+                number: qna.qna_number.clone(),
+                // published later on the English site
+                date: qna
+                    .date
+                    .value(shown_lang.into())
+                    .clone()
+                    .or_else(|| qna.date.value(other_lang(shown_lang).into()).clone()),
+                other_lang: shown_lang != lang,
+                question,
+                answer,
+            })
+        })
+        .collect()
+}
 
 pub static CARD_DETAILS_LANG: GlobalSignal<CardLanguage> = Signal::global(|| CardLanguage::English);
 
@@ -375,9 +418,12 @@ pub fn CardDetailsContent(
     let mut big_card = use_signal(|| false);
     // long product lists (reprinted cards) are collapsed until asked, for each card
     let mut show_all_products = use_signal(|| false);
+    // same for the Q&As
+    let mut show_qnas = use_signal(|| false);
     use_effect(move || {
         let _ = card.read();
         show_all_products.set(false);
+        show_qnas.set(false);
     });
 
     let img = use_memo(move || {
@@ -689,6 +735,8 @@ pub fn CardDetailsContent(
             })
             .collect::<Vec<_>>()
     });
+
+    let qnas = use_memo(move || card_qnas(&QNAS_DB.read(), &card.read().card_number, *lang.read()));
 
     let urls = use_memo(move || {
         let db = db.read();
@@ -1136,6 +1184,88 @@ pub fn CardDetailsContent(
                     ul {
                         for url in urls {
                             li { {url} }
+                        }
+                    }
+                }
+
+                if !qnas.read().is_empty() {
+                    div { class: "block qna-section",
+                        a {
+                            href: "#",
+                            role: "button",
+                            class: "qna-toggle",
+                            "aria-expanded": "{show_qnas}",
+                            onclick: move |evt| {
+                                evt.prevent_default();
+                                show_qnas.toggle();
+                                if *show_qnas.read() {
+                                    track_event(
+                                        EventType::EditDeck,
+                                        EventData {
+                                            action: "Show Q&A".into(),
+                                            filter_type: None,
+                                        },
+                                    );
+                                }
+                            },
+                            span { class: "icon",
+                                i {
+                                    class: "fa-solid",
+                                    class: if *show_qnas.read() { "fa-chevron-down" } else { "fa-chevron-right" },
+                                }
+                            }
+                            "Q&A"
+                            span { class: "tag is-rounded ml-2", "{qnas.read().len()}" }
+                        }
+                        if *show_qnas.read() {
+                            div { class: "qna-list",
+                                for qna in qnas.read().iter().cloned() {
+                                    article { class: "qna", key: "{qna.number}",
+                                        div { class: "qna-meta",
+                                            span { "{qna.number}" }
+                                            if let Some(date) = qna.date {
+                                                span { "{date}" }
+                                            }
+                                            if qna.other_lang {
+                                                Tooltip {
+                                                    tooltip: if *lang.read() == CardLanguage::Japanese { "No Japanese translation.".to_string() } else { "No English translation.".to_string() },
+                                                    underline: false,
+                                                    placement: TooltipPlacement::Top,
+                                                    span { class: "tag is-warning is-light",
+                                                        if *lang.read() == CardLanguage::Japanese {
+                                                            "EN"
+                                                        } else {
+                                                            "JP"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        div { class: "qna-row",
+                                            span { class: "qna-mark qna-mark-q", "Q" }
+                                            div { class: "qna-question",
+                                                QnaText {
+                                                    text: qna.question,
+                                                    current_card: card.read().card_number.clone(),
+                                                    is_edit,
+                                                    show_price,
+                                                }
+                                            }
+                                        }
+                                        div { class: "qna-row",
+                                            span { class: "qna-mark qna-mark-a", "A" }
+                                            div { class: "qna-answer",
+                                                QnaText {
+                                                    text: qna.answer,
+                                                    current_card: card.read().card_number.clone(),
+                                                    is_edit,
+                                                    show_price,
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1829,6 +1959,335 @@ fn AugmentedText(text: String, lang: Signal<CardLanguage>) -> Element {
     }
 }
 
+/// A part of a Q&A text.
+#[derive(Debug, Clone, PartialEq)]
+enum QnaSegment {
+    Text(String),
+    /// A card reference: the card number, and the text naming the card after it, e.g.
+    /// "〈ときのそら〉" or " Tokino Sora"
+    Card {
+        card_number: String,
+        name: String,
+    },
+}
+
+/// Splits a Q&A text at its card references: a card number, followed by the card name in brackets
+/// (Japanese) or by the name (English). Only the number is a reference when no name follows it.
+fn parse_qna_text(text: &str, db: &CardsDatabase) -> Vec<QnaSegment> {
+    static NUMBER_RE: OnceLock<Regex> = OnceLock::new();
+    // all the digits, so a mistyped number like "hBP03-0012" isn't read as another card
+    let number_re = NUMBER_RE.get_or_init(|| Regex::new(r"h[A-Za-z]+\d*-\d+").unwrap());
+
+    let mut segments = Vec::new();
+    let mut last_end = 0;
+    for m in number_re.find_iter(text) {
+        // not part of a longer word
+        if m.start() < last_end
+            || text[..m.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let Some(card) = db.get(m.as_str()) else {
+            continue;
+        };
+
+        let end = m.end() + qna_card_name_len(&text[m.end()..], card);
+        if m.start() > last_end {
+            segments.push(QnaSegment::Text(text[last_end..m.start()].into()));
+        }
+        segments.push(QnaSegment::Card {
+            card_number: m.as_str().into(),
+            name: text[m.end()..end].into(),
+        });
+        last_end = end;
+    }
+    if last_end < text.len() {
+        segments.push(QnaSegment::Text(text[last_end..].into()));
+    }
+    segments
+}
+
+/// The length of the card name that follows a card number in a Q&A text, with the space before
+/// it, or 0 without a name.
+fn qna_card_name_len(rest: &str, card: &hocg::Card) -> usize {
+    let trimmed = rest.trim_start_matches([' ', '\u{a0}', '\u{3000}']);
+    let space = rest.len() - trimmed.len();
+
+    // in brackets: 〈ときのそら〉 or [Tokino Sora], but also （アーカイブパソコン〉 or 「白銀聖騎士団」
+    if trimmed.starts_with(['〈', '<', '（', '「', '[']) {
+        return trimmed
+            .char_indices()
+            .skip(1)
+            .take_while(|(_, c)| *c != '\n')
+            // the longest names are about 50 characters
+            .take(80)
+            .find(|(_, c)| matches!(c, '〉' | '>' | '）' | '」' | ']'))
+            .map(|(i, c)| space + i + c.len_utf8())
+            .unwrap_or(0);
+    }
+
+    let Some(full_name) = card.name.english.as_deref() else {
+        return 0;
+    };
+    if space == 0 {
+        return 0;
+    }
+    let name = full_name.split_whitespace().map(qna_name_word).join(" ");
+
+    // in quotes, when it's the name, not some other text: "Knight's Order of Shirogane"
+    if let Some(quoted) = trimmed.strip_prefix(['"', '“'])
+        && let Some(close) = quoted.find(['"', '”'])
+    {
+        let text_name = quoted[..close]
+            .split_whitespace()
+            .map(qna_name_word)
+            .join(" ");
+        return if levenshtein(&text_name, &name) <= name.chars().count() / 4 {
+            let quote = trimmed.len() - quoted.len();
+            space + quote + close + quoted[close..].chars().next().map_or(0, char::len_utf8)
+        } else {
+            0
+        };
+    }
+
+    // after a space, in English: the same number of words as the name, without the punctuation
+    // or the possessive. Close enough is fine, there are typos: "Mori Callope", "Amane's Kanata's".
+    let word_count = name.split(' ').count();
+    let words = trimmed
+        .split_whitespace()
+        .take(word_count)
+        .map(|word| {
+            let core = qna_name_core(word);
+            // where the word ends, from the start of the name
+            let end = core.as_ptr() as usize - trimmed.as_ptr() as usize + core.len();
+            (qna_name_word(core), end)
+        })
+        .collect_vec();
+    if words.len() < word_count {
+        return 0;
+    }
+    let text_name = words.iter().map(|(word, _)| word).join(" ");
+    // a few typos, none for the short names
+    if levenshtein(&text_name, &name) > name.chars().count() / 4 {
+        return 0;
+    }
+    let mut end = words.last().map(|(_, end)| *end).unwrap_or(0);
+    // with the punctuation ending the name: "2 of Us Form LAMBDUCK!"
+    let name_end = full_name.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let punctuation = &full_name[name_end.len()..];
+    if !punctuation.is_empty() && trimmed[end..].starts_with(punctuation) {
+        end += punctuation.len();
+    }
+    space + end
+}
+
+/// A word of a card name, without the trailing punctuation or possessive: "Sora's" is "Sora".
+fn qna_name_core(word: &str) -> &str {
+    let word = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+    word.strip_suffix("'s")
+        .or_else(|| word.strip_suffix("’s"))
+        .unwrap_or(word)
+}
+
+/// A word of a card name, to compare: "Gen ３" is "gen 3".
+fn qna_name_word(word: &str) -> String {
+    qna_name_core(word)
+        .nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .replace('’', "'")
+}
+
+/// The number of character edits between two texts.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b = b.chars().collect_vec();
+    let mut row = (0..=b.len()).collect_vec();
+    for (i, ca) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let current = row[j + 1];
+            row[j + 1] = if ca == *cb {
+                previous
+            } else {
+                1 + previous.min(row[j]).min(current)
+            };
+            previous = current;
+        }
+    }
+    row[b.len()]
+}
+
+/// A Q&A text, with links to the cards it references.
+#[component]
+fn QnaText(
+    text: String,
+    /// The card of the details: not linked to itself.
+    current_card: String,
+    is_edit: Signal<bool>,
+    show_price: Signal<bool>,
+) -> Element {
+    let segments = parse_qna_text(&text, &CARDS_DB.read());
+
+    rsx! {
+        for segment in segments {
+            match segment {
+                QnaSegment::Text(text) => rsx! { "{text}" },
+                QnaSegment::Card { card_number, name } if card_number == current_card => {
+                    rsx! {
+                        span { class: "qna-card-ref",
+                            span { class: "qna-card-number", "{card_number}" }
+                            "{name}"
+                        }
+                    }
+                }
+                QnaSegment::Card { card_number, name } => rsx! {
+                    QnaCardLink {
+                        card_number,
+                        name,
+                        is_edit,
+                        show_price,
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// How long the card preview is shown before it counts as looked at.
+const QNA_PREVIEW_LOOKED_AT: jiff::SignedDuration = jiff::SignedDuration::from_millis(500);
+
+/// The size of the card preview, in pixels.
+const QNA_PREVIEW_WIDTH: f64 = 200.0;
+const QNA_PREVIEW_HEIGHT: f64 = QNA_PREVIEW_WIDTH * 88.0 / 63.0;
+
+/// Where the card preview goes: above the mouse, or below if there's no room, inside the
+/// window. Not below by default, where the link's tooltip is.
+fn qna_preview_position(x: f64, y: f64) -> (f64, f64) {
+    let gap = 16.0;
+    let (width, height) = (
+        window()
+            .inner_width()
+            .ok()
+            .and_then(|w| w.as_f64())
+            .unwrap_or(f64::MAX),
+        window()
+            .inner_height()
+            .ok()
+            .and_then(|h| h.as_f64())
+            .unwrap_or(f64::MAX),
+    );
+    // centered on the mouse
+    let left = (x - QNA_PREVIEW_WIDTH / 2.0)
+        .min(width - gap - QNA_PREVIEW_WIDTH)
+        .max(gap);
+    let top = if y - gap - QNA_PREVIEW_HEIGHT >= 0.0 || y + gap + QNA_PREVIEW_HEIGHT > height {
+        y - gap - QNA_PREVIEW_HEIGHT
+    } else {
+        y + gap
+    };
+    (left, top.max(0.0))
+}
+
+/// A card named in a Q&A: shows the card on hover, and its details on click.
+#[component]
+fn QnaCardLink(
+    card_number: String,
+    name: String,
+    is_edit: Signal<bool>,
+    show_price: Signal<bool>,
+) -> Element {
+    let mut preview = use_signal(|| None::<(f64, f64)>);
+    // when the preview was shown: cleared by a click, which is tracked on its own
+    let mut preview_since = use_signal(|| None::<jiff::Timestamp>);
+    // with the blurred placeholder while it loads, like the other card images
+    let img = {
+        let db = CARDS_DB.read();
+        let card = CommonCard::from_card_number(card_number.clone(), 0, &db);
+        let img_path =
+            card.image_path(&db, *CARD_DETAILS_LANG.read(), ImageOptions::card_details());
+        let card_type = card.card_type(&db).unwrap_or(CardType::Main);
+        CardImageSource::new(Some(&card), img_path, card_type, &db)
+    };
+
+    // only with a mouse: on touch, the tap shows the details
+    let mut move_preview = move |evt: PointerEvent| {
+        if evt.pointer_type() == "mouse" {
+            let point = evt.client_coordinates();
+            preview.set(Some(qna_preview_position(point.x, point.y)));
+        }
+    };
+    let hide_preview = move |_| {
+        preview.set(None);
+        let looked_at = preview_since.take().is_some_and(|since| {
+            jiff::Timestamp::now().duration_since(since) >= QNA_PREVIEW_LOOKED_AT
+        });
+        if looked_at {
+            track_event(
+                EventType::EditDeck,
+                EventData {
+                    action: "Q&A card preview".into(),
+                    filter_type: None,
+                },
+            );
+        }
+    };
+
+    rsx! {
+        a {
+            href: "#",
+            role: "button",
+            class: "qna-card-ref",
+            title: "Show card details for {card_number}",
+            onpointerenter: move |evt: PointerEvent| {
+                if evt.pointer_type() == "mouse" {
+                    preview_since.set(Some(jiff::Timestamp::now()));
+                }
+                move_preview(evt);
+            },
+            onpointermove: move_preview,
+            onpointerleave: hide_preview,
+            onclick: move |evt| {
+                evt.prevent_default();
+                preview.set(None);
+                preview_since.set(None);
+                let db = CARDS_DB.read();
+                let mut card = CommonCard::from_card_number(card_number.clone(), 0, &db);
+                card.amount = COMMON_DECK
+                    .read()
+                    .card_amount(&card.card_number, card.illustration_idx);
+                let card_type = card.card_type(&db).unwrap_or(CardType::Main);
+                show_popup(Popup::CardDetails {
+                    card,
+                    card_type,
+                    is_edit: *is_edit.read(),
+                    show_price: *show_price.read(),
+                    nav_cards: vec![],
+                });
+                track_event(
+                    EventType::EditDeck,
+                    EventData {
+                        action: "Q&A card details".into(),
+                        filter_type: None,
+                    },
+                );
+            },
+            span { class: "qna-card-number", "{card_number}" }
+            "{name}"
+            if let Some((left, top)) = *preview.read() {
+                span {
+                    class: "qna-card-preview",
+                    style: "left: {left}px; top: {top}px; width: {QNA_PREVIEW_WIDTH}px; height: {QNA_PREVIEW_HEIGHT}px;",
+                    CardImg { img, eager: true }
+                }
+            }
+        }
+    }
+}
+
 /// The card type, with its bloom level, buzz and limited, e.g. "Debut Holo Member - Buzz".
 pub fn card_type_label(card: &hocg::Card, lang: CardLanguage) -> String {
     let mut card_type = if lang == CardLanguage::Japanese {
@@ -2046,5 +2505,248 @@ mod tests {
         );
         assert_eq!(icons("自分の推しホロメンの色が緑か青か黄なら"), vec![]);
         assert_eq!(icons("Reveal 1 [blue holomem or purple holomem]"), vec![]);
+    }
+
+    /// The format of hocg_qnas.json: Q10 is listed before Q9, as in the Q&A numbering. Q10 has
+    /// the older format, with one date.
+    fn qnas() -> QnaDatabase {
+        serde_json::from_str(
+            r#"{
+                "Q9": {
+                    "qna_number": "Q9",
+                    "date": { "jp": "2024-09-21", "en": "2024-11-08" },
+                    "question": { "jp": "質問9", "en": "Question 9" },
+                    "answer": { "jp": "回答9", "en": "Answer 9" },
+                    "referenced_cards": [ "hSD01-001", "hSD01-004" ]
+                },
+                "Q10": {
+                    "qna_number": "Q10",
+                    "date": "2024-10-01",
+                    "question": { "jp": "質問10", "en": null },
+                    "answer": { "jp": "回答10", "en": null },
+                    "referenced_cards": [ "hSD01-001" ]
+                },
+                "Q11": {
+                    "qna_number": "Q11",
+                    "date": null,
+                    "question": { "jp": "ルール", "en": null },
+                    "answer": { "jp": "回答", "en": null }
+                }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn qnas_of_a_card_in_its_language() {
+        let qnas = qnas();
+        let numbers = |card: &str| {
+            card_qnas(&qnas, card, CardLanguage::English)
+                .into_iter()
+                .map(|q| q.number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers("hSD01-001"), vec!["Q9", "Q10"]);
+        assert_eq!(numbers("hSD01-004"), vec!["Q9"]);
+        assert_eq!(numbers("hSD01-002"), Vec::<String>::new());
+
+        let en = card_qnas(&qnas, "hSD01-001", CardLanguage::English);
+        assert_eq!(
+            (
+                en[0].question.as_str(),
+                en[0].answer.as_str(),
+                en[0].other_lang
+            ),
+            ("Question 9", "Answer 9", false)
+        );
+        // the date of the shown language
+        assert_eq!(en[0].date.as_deref(), Some("2024-11-08"));
+        // not translated: in Japanese
+        assert_eq!(
+            (
+                en[1].question.as_str(),
+                en[1].answer.as_str(),
+                en[1].other_lang
+            ),
+            ("質問10", "回答10", true)
+        );
+
+        let jp = card_qnas(&qnas, "hSD01-001", CardLanguage::Japanese);
+        assert!(jp.iter().all(|q| !q.other_lang));
+        assert_eq!(jp[0].question, "質問9");
+        assert_eq!(jp[0].date.as_deref(), Some("2024-09-21"));
+        assert_eq!(jp[1].date.as_deref(), Some("2024-10-01"));
+    }
+
+    fn qna_cards_db() -> CardsDatabase {
+        [
+            ("hSD01-001", "ときのそら", "Tokino Sora"),
+            ("hBP01-001", "天音かなた", "Amane Kanata"),
+            (
+                "hBP01-111",
+                "ホロライブインドネシア3期生",
+                "hololive Indonesia Gen ３",
+            ),
+            ("hBP02-007", "森カリオペ", "Mori Calliope"),
+            ("hBP02-100", "白銀聖騎士団", "Knight's Order of Shirogane"),
+            ("hBP02-101", "ミオファ", "Mio-fam"),
+            ("hBP03-033", "赤井はあと", "Akai\u{a0}Haato"),
+            ("hBP03-066", "猫又おかゆ", "Nekomata Okayu"),
+            ("hBP03-096", "ライフル", "Rifle"),
+            ("hBP03-101", "ビビ", "Bibi"),
+            ("hBP03-111", "ころねすきー", "Koronesky"),
+            ("hBP07-092", "アーカイブパソコン", "Archive PC"),
+            ("hBP06-096", "2人でLAMBDUCK！", "2 of Us Form LAMBDUCK!"),
+            ("hEB01-013", "宝鐘マリン", "Houshou Marine"),
+        ]
+        .into_iter()
+        .map(|(number, jp, en)| {
+            (
+                number.to_string(),
+                hocg::Card {
+                    card_number: number.into(),
+                    name: hocg::Localized::both(jp.into(), en.into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+    }
+
+    /// The card references, with the text naming them.
+    fn qna_refs(text: &str) -> Vec<(String, String)> {
+        let segments = parse_qna_text(text, &qna_cards_db());
+        // nothing lost
+        assert_eq!(
+            segments
+                .iter()
+                .map(|s| match s {
+                    QnaSegment::Text(t) => t.clone(),
+                    QnaSegment::Card { card_number, name } => format!("{card_number}{name}"),
+                })
+                .collect::<String>(),
+            text
+        );
+        segments
+            .into_iter()
+            .filter_map(|s| match s {
+                QnaSegment::Card { card_number, name } => {
+                    let text = format!("{card_number}{name}");
+                    Some((card_number, text))
+                }
+                QnaSegment::Text(_) => None,
+            })
+            .collect()
+    }
+
+    fn refs(refs: &[(&str, &str)]) -> Vec<(String, String)> {
+        refs.iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn japanese_qna_card_references() {
+        // Q1
+        assert_eq!(
+            qna_refs("hSD01-001〈ときのそら〉の推しスキル「リプレイスメント」は"),
+            refs(&[("hSD01-001", "hSD01-001〈ときのそら〉")])
+        );
+        // Q365
+        assert_eq!(
+            qna_refs("hBP03-096〈ライフル〉とhBP03-101〈ビビ〉が付いている"),
+            refs(&[
+                ("hBP03-096", "hBP03-096〈ライフル〉"),
+                ("hBP03-101", "hBP03-101〈ビビ〉"),
+            ])
+        );
+        // Q752, Q606, Q246
+        assert_eq!(
+            qna_refs("hSD01-001 〈ときのそら〉のアーツ"),
+            refs(&[("hSD01-001", "hSD01-001 〈ときのそら〉")])
+        );
+        assert_eq!(
+            qna_refs("hBP07-092（アーカイブパソコン〉は、デッキに"),
+            refs(&[("hBP07-092", "hBP07-092（アーカイブパソコン〉")])
+        );
+        assert_eq!(
+            qna_refs("対象をhBP02-100「白銀聖騎士団」が付いている"),
+            refs(&[("hBP02-100", "hBP02-100「白銀聖騎士団」")])
+        );
+        // Q307: a mistyped number is no reference
+        assert_eq!(qna_refs("hBP03-0012〈姫森ルーナ〉の"), refs(&[]));
+        // unknown cards
+        assert_eq!(qna_refs("hBP99-001〈だれ〉の"), refs(&[]));
+    }
+
+    #[test]
+    fn english_qna_card_references() {
+        // Q1, in brackets
+        assert_eq!(
+            qna_refs("Can hSD01-001[Tokino Sora]'s Oshi skill \"Replacement\" be used"),
+            refs(&[("hSD01-001", "hSD01-001[Tokino Sora]")])
+        );
+        // without brackets, the possessive isn't part of the name
+        assert_eq!(
+            qna_refs("Can hSD01-001 Tokino Sora's Oshi Skill \"Replacement\" be used"),
+            refs(&[("hSD01-001", "hSD01-001 Tokino Sora")])
+        );
+        // Q365
+        assert_eq!(
+            qna_refs("with hBP03-096 Rifle and hBP03-101 Bibi attached"),
+            refs(&[
+                ("hBP03-096", "hBP03-096 Rifle"),
+                ("hBP03-101", "hBP03-101 Bibi"),
+            ])
+        );
+        // Q103, Q314, Q278: written differently than the card name
+        assert_eq!(
+            qna_refs("hBP01-111 hololive Indonesia Gen 3 says"),
+            refs(&[("hBP01-111", "hBP01-111 hololive Indonesia Gen 3")])
+        );
+        assert_eq!(
+            qna_refs("Can hBP03-033 Akai Haato's Bloom Effect"),
+            refs(&[("hBP03-033", "hBP03-033 Akai Haato")])
+        );
+        assert_eq!(
+            qna_refs("a hBP02-101 Mio-Fam attached"),
+            refs(&[("hBP02-101", "hBP02-101 Mio-Fam")])
+        );
+        // Q238, Q327, Q360: typos
+        assert_eq!(
+            qna_refs("hBP02-007 Mori Callope's SP Oshi Skill"),
+            refs(&[("hBP02-007", "hBP02-007 Mori Callope")])
+        );
+        assert_eq!(
+            qna_refs("use hBP01-001 Amane's Kanata's Oshi skill"),
+            refs(&[("hBP01-001", "hBP01-001 Amane's Kanata")])
+        );
+        assert_eq!(
+            qna_refs("attached to hBP03-111 Koronesuki?"),
+            refs(&[("hBP03-111", "hBP03-111 Koronesuki")])
+        );
+        // Q535: the name ends with punctuation
+        assert_eq!(
+            qna_refs("When using hBP06-096 2 of Us Form LAMBDUCK!, can I"),
+            refs(&[("hBP06-096", "hBP06-096 2 of Us Form LAMBDUCK!")])
+        );
+        // Q246: in quotes, but only the name
+        assert_eq!(
+            qna_refs("with hBP02-100 \"Knight's Order of Shirogane\" attached"),
+            refs(&[("hBP02-100", "hBP02-100 \"Knight's Order of Shirogane\"")])
+        );
+        assert_eq!(
+            qna_refs("hSD01-001 \"Replacement\" can"),
+            refs(&[("hSD01-001", "hSD01-001")])
+        );
+        // Q697, Q305: no name
+        assert_eq!(
+            qna_refs("can I archive hEB01-013 itself (i.e. the card"),
+            refs(&[("hEB01-013", "hEB01-013")])
+        );
+        assert_eq!(
+            qna_refs("1st, and hBP03-066) to return"),
+            refs(&[("hBP03-066", "hBP03-066")])
+        );
     }
 }

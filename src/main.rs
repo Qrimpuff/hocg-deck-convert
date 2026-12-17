@@ -20,11 +20,11 @@ use gloo::{
     utils::{document, window},
 };
 use hocg_fan_sim_assets_model::{self as hocg, CardOrderingOptions};
-use hocg_fan_sim_assets_model::{CardsDatabase, Language, ProductsDatabase};
-use icu_timezone::TimeZoneIdMapper;
+use hocg_fan_sim_assets_model::{CardsDatabase, Language, ProductsDatabase, QnaDatabase};
+use icu_time::TimeZone;
 use itertools::Itertools;
 use price_check::PriceCache;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use settings::SettingsPage;
 use sources::*;
 use tracker::{EventType, track_event, track_external_url};
@@ -58,6 +58,8 @@ static ERROR_MESSAGE: GlobalSignal<String> = Signal::global(Default::default);
 static CARDS_DB: GlobalSignal<CardsDatabase> = Signal::global(Default::default);
 /// The products cards are released in. Optional: empty until loaded, or if it can't be.
 static PRODUCTS_DB: GlobalSignal<ProductsDatabase> = Signal::global(Default::default);
+/// The official Q&As. Optional: empty until loaded, or if they can't be.
+static QNAS_DB: GlobalSignal<QnaDatabase> = Signal::global(Default::default);
 static ALL_CARDS_SORTED: GlobalSignal<Vec<(hocg::Card, (String, String))>> =
     Signal::global(Default::default);
 static CARDS_PRICES: GlobalSignal<PriceCache> = Signal::global(Default::default);
@@ -125,23 +127,36 @@ async fn load_cards_db() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Fetches the product catalog. It is optional data: on failure the current one is kept (empty
-/// at first), and the app works without it.
-async fn load_products_db() {
-    let response = match reqwest::get(format!("{HOCG_ASSETS_URL}/hocg_products.json")).await {
+/// Fetches optional data, like the product catalog. Returns `None` on failure, so the current
+/// data is kept (empty at first): the app works without it.
+async fn load_optional_db<T: DeserializeOwned>(file: &str) -> Option<T> {
+    let response = match reqwest::get(format!("{HOCG_ASSETS_URL}/{file}")).await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => {
-            warn!("Product catalog unavailable: {}", response.status());
-            return;
+            warn!("{file} unavailable: {}", response.status());
+            return None;
         }
         Err(err) => {
-            warn!("Failed to fetch product catalog: {err}");
-            return;
+            warn!("Failed to fetch {file}: {err}");
+            return None;
         }
     };
-    match response.json::<ProductsDatabase>().await {
-        Ok(products) => *PRODUCTS_DB.write() = products,
-        Err(err) => warn!("Failed to parse product catalog: {err}"),
+    response
+        .json::<T>()
+        .await
+        .inspect_err(|err| warn!("Failed to parse {file}: {err}"))
+        .ok()
+}
+
+async fn load_products_db() {
+    if let Some(products) = load_optional_db("hocg_products.json").await {
+        *PRODUCTS_DB.write() = products;
+    }
+}
+
+async fn load_qnas_db() {
+    if let Some(qnas) = load_optional_db("hocg_qnas.json").await {
+        *QNAS_DB.write() = qnas;
     }
 }
 
@@ -179,6 +194,19 @@ fn App() -> Element {
     let _products_db_updates = use_signal(move || {
         EventListener::new(&window(), "hocg-products-db-updated", move |_| {
             products_db.send(());
+        })
+    });
+
+    // Same for the Q&As.
+    let qnas_db = use_coroutine(|mut updates: UnboundedReceiver<()>| async move {
+        load_qnas_db().await;
+        while updates.next().await.is_some() {
+            load_qnas_db().await;
+        }
+    });
+    let _qnas_db_updates = use_signal(move || {
+        EventListener::new(&window(), "hocg-qnas-db-updated", move |_| {
+            qnas_db.send(());
         })
     });
 
@@ -1086,9 +1114,10 @@ pub fn get_local_country() -> Option<String> {
     let local_iana_zone = js_sys::eval("Intl.DateTimeFormat().resolvedOptions().timeZone")
         .ok()?
         .as_string()?;
-    let mapper = TimeZoneIdMapper::new();
-    let borrowed_mapper = mapper.as_borrowed();
-    let bcp47_id = borrowed_mapper.iana_to_bcp47(&local_iana_zone)?;
+    let bcp47_id = TimeZone::from_iana_id(&local_iana_zone);
+    if bcp47_id.is_unknown() {
+        return None;
+    }
     let bcp47_str = bcp47_id.0.as_str();
     if bcp47_str.len() >= 2 {
         // Extract the prefix (e.g., "ca") and convert it to uppercase ("CA")
