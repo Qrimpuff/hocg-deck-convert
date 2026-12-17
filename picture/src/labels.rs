@@ -215,7 +215,7 @@ fn words(mut glyphs: Vec<Glyph>) -> Vec<Vec<Glyph>> {
 }
 
 /// Where the number of copies can be, around a card.
-fn label_areas(r: &Rect) -> [Rect; 3] {
+fn label_areas(r: &Rect) -> [Rect; 4] {
     [
         // under the card, in the middle
         Rect::upright(r.x + r.w * 0.25, r.y + r.h * 0.92, r.w * 0.5, r.h * 0.2),
@@ -223,6 +223,8 @@ fn label_areas(r: &Rect) -> [Rect; 3] {
         Rect::upright(r.x + r.w * 0.55, r.y + r.h * 0.75, r.w * 0.5, r.h * 0.4),
         // over the top right corner
         Rect::upright(r.x + r.w * 0.55, r.y - r.h * 0.18, r.w * 0.85, r.h * 0.38),
+        // inside the top right corner (wide "×20" pills on cheer cards, below any deck header)
+        Rect::upright(r.x + r.w * 0.40, r.y, r.w * 0.62, r.h * 0.28),
     ]
 }
 
@@ -234,10 +236,14 @@ pub fn amounts(img: &RgbImage, cards: &[Rect]) -> Vec<Option<u32>> {
     if found_light * 2 >= cards.len() {
         return light;
     }
-    // Some deck builders draw dark text inside solid white pill badges.
+    // Some deck builders draw dark text inside solid white pill badges (on most cards, not just
+    // sporadic dark text on white card borders of an unlabelled 50-card grid).
     let dark = amounts_with(&reader, img, cards, true);
     let found_dark = dark.iter().filter(|a| a.is_some()).count();
-    if found_dark >= 2 && found_dark > found_light {
+    if found_dark >= 2
+        && found_dark > found_light
+        && found_dark * 2 >= cards.len().saturating_sub(1)
+    {
         dark
     } else {
         light
@@ -858,5 +864,34 @@ mod tests {
             }
         }
         assert_eq!(amounts(&img, &cards), vec![Some(4), Some(6)]);
+    }
+
+    #[test]
+    fn multiplication_sign_x20_badge_on_cheer_card() {
+        let reader = Reader::new();
+        let rows = [
+            "###...###.",
+            "##########",
+            ".########.",
+            "..######..",
+            "..#####...",
+            ".#######..",
+            "#########.",
+            "###...####",
+            ".#.....#..",
+        ];
+        let g = Glyph {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 9,
+            mask: rows
+                .iter()
+                .flat_map(|r| r.bytes().map(|b| b == b'#'))
+                .collect(),
+        };
+        let cs = reader.chars(&g);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].ch, 'x');
     }
 }

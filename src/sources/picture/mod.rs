@@ -9,7 +9,7 @@ use dioxus::prelude::*;
 use futures::StreamExt;
 use gloo::events::{EventListener, EventListenerOptions};
 use hocg_deck_convert_picture::{FoundCard, Library, Reading, RgbImage};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
@@ -17,6 +17,7 @@ use super::{
     CardsDatabase, CommonCard, CommonDeck, DeckLike, DeckOrPile, DeckType, ImageOptions,
     MergeCommonCards, PileOfCards,
 };
+use crate::app_state::use_persisted;
 use crate::components::modal_popup::{Popup, show_popup};
 use crate::tracker::TrackEvent;
 use crate::{
@@ -227,7 +228,7 @@ struct PictureImport {
 }
 
 /// How an imported picture is applied to the current deck or card list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum ImportMode {
     Replace,
     Add,
@@ -341,15 +342,26 @@ fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> Picture
         })
         .collect();
     let is_oshi = |c: &CommonCard| c.card_type(db) == Some(CardType::Oshi);
-    // most cards have a label, or none does (each copy is shown, or the labels can't be read)
-    let (labelled, others) = found
-        .iter()
-        .zip(&cards)
-        .filter(|(_, c)| !is_oshi(c))
-        .fold((0, 0), |(l, n), (f, _)| {
-            (l + f.amount.is_some() as usize, n + 1)
-        });
+    let is_cheer = |c: &CommonCard| c.card_type(db) == Some(CardType::Cheer);
+    // most cards have a label, or none does (each copy is shown, or the labels can't be read);
+    // some deck builders show each main-deck copy individually while still putting a count badge
+    // (e.g. "×20") on cheer cards, so check cheers separately when cards are upright
+    let count_labelled = |pred: &dyn Fn(&CommonCard) -> bool| {
+        found
+            .iter()
+            .zip(&cards)
+            .filter(|(_, c)| pred(c))
+            .fold((0, 0), |(l, n), (f, _)| {
+                (l + f.amount.is_some() as usize, n + 1)
+            })
+    };
+    let (main_labelled, main_total) = count_labelled(&|c| !is_oshi(c) && !is_cheer(c));
+    let (cheer_labelled, cheer_total) = count_labelled(&is_cheer);
+    let (labelled, others) = (main_labelled + cheer_labelled, main_total + cheer_total);
     let has_labels = others > 0 && labelled * 2 >= others;
+    let all_upright = found.iter().all(|f| f.angle == 0.0);
+    let cheer_has_labels =
+        has_labels || (all_upright && cheer_total > 0 && cheer_labelled * 2 >= cheer_total);
     let (w, h) = (w as f32, h as f32);
     let cards: Vec<PictureCard> = found
         .iter()
@@ -358,7 +370,12 @@ fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> Picture
             // a deck has one oshi (its label can be its life, or nothing), and without labels,
             // each copy is shown (what is read as a label is something else, e.g. in an art)
             let is_oshi = is_oshi(&card);
-            if is_oshi || !has_labels {
+            let section_labelled = if is_cheer(&card) {
+                cheer_has_labels
+            } else {
+                has_labels
+            };
+            if is_oshi || !section_labelled {
                 card.amount = 1;
             }
             let [x, y, rw, rh] = f.rect;
@@ -366,7 +383,7 @@ fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> Picture
                 area: [x / w * 100.0, y / h * 100.0, rw / w * 100.0, rh / h * 100.0],
                 angle: f.angle,
                 card,
-                unsure: has_labels && f.amount.is_none() && !is_oshi,
+                unsure: section_labelled && f.amount.is_none() && !is_oshi,
                 uncertain: f.uncertain,
             }
         })
@@ -512,7 +529,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
     }
     impl TrackEvent for EventData {}
 
-    let mut mode = use_signal(|| ImportMode::Replace);
+    let mut mode = use_persisted(Some("picture.import_mode".into()), || ImportMode::Replace);
     let mut file_name = use_signal(String::new);
     let mut picture_url = use_signal(|| Option::<String>::None);
     // while a picture is read: its progress (0 to 1) and active fallback stage
@@ -1144,6 +1161,48 @@ mod tests {
         let result = apply_import(&existing, &imported, ImportMode::Add, &db);
         assert!(matches!(result, DeckOrPile::Pile(_)));
         assert_eq!(result.name().as_deref(), Some("Draft"));
+    }
+
+    #[test]
+    fn cheer_labels_kept_when_main_deck_shows_each_copy() {
+        let db = fixture_db();
+        let imported = to_import(
+            &[
+                found("hBP01-007", 0, None),
+                found("hBP01-021", 0, None),
+                found("hBP01-021", 0, None),
+                found("hBP01-032", 0, None),
+                found("hY01-001", 0, Some(20)),
+            ],
+            100,
+            100,
+            &db,
+        );
+        let DeckOrPile::Deck(deck) = imported.deck else {
+            panic!("expected deck");
+        };
+        assert_eq!(deck.cheer_deck.len(), 1);
+        assert_eq!(deck.cheer_deck[0].amount, 20);
+        assert!(imported.cards.iter().all(|c| !c.unsure));
+
+        // Tilted photo with a spurious number on a cheer card should still ignore it.
+        let mut tilted_cheer = found("hY01-001", 0, Some(15));
+        tilted_cheer.angle = 2.5;
+        let photo = to_import(
+            &[
+                found("hBP01-007", 0, None),
+                found("hBP01-021", 0, None),
+                found("hBP01-032", 0, None),
+                tilted_cheer,
+            ],
+            100,
+            100,
+            &db,
+        );
+        let DeckOrPile::Deck(photo_deck) = photo.deck else {
+            panic!("expected deck");
+        };
+        assert_eq!(photo_deck.cheer_deck[0].amount, 1);
     }
 
     #[test]
