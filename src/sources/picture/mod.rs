@@ -839,28 +839,25 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     div { class: "picture-review-lines",
                         if uncertain > 0 {
                             div { class: "picture-review-line",
-                                span {
-                                    class: "picture-review-dot is-uncertain",
-                                    "aria-hidden": "true",
-                                }
-                                span {
-                                    if uncertain == 1 {
-                                        "1 low-confidence match"
-                                    } else {
-                                        "{uncertain} low-confidence matches"
-                                    }
+                                if uncertain == 1 {
+                                    "1 low-confidence match"
+                                } else {
+                                    "{uncertain} low-confidence matches"
                                 }
                             }
                         }
                         if unsure > 0 {
                             div { class: "picture-review-line",
-                                span { class: "tag is-warning is-rounded picture-review-q", "?" }
                                 span {
                                     if unsure == 1 {
-                                        "1 copy count unreadable (set to ×1)"
+                                        "1 copy count unreadable ("
                                     } else {
-                                        "{unsure} copy counts unreadable (set to ×1)"
+                                        "{unsure} copy counts unreadable ("
                                     }
+                                    span { class: "tag is-warning is-rounded picture-review-q",
+                                        "?"
+                                    }
+                                    ", set to ×1)"
                                 }
                             }
                         }
@@ -900,12 +897,6 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                                     nav_cards,
                                                 });
                                             },
-                                            if r.uncertain {
-                                                span {
-                                                    class: "picture-review-dot is-uncertain",
-                                                    "aria-hidden": "true",
-                                                }
-                                            }
                                             span { "{r.card.card_number}" }
                                             if r.unsure {
                                                 span { class: "tag is-warning is-rounded picture-review-q", "?" }
