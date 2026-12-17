@@ -909,7 +909,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                                 show_popup(Popup::CardDetails {
                                                     card: card.clone(),
                                                     card_type,
-                                                    is_edit: false,
+                                                    is_edit: true,
                                                     show_price: *SHOW_PRICE.read(),
                                                     nav_cards,
                                                 });
@@ -973,7 +973,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                         show_popup(Popup::CardDetails {
                                             card: card.clone(),
                                             card_type,
-                                            is_edit: false,
+                                            is_edit: true,
                                             show_price: *SHOW_PRICE.read(),
                                             nav_cards,
                                         });
@@ -999,7 +999,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     }
                 }
                 if !cards.is_empty() {
-                    p { class: "help mt-1", "Tap any highlighted card to view details." }
+                    p { class: "help mt-1", "Tap any highlighted card to inspect or adjust copies." }
                 }
             }
         }
