@@ -20,8 +20,8 @@ use super::{
 use crate::components::modal_popup::{Popup, show_popup};
 use crate::tracker::TrackEvent;
 use crate::{
-    AUTO_SAVE_DECK, CURRENT_PAGE, CardType, EDIT_DECK, EventType, IMPORT_FORMAT,
-    PREVIEW_IMAGE_OPTIONS, Page, SHOW_PRICE, track_event,
+    AUTO_SAVE_DECK, CURRENT_PAGE, CardLanguage, CardType, EDIT_DECK, EventType, IMPORT_FORMAT,
+    PREVIEW_CARD_LANG, PREVIEW_IMAGE_OPTIONS, Page, SHOW_PRICE, track_event,
 };
 
 /// A picture dropped onto the app window, waiting to be picked up by [`Import`].
@@ -245,6 +245,70 @@ struct ReadProgress {
     done: f32,
     sideways: bool,
     adjusting_angle: bool,
+}
+
+/// A flagged card to review from the imported picture.
+#[derive(Debug, Clone, PartialEq)]
+struct ReviewCard {
+    card: CommonCard,
+    card_type: CardType,
+    uncertain: bool,
+    unsure: bool,
+}
+
+/// Deduplicated flagged cards (`uncertain || unsure`) in photo order, merging flags across
+/// duplicate copies of the same `(card_number, illustration_idx)`.
+fn flagged_review_cards(cards: &[PictureCard], db: &CardsDatabase) -> Vec<ReviewCard> {
+    let mut review: Vec<ReviewCard> = Vec::new();
+    for c in cards {
+        if !c.uncertain && !c.unsure {
+            continue;
+        }
+        let Some(card_type) = c.card.card_type(db) else {
+            continue;
+        };
+        if let Some(existing) = review.iter_mut().find(|r| {
+            r.card.card_number == c.card.card_number
+                && r.card.illustration_idx == c.card.illustration_idx
+        }) {
+            existing.uncertain |= c.uncertain;
+            existing.unsure |= c.unsure;
+        } else {
+            review.push(ReviewCard {
+                card: c.card.clone(),
+                card_type,
+                uncertain: c.uncertain,
+                unsure: c.unsure,
+            });
+        }
+    }
+    review
+}
+
+fn review_chip_title(r: &ReviewCard, db: &CardsDatabase, lang: CardLanguage) -> String {
+    let name = r.card.card_info(db).and_then(|info| {
+        if lang == CardLanguage::Japanese {
+            info.name
+                .japanese
+                .as_deref()
+                .or(info.name.english.as_deref())
+        } else {
+            info.name
+                .english
+                .as_deref()
+                .or(info.name.japanese.as_deref())
+        }
+    });
+    let reason = match (r.uncertain, r.unsure) {
+        (true, true) => "low-confidence match, unreadable count",
+        (true, false) => "low-confidence match",
+        (false, true) => "unreadable copy count",
+        (false, false) => "",
+    };
+    match name {
+        Some(name) => format!("{} — {} ({})", r.card.card_number, name, reason),
+        None => format!("{} ({})", r.card.card_number, reason),
+    }
 }
 
 /// Deduplicated `(card, card_type)` list in photo order for navigating [`Popup::CardDetails`].
@@ -637,6 +701,13 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         .map_or((&[][..], ""), |r| (&r.cards[..], &r.summary));
     let unsure = cards.iter().filter(|c| c.unsure).count();
     let uncertain = cards.iter().filter(|c| c.uncertain).count();
+    let db_ref = db.read();
+    let preview_lang = *PREVIEW_CARD_LANG.read();
+    let review_cards = if unsure > 0 || uncertain > 0 {
+        flagged_review_cards(cards, &db_ref)
+    } else {
+        vec![]
+    };
     let is_reading = progress.read().is_some();
     let has_picture = picture_url.read().is_some() || is_reading;
 
@@ -763,26 +834,88 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         }
 
         if unsure > 0 || uncertain > 0 {
-            article { class: "message is-warning",
+            article { class: "message is-warning is-small picture-review",
                 div { class: "message-body",
-                    if unsure > 0 {
-                        if unsure == 1 {
-                            "The number of copies of 1 card couldn't be read (marked with ?): it counts as 1."
-                        } else {
-                            "The number of copies of {unsure} cards couldn't be read (marked with ?): they count as 1."
-                        }
+                    div { class: "picture-review-lines",
                         if uncertain > 0 {
-                            " "
+                            div { class: "picture-review-line",
+                                span {
+                                    class: "picture-review-dot is-uncertain",
+                                    "aria-hidden": "true",
+                                }
+                                span {
+                                    if uncertain == 1 {
+                                        "1 low-confidence match"
+                                    } else {
+                                        "{uncertain} low-confidence matches"
+                                    }
+                                }
+                            }
+                        }
+                        if unsure > 0 {
+                            div { class: "picture-review-line",
+                                span { class: "tag is-warning is-rounded picture-review-q", "?" }
+                                span {
+                                    if unsure == 1 {
+                                        "1 copy count unreadable (set to ×1)"
+                                    } else {
+                                        "{unsure} copy counts unreadable (set to ×1)"
+                                    }
+                                }
+                            }
                         }
                     }
-                    if uncertain > 0 {
-                        if uncertain == 1 {
-                            "1 card was an uncertain match (highlighted in orange)."
-                        } else {
-                            "{uncertain} cards were uncertain matches (highlighted in orange)."
+                    if !review_cards.is_empty() {
+                        div { class: "picture-review-cards",
+                            for (i, r) in review_cards.iter().enumerate() {
+                                {
+                                    let card = r.card.clone();
+                                    let card_type = r.card_type;
+                                    let chip_title = review_chip_title(r, &db_ref, preview_lang);
+                                    rsx! {
+                                        button {
+                                            key: "{i}",
+                                            r#type: "button",
+                                            class: "button is-small picture-review-chip",
+                                            class: if r.uncertain { "is-uncertain" },
+                                            class: if r.unsure { "is-unsure" },
+                                            title: "{chip_title}",
+                                            onclick: move |_| {
+                                                let db = db.read();
+                                                let nav_cards = result
+                                                    .read()
+                                                    .as_ref()
+                                                    .map(|shown| {
+                                                        flagged_review_cards(&shown.cards, &db)
+                                                            .into_iter()
+                                                            .map(|rc| (rc.card, rc.card_type))
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
+                                                show_popup(Popup::CardDetails {
+                                                    card: card.clone(),
+                                                    card_type,
+                                                    is_edit: false,
+                                                    show_price: *SHOW_PRICE.read(),
+                                                    nav_cards,
+                                                });
+                                            },
+                                            if r.uncertain {
+                                                span {
+                                                    class: "picture-review-dot is-uncertain",
+                                                    "aria-hidden": "true",
+                                                }
+                                            }
+                                            span { "{r.card.card_number}" }
+                                            if r.unsure {
+                                                span { class: "tag is-warning is-rounded picture-review-q", "?" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    " Tap a highlighted card on the picture to inspect it, or check the deck."
                 }
             }
         }
@@ -1048,6 +1181,35 @@ mod tests {
                 ("hBP01-007", CardType::Oshi),
                 ("hY01-001", CardType::Cheer),
             ]
+        );
+    }
+
+    #[test]
+    fn flagged_review_cards_deduplicates_and_merges_flags() {
+        let db = fixture_db();
+        let mut c1 = found("hBP01-021", 0, None);
+        c1.uncertain = true;
+        let c2 = found("hBP01-007", 0, Some(1));
+        let mut c3 = found("hBP01-021", 0, None);
+        c3.uncertain = false;
+        let c4 = found("hY01-001", 0, Some(4));
+        let mut imported = to_import(&[c1, c2, c3, c4], 100, 100, &db);
+        // Simulate mixed unsure/uncertain flags across duplicate copies.
+        imported.cards[0].uncertain = true;
+        imported.cards[0].unsure = false;
+        imported.cards[2].uncertain = false;
+        imported.cards[2].unsure = true;
+        imported.cards[3].uncertain = false;
+        imported.cards[3].unsure = true;
+
+        let review = flagged_review_cards(&imported.cards, &db);
+        let summary: Vec<(&str, bool, bool)> = review
+            .iter()
+            .map(|r| (r.card.card_number.as_str(), r.uncertain, r.unsure))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("hBP01-021", true, true), ("hY01-001", false, true)]
         );
     }
 

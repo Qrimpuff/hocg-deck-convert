@@ -528,6 +528,78 @@
     margin-bottom: 0;
 }
 
+.picture-review .message-body {
+    padding: 0.65rem 0.85rem;
+}
+
+.picture-review-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+}
+
+.picture-review-line {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    line-height: 1.3;
+}
+
+.picture-review-dot {
+    display: inline-block;
+    width: 0.6rem;
+    height: 0.6rem;
+    border-radius: 9999px;
+    flex-shrink: 0;
+}
+
+.picture-review-dot.is-uncertain {
+    background-color: #ff922b;
+}
+
+.picture-review-q.tag {
+    height: 1.25em;
+    padding: 0 0.4em;
+    font-size: 0.7rem;
+    font-weight: 700;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.picture-review-cards {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-top: 0.5rem;
+}
+
+.picture-review-chip.button {
+    height: auto;
+    min-height: 1.65rem;
+    padding: 0.15rem 0.5rem;
+    gap: 0.35rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    background-color: var(--bulma-scheme-main);
+    color: var(--bulma-text-strong);
+    border-color: var(--bulma-border);
+}
+
+.picture-review-chip.button.is-unsure {
+    border-color: #ffb70f;
+}
+
+.picture-review-chip.button.is-uncertain {
+    border-color: #ff922b;
+}
+
+.picture-review-chip.button:hover,
+.picture-review-chip.button:focus-visible {
+    background-color: var(--bulma-scheme-main-bis);
+    border-color: var(--bulma-link);
+}
+
 .picture-preview {
     position: relative;
     display: inline-block;
