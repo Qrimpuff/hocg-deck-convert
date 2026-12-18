@@ -277,11 +277,13 @@ impl Reading {
         if self.done || !self.search.step(&self.matcher) {
             return self.done;
         }
-        // keep the cards of the search that found the most, and drop the search buffers right away
+        // keep the cards of the search that found the most confident cards, and drop the search
+        // buffers right away
         let search = std::mem::replace(&mut self.search, Search::new(RgbImage::new(0, 0)));
         let count = search.found().len();
-        let best_count = self.found_count();
-        if (self.turn == Turn::Upright || count >= SIDEWAYS_CARDS) && count > best_count
+        let sure = search.found().iter().filter(|f| !f.uncertain).count();
+        let best_score = self.best_score();
+        if (self.turn == Turn::Upright || count >= SIDEWAYS_CARDS) && (sure, count) > best_score
             || self.best.is_none()
         {
             let size = if self.turn == Turn::Upright {
@@ -422,6 +424,13 @@ impl Reading {
 
     fn found_count(&self) -> usize {
         self.best.as_ref().map_or(0, |best| best.cards.len())
+    }
+
+    fn best_score(&self) -> (usize, usize) {
+        self.best.as_ref().map_or((0, 0), |best| {
+            let sure = best.cards.iter().filter(|c| !c.uncertain).count();
+            (sure, best.cards.len())
+        })
     }
 
     fn has_closeup_card(&self) -> bool {

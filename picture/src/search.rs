@@ -140,6 +140,39 @@ fn drop_small(found: &mut Vec<Found>) {
     }
 }
 
+/// In a real photo (never a flat deck-builder screenshot with a large Oshi), `< 4` tiny
+/// edge-clutter detections must not outvote a large confident card and hijack `median_size`.
+fn drop_photo_clutter(found: &mut Vec<Found>, img_w: f32) {
+    let max_sure_w = found
+        .iter()
+        .filter(|f| !f.uncertain)
+        .map(|f| f.rect.w)
+        .fold(0.0f32, f32::max);
+    if max_sure_w >= img_w * 0.14 {
+        let tiny_count = found
+            .iter()
+            .filter(|f| f.rect.w < max_sure_w * 0.45)
+            .count();
+        if tiny_count < 4 {
+            found.retain(|f| f.rect.w >= max_sure_w * 0.45);
+        }
+    }
+}
+
+/// Photo size check for turned cards: even with only 1–2 upright cards found so far, a turned
+/// card in the same photo cannot be wildly smaller or larger than an already-confident card.
+fn about_photo_size(found: &[Found], f: &Found) -> bool {
+    if found.len() >= 3 {
+        return about_size(found, f, 0.75, 1.0 / 0.75);
+    }
+    let max_sure_w = found
+        .iter()
+        .filter(|o| !o.uncertain)
+        .map(|o| o.rect.w)
+        .fold(0.0f32, f32::max);
+    max_sure_w == 0.0 || (max_sure_w * 0.55..=max_sure_w * 1.8).contains(&f.rect.w)
+}
+
 /// How much of a rectangle is on other cards found, and on how many.
 fn on_cards(found: &[Found], r: &Rect) -> (f32, usize) {
     (found.iter().map(|f| f.rect.overlap(r)))
@@ -221,6 +254,12 @@ impl Search {
     /// The rectangles that were not cards (about the size of the cards), and windows across
     /// uncovered areas, to try by their artwork.
     fn enter_art_screen(&mut self) {
+        if !self.in_columns
+            && self.maybe_columns.is_none()
+            && self.edges.flatness() < SCREENSHOT_FLATNESS
+        {
+            drop_photo_clutter(&mut self.found, self.img.width() as f32);
+        }
         let mut all = if self.maybe_columns.is_some() {
             self.rejected.clone()
         } else {
@@ -295,7 +334,6 @@ impl Search {
                 // the next rectangle that is not on a card already
                 let free = (*next..all.len()).find(|&i| !on_card(&self.found, &all[i].1, 0.3));
                 let Some(i) = free else {
-                    drop_small(&mut self.found);
                     let (w, h) = (self.img.width() as f32, self.img.height() as f32);
                     let (grid, in_columns) = grid_hypotheses(&self.found, w, h, false);
                     self.in_columns = in_columns;
@@ -410,7 +448,7 @@ impl Search {
                 // (the cards on a table are about the same size)
                 match m.try_rect(img, r, false) {
                     Some(f)
-                        if about_size(&self.found, &f, 0.75, 1.0 / 0.75)
+                        if about_photo_size(&self.found, &f)
                             && !on_card(&self.found, &f.rect, 0.3) =>
                     {
                         self.found.push(f);
@@ -465,6 +503,12 @@ impl Search {
                         return false;
                     }
                     drop_small(&mut self.found);
+                    if !self.in_columns
+                        && self.maybe_columns.is_none()
+                        && self.edges.flatness() < SCREENSHOT_FLATNESS
+                    {
+                        drop_photo_clutter(&mut self.found, self.img.width() as f32);
+                    }
                     if let Some(before) = self.maybe_columns.take() {
                         // the places of the grid, now that it can be told, or a photo after all
                         let (w, h) = (self.img.width() as f32, self.img.height() as f32);
@@ -639,5 +683,15 @@ mod tests {
         drop_small(&mut cards);
         assert_eq!(cards.len(), 5);
         assert!(cards.iter().all(|c| c.rect.w == 100.0));
+
+        // tiny clutter boxes cannot outvote a full-size confident card in a photo
+        let mut photo = vec![
+            found(500.0, 140.0, 220.0),
+            found(340.0, 20.0, 60.0),
+            found(780.0, 20.0, 60.0),
+        ];
+        drop_photo_clutter(&mut photo, 1200.0);
+        assert_eq!(photo.len(), 1);
+        assert_eq!(photo[0].rect.w, 220.0);
     }
 }
