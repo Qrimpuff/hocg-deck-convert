@@ -7,7 +7,7 @@
 //! the DCT precomputed for that size: it is much faster, and gives the same bits.
 
 use crate::art::ArtTable;
-use hocg_fan_sim_assets_model::{ArtHash, CardRarity, CardsDatabase, ImgHash};
+use hocg_fan_sim_assets_model::{ArtHash, CardRarity, CardType, CardsDatabase, ImgHash};
 #[cfg(test)]
 use image::RgbImage;
 
@@ -28,8 +28,14 @@ pub struct Entry {
     pub illustration_idx: usize,
     pub rarity: CardRarity,
     pub hash: ImgHash,
+    /// average CMY color stored in `img_hash` (`CYM=RRGGBB`), if present
+    pub color: Option<[u8; 3]>,
     /// the hash of its artwork, if it is known
     pub art: Option<ArtHash>,
+    /// how many copies a deck can have, without the restrictions
+    pub max_amount: u32,
+    /// it goes in the main deck
+    pub is_main: bool,
 }
 
 /// The hashes of all the illustrations of the card database.
@@ -37,31 +43,60 @@ pub struct HashIndex {
     pub entries: Vec<Entry>,
     /// contiguous table of `(art_hash, entry_idx)` for cache-friendly art scanning
     pub arts: Vec<(ArtHash, usize)>,
+    /// exact-deduplicated art hashes for faster `closest_art` screening
+    pub(crate) unique_arts: Vec<ArtHash>,
 }
 
 impl HashIndex {
     pub fn new(db: &CardsDatabase) -> Self {
         let table = ArtTable::bundled();
-        let entries: Vec<Entry> = db
+        let mut entries: Vec<Entry> = db
             .values()
-            .flat_map(|card| card.illustrations.iter().enumerate())
-            .filter_map(|(illustration_idx, illust)| {
+            .flat_map(|card| {
+                let illustrations = card.illustrations.iter().enumerate();
+                illustrations.map(move |(idx, illust)| (card, idx, illust))
+            })
+            .filter_map(|(card, illustration_idx, illust)| {
+                let max = &card.max_amount;
+                let max_amount = match card.card_type {
+                    CardType::OshiHoloMember => 1,
+                    // (a photo can be older than a restriction)
+                    _ => max.japanese.max(max.english).unwrap_or(u32::MAX).max(4),
+                };
                 Some(Entry {
                     card_number: illust.card_number.clone(),
                     illustration_idx,
                     rarity: illust.rarity.clone(),
                     hash: ImgHash::parse(&illust.img_hash)?,
+                    color: parse_cym(&illust.img_hash),
                     // (the database doesn't have the hashes of the artworks yet)
                     art: ArtHash::parse(&illust.art_hash).or_else(|| table.get(&illust.img_hash)),
+                    max_amount,
+                    is_main: !matches!(card.card_type, CardType::OshiHoloMember | CardType::Cheer),
                 })
             })
             .collect();
-        let arts = entries
+        // Keep entry order deterministic regardless of `CardsDatabase` HashMap iteration order.
+        entries.sort_by(|a, b| {
+            (&a.card_number, a.illustration_idx).cmp(&(&b.card_number, b.illustration_idx))
+        });
+        let arts: Vec<(ArtHash, usize)> = entries
             .iter()
             .enumerate()
             .filter_map(|(i, e)| Some((e.art?, i)))
             .collect();
-        Self { entries, arts }
+        let mut unique_arts: Vec<ArtHash> = Vec::with_capacity(arts.len());
+        let mut seen = std::collections::HashSet::with_capacity(arts.len());
+        for &(a, _) in &arts {
+            if seen.insert(a.to_bytes()) {
+                unique_arts.push(a);
+            }
+        }
+        Self {
+            entries,
+            arts,
+            unique_arts,
+        }
     }
 
     /// The distance to the closest illustration (`u32::MAX` if the index is empty).
@@ -119,6 +154,94 @@ pub(crate) fn top_k<const N: usize>(
 #[inline]
 pub fn dist(a: &ImgHash, b: &ImgHash) -> u32 {
     a.dist(b) as u32
+}
+
+/// Parses the `CYM=RRGGBB` average color component from an `img_hash` string.
+pub(crate) fn parse_cym(s: &str) -> Option<[u8; 3]> {
+    for part in s.split('|').skip(1) {
+        if let Some(("CYM", value)) = part.split_once('=')
+            && value.len() == 6
+        {
+            let byte = |i: usize| u8::from_str_radix(value.get(i..i + 2)?, 16).ok();
+            return Some([byte(0)?, byte(2)?, byte(4)?]);
+        }
+    }
+    None
+}
+
+/// Self-white-balanced average CMY color of a cropped card (`WORK_W * WORK_H * 3` RGB bytes).
+///
+/// Estimates scene illumination from the brightest ~8% of pixels (the white card frame and bright
+/// highlights) so warm or cool indoor lighting does not shift blue cards toward purple.
+pub(crate) fn white_balanced_cmy(raw: &[u8]) -> [f32; 3] {
+    let pixels = raw.as_chunks::<3>().0;
+    if pixels.is_empty() {
+        return [0.0; 3];
+    }
+    let mut hist = [0u32; 766];
+    for p in pixels {
+        hist[p[0] as usize + p[1] as usize + p[2] as usize] += 1;
+    }
+    let target = (pixels.len() / 12).max(1) as u32;
+    let mut count = 0u32;
+    let mut thresh = 0usize;
+    for luma in (0..hist.len()).rev() {
+        count += hist[luma];
+        if count >= target {
+            thresh = luma;
+            break;
+        }
+    }
+    let mut white = [0.0f32; 3];
+    let mut n_white = 0u32;
+    for p in pixels {
+        if p[0] as usize + p[1] as usize + p[2] as usize >= thresh {
+            white[0] += p[0] as f32;
+            white[1] += p[1] as f32;
+            white[2] += p[2] as f32;
+            n_white += 1;
+        }
+    }
+    let inv_w = 1.0 / n_white.max(1) as f32;
+    let w_rgb = white.map(|s| s * inv_w);
+    let max_w = w_rgb[0].max(w_rgb[1]).max(w_rgb[2]);
+    let scale = if max_w >= 40.0 {
+        w_rgb.map(|c| (max_w / c.max(20.0)).min(1.6))
+    } else {
+        [1.0; 3]
+    };
+    let mut sums = [0.0f32; 3];
+    for p in pixels {
+        let r = (p[0] as f32 * scale[0]).min(255.0);
+        let g = (p[1] as f32 * scale[1]).min(255.0);
+        let b = (p[2] as f32 * scale[2]).min(255.0);
+        let max = r.max(g).max(b);
+        if max > 0.0 {
+            let inv = 255.0 / max;
+            sums[0] += (max - r) * inv;
+            sums[1] += (max - g) * inv;
+            sums[2] += (max - b) * inv;
+        }
+    }
+    let inv_n = 1.0 / pixels.len() as f32;
+    sums.map(|s| s * inv_n)
+}
+
+/// Glare-tolerant distance between an observed white-balanced CMY vector and a reference CMY.
+///
+/// Sleeve reflections desaturate colors by scaling CMY toward zero; projecting onto `[0.45, 1.15]`
+/// of the reference absorbs desaturation while keeping neutral cards separate from colored ones.
+pub(crate) fn color_dist(obs: [f32; 3], reference: [u8; 3]) -> f32 {
+    let r = reference.map(|c| c as f32);
+    let r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+    if r2 < 1.0 {
+        return (obs[0] * obs[0] + obs[1] * obs[1] + obs[2] * obs[2]).sqrt();
+    }
+    let s = ((obs[0] * r[0] + obs[1] * r[1] + obs[2] * r[2]) / r2).clamp(0.45, 1.15);
+    let d0 = obs[0] - s * r[0];
+    let d1 = obs[1] - s * r[1];
+    let d2 = obs[2] - s * r[2];
+    (d0 * d0 + d1 * d1 + d2 * d2).sqrt()
 }
 
 /// Lanczos3 weights to resize `from` samples to `to`, like `image::imageops::resize`: for

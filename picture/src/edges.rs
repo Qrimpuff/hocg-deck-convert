@@ -45,6 +45,44 @@ impl Edges {
         Self { w, h, gx, gy }
     }
 
+    /// Sum of strong vertical-dominant edge strengths per column over rows `y0..y1`.
+    pub(crate) fn vertical_profile(&self, y0: usize, y1: usize) -> Vec<f32> {
+        let y0 = y0.min(self.h);
+        let y1 = y1.min(self.h);
+        let mut prof = vec![0.0f32; self.w];
+        for y in y0..y1 {
+            let row = y * self.w;
+            for x in 0..self.w {
+                let gx = self.gx[row + x];
+                let gy = self.gy[row + x];
+                if gx >= EDGE_THRESHOLD && gx as u16 > gy as u16 * 2 {
+                    prof[x] += gx as f32;
+                }
+            }
+        }
+        prof
+    }
+
+    /// Sum of strong horizontal-dominant edge strengths per row over columns `x0..x1`.
+    pub(crate) fn horizontal_profile(&self, x0: usize, x1: usize) -> Vec<f32> {
+        let x0 = x0.min(self.w);
+        let x1 = x1.min(self.w);
+        let mut prof = vec![0.0f32; self.h];
+        for (y, slot) in prof.iter_mut().enumerate() {
+            let row = y * self.w;
+            let mut sum = 0.0f32;
+            for x in x0..x1 {
+                let gx = self.gx[row + x];
+                let gy = self.gy[row + x];
+                if gy >= EDGE_THRESHOLD && gy as u16 > gx as u16 * 2 {
+                    sum += gy as f32;
+                }
+            }
+            *slot = sum;
+        }
+        prof
+    }
+
     /// Runs of strong edges along columns (vertical) or rows (horizontal), turned clockwise by
     /// some degrees: a line is where it crosses the middle of the picture (`at`).
     fn segments(&self, vertical: bool, min_len: usize, degrees: f32) -> Vec<Segment> {
@@ -53,19 +91,19 @@ impl Edges {
         } else {
             (self.h, self.w)
         };
-        // how much a line moves across, along it
+        // how much a line moves across, along it (precomputed once per turn)
         let slope = if vertical { -1.0 } else { 1.0 } * degrees.to_radians().tan();
-        let extent = (inner as f32 / 2.0 * slope.abs()).ceil() as i64;
+        let half = inner as f32 / 2.0;
+        let offsets: Vec<i64> = (0..inner)
+            .map(|i| ((i as f32 - half) * slope).round() as i64)
+            .collect();
+        let extent = (half * slope.abs()).ceil() as i64;
         let mut out = vec![];
         for at in 1 - extent..outer as i64 - 1 + extent {
-            let on = |i: usize| {
-                let across = at + ((i as f32 - inner as f32 / 2.0) * slope).round() as i64;
-                self.strong(vertical, i, across)
-            };
             let mut start = None;
             let mut last_on = 0;
-            for i in 0..inner {
-                if on(i) {
+            for (i, &off) in offsets.iter().enumerate() {
+                if self.strong(vertical, i, at + off) {
                     start.get_or_insert(i);
                     last_on = i;
                 } else if let Some(s) = start

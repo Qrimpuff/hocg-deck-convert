@@ -246,6 +246,7 @@ struct ReadProgress {
     done: f32,
     sideways: bool,
     adjusting_angle: bool,
+    counting_copies: bool,
 }
 
 /// A flagged card to review from the imported picture.
@@ -368,15 +369,24 @@ fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> Picture
         .zip(cards)
         .map(|(f, mut card)| {
             // a deck has one oshi (its label can be its life, or nothing), and without labels,
-            // each copy is shown (what is read as a label is something else, e.g. in an art)
+            // each copy is shown, or stacked under the card (what is read as a label is something
+            // else, e.g. in an art)
             let is_oshi = is_oshi(&card);
             let section_labelled = if is_cheer(&card) {
                 cheer_has_labels
             } else {
                 has_labels
             };
-            if is_oshi || !section_labelled {
+            if is_oshi {
                 card.amount = 1;
+            } else if !section_labelled {
+                // (more copies than a deck can have are a miscount, but the photo can be older than
+                // a restriction)
+                let allowed = card.card_info(db).map_or(u32::MAX, |info| {
+                    let max = &info.max_amount;
+                    max.japanese.max(max.english).unwrap_or(u32::MAX)
+                });
+                card.amount = f.stacked.clamp(1, allowed.max(4));
             }
             let [x, y, rw, rh] = f.rect;
             PictureCard {
@@ -455,9 +465,27 @@ fn apply_import(
     )
 }
 
-/// Lets the page update.
+/// Lets the page update without the 4 ms timer clamp browsers impose on nested `setTimeout(0)`.
 async fn pause() {
     let (resume, paused) = futures::channel::oneshot::channel();
+    if let Ok(channel) = web_sys::MessageChannel::new() {
+        let port1 = channel.port1();
+        let port2 = channel.port2();
+        let mut resume = Some(resume);
+        let onmessage = wasm_bindgen::closure::Closure::once(move |_: wasm_bindgen::JsValue| {
+            if let Some(tx) = resume.take() {
+                let _ = tx.send(());
+            }
+        });
+        port1.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+        let _ = port2.post_message(&wasm_bindgen::JsValue::UNDEFINED);
+        let _ = paused.await;
+        port1.set_onmessage(None);
+        port1.close();
+        port2.close();
+        drop(onmessage);
+        return;
+    }
     gloo::timers::callback::Timeout::new(0, move || {
         let _ = resume.send(());
     })
@@ -556,6 +584,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     done: 0.0,
                     sideways: false,
                     adjusting_angle: false,
+                    counting_copies: false,
                 });
                 *error.write() = String::new();
                 *result.write() = None;
@@ -589,6 +618,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                 done: reading.progress(),
                                 sideways: reading.is_sideways(),
                                 adjusting_angle: reading.is_adjusting_angle(),
+                                counting_copies: reading.is_counting_copies(),
                             });
                             pause().await;
                             // a new picture replaces this one
@@ -827,7 +857,9 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         if let Some(p) = *progress.read() {
             div { class: "field picture-progress",
                 p { class: "help mt-0 mb-1",
-                    if p.sideways {
+                    if p.counting_copies {
+                        "Counting stacked copies…"
+                    } else if p.sideways {
                         "Few cards found, reading the picture sideways…"
                     } else if p.adjusting_angle {
                         "Adjusting photo angle…"
@@ -1022,6 +1054,7 @@ mod tests {
             rect: [0.0, 0.0, 10.0, 14.0],
             angle: 0.0,
             amount,
+            stacked: 1,
             uncertain: false,
         }
     }
@@ -1203,6 +1236,38 @@ mod tests {
             panic!("expected deck");
         };
         assert_eq!(photo_deck.cheer_deck[0].amount, 1);
+    }
+
+    #[test]
+    fn stacked_copies_count_without_labels() {
+        let db = fixture_db();
+        let stacked = |card_number, amount, stacked| FoundCard {
+            stacked,
+            ..found(card_number, 0, amount)
+        };
+        let amounts = |cards: &[FoundCard]| -> Vec<u32> {
+            let imported = to_import(cards, 100, 100, &db);
+            imported.cards.iter().map(|c| c.card.amount).collect()
+        };
+        // a photo (the oshi is alone, and a miscount is at most what a deck can have)
+        let limited = CommonCard::from_card_number("hBP01-032".into(), 1, &db);
+        let allowed = limited.max_amount(CardLanguage::Japanese, &db);
+        assert_eq!(
+            amounts(&[
+                stacked("hBP01-007", None, 2),
+                stacked("hBP01-021", None, 3),
+                stacked("hBP01-032", None, 99),
+            ]),
+            [1, 3, allowed]
+        );
+        // a deck builder
+        assert_eq!(
+            amounts(&[
+                stacked("hBP01-021", Some(2), 3),
+                stacked("hBP01-032", Some(4), 1),
+            ]),
+            [2, 4]
+        );
     }
 
     #[test]

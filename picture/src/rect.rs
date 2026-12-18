@@ -14,6 +14,13 @@ pub struct Rect {
     pub a: f32,
 }
 
+/// (before it is turned: left, top, width, height)
+impl From<Rect> for [f32; 4] {
+    fn from(r: Rect) -> Self {
+        [r.x, r.y, r.w, r.h]
+    }
+}
+
 impl Rect {
     pub const fn upright(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h, a: 0.0 }

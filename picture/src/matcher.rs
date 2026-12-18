@@ -5,8 +5,10 @@
 use crate::art;
 use crate::hash::{self, CardHasher, HashIndex, WORK_H, WORK_W};
 use crate::integral::Integral;
+use crate::partial::Artworks;
 use crate::rect::Rect;
 use hocg_fan_sim_assets_model::{ArtHash, ImgHash};
+use std::sync::{Arc, OnceLock};
 
 /// The farthest distance of a card from its illustration.
 pub const ACCEPT: u32 = 150;
@@ -39,8 +41,8 @@ pub const ART_NEAR: u32 = 275;
 const ART_CANDIDATES: usize = 20;
 /// Minimum textured artwork cells (out of 48) and mean gradient magnitude to accept a window by
 /// artwork alone (rejects blank/flat UI text and border regions).
-const ART_MIN_ACTIVE: usize = 32;
-const ART_MIN_MAG: f32 = 6.0;
+pub(crate) const ART_MIN_ACTIVE: usize = 32;
+pub(crate) const ART_MIN_MAG: f32 = 6.0;
 /// A rectangle is a card at this artwork distance at most (cos >= 0.60),
 pub const ART_ACCEPT: u32 = 196;
 /// this much closer than any other card's artwork (borderline matches with margin below
@@ -58,6 +60,12 @@ const GRID_ART_ACCEPT: u32 = 140;
 const GRID_ART_MAX_CARD: u32 = 220;
 /// Artworks closer than this are the same shape (reprints, rarities, color-swapped cheers),
 pub(crate) const ART_SAME: u32 = 120;
+/// Artworks closer than this across different card numbers differ only in color (e.g. the 6 basic
+/// Cheer cards) and are told apart using self-white-balanced, glare-tolerant CMY color distance.
+const ART_SAME_COLOR: u32 = 80;
+/// Minimum white-balanced CMY distance margin between two color-swapped card numbers before
+/// flagging the match as uncertain.
+const COLOR_AMBIGUOUS_MARGIN: f32 = 8.0;
 /// and are told apart by the whole-card hash when their artwork is about as close.
 const ART_CLOSE: u32 = 36;
 
@@ -80,12 +88,15 @@ pub struct Found {
     pub second: u32,
     /// borderline match: close to the acceptance threshold or narrow margin to another card
     pub uncertain: bool,
+    /// recovered as part of an overlapping shingled grid/row (already laid out copy-by-copy)
+    pub(crate) shingled: bool,
 }
 
 /// Finds the cards of a picture.
 pub struct Matcher {
     pub index: HashIndex,
     hasher: CardHasher,
+    artworks: OnceLock<Arc<Artworks>>,
 }
 
 impl Matcher {
@@ -93,7 +104,17 @@ impl Matcher {
         Self {
             index,
             hasher: CardHasher::new(),
+            artworks: OnceLock::new(),
         }
+    }
+
+    /// Precomputed partial-artwork table, built lazily on the first photo with stacked copies
+    /// and shared across subsequent pictures.
+    pub(crate) fn artworks(&self) -> Arc<Artworks> {
+        Arc::clone(
+            self.artworks
+                .get_or_init(|| Arc::new(Artworks::new(&self.index))),
+        )
     }
 
     pub fn hash(&self, img: &Integral, r: &Rect) -> ImgHash {
@@ -105,9 +126,7 @@ impl Matcher {
     /// The hash of the artwork of a rectangle, if it has enough details to be one (not a flat
     /// area, or text).
     pub fn art_hash(&self, img: &Integral, r: &Rect) -> Option<ArtHash> {
-        let (art, activity) = art::hash(img, r);
-        (activity.active_cells >= ART_MIN_ACTIVE && activity.mean_gradient >= ART_MIN_MAG)
-            .then_some(art)
+        art::hash_if_active(img, r, ART_MIN_ACTIVE, ART_MIN_MAG)
     }
 
     /// The artworks by distance to one: (distance, entry).
@@ -117,7 +136,7 @@ impl Matcher {
 
     /// The distance to the closest artwork.
     pub fn closest_art(&self, art: &ArtHash) -> Option<u32> {
-        self.art_distances(art).map(|(d, _)| d).min()
+        self.index.unique_arts.iter().map(|a| art.dist(a)).min()
     }
 
     /// The closest of some illustrations: (distance, entry).
@@ -138,6 +157,90 @@ impl Matcher {
             .filter_map(|&i| Some((art.dist(self.index.entries[i].art.as_ref()?), i)))
             .min()
             .unwrap_or((u32::MAX, 0))
+    }
+
+    /// Disambiguates an entry whose artwork shape is shared by color-variant cards (e.g. basic
+    /// Cheers) using self-white-balanced CMY distance, returning `(entry, color_ambiguous)`.
+    pub(crate) fn disambiguate_entry(
+        &self,
+        img: &Integral,
+        rect: &Rect,
+        entry: usize,
+    ) -> (usize, bool) {
+        let Some(own_art) = self.index.entries[entry].art else {
+            return (entry, false);
+        };
+        let own_card = self.index.entries[entry].card_number.as_str();
+        let has_other = self.index.arts.iter().any(|&(a, i)| {
+            self.index.entries[i].card_number != own_card
+                && self.index.entries[i].color.is_some()
+                && a.dist(&own_art) <= ART_SAME_COLOR
+        });
+        if !has_other {
+            return (entry, false);
+        }
+        let mut raw = [0u8; (WORK_W * WORK_H * 3) as usize];
+        img.crop_into(rect, &mut raw);
+        let card_hash = self.hasher.hash_raw(&raw);
+        self.disambiguate_color_variants(&raw, entry, &card_hash)
+            .unwrap_or((entry, false))
+    }
+
+    /// When multiple distinct card numbers share the exact same artwork shape (e.g. the 6 basic
+    /// Cheers, which only differ by color), raw un-white-balanced `CYM` shifts under warm/cool
+    /// lighting and sleeve glare. Re-ranks the same-shape candidates using self-white-balanced,
+    /// glare-tolerant CMY distance, returning `(chosen_entry, color_ambiguous)`.
+    fn disambiguate_color_variants(
+        &self,
+        raw: &[u8],
+        entry: usize,
+        card_hash: &ImgHash,
+    ) -> Option<(usize, bool)> {
+        let own_art = self.index.entries[entry].art?;
+        let own_card = self.index.entries[entry].card_number.as_str();
+        let has_other_card = self.index.arts.iter().any(|&(a, i)| {
+            self.index.entries[i].card_number != own_card
+                && self.index.entries[i].color.is_some()
+                && a.dist(&own_art) <= ART_SAME_COLOR
+        });
+        if !has_other_card {
+            return None;
+        }
+        let obs = hash::white_balanced_cmy(raw);
+        let mut best_color = f32::INFINITY;
+        let mut best_cn = own_card;
+        for &(a, i) in &self.index.arts {
+            if a.dist(&own_art) <= ART_SAME_COLOR
+                && let Some(c) = self.index.entries[i].color
+            {
+                let d = hash::color_dist(obs, c);
+                if d < best_color {
+                    best_color = d;
+                    best_cn = self.index.entries[i].card_number.as_str();
+                }
+            }
+        }
+        if !best_color.is_finite() {
+            return None;
+        }
+        let mut second_color = f32::INFINITY;
+        let mut winning = Vec::new();
+        for &(a, i) in &self.index.arts {
+            if a.dist(&own_art) <= ART_SAME_COLOR
+                && let Some(c) = self.index.entries[i].color
+            {
+                let e = &self.index.entries[i];
+                if e.card_number == best_cn {
+                    winning.push((hash::dist(card_hash, &e.hash), i));
+                } else {
+                    second_color = second_color.min(hash::color_dist(obs, c));
+                }
+            }
+        }
+        let (min_d, min_i) = winning.iter().copied().min().unwrap_or((u32::MAX, entry));
+        let chosen = self.prefer_common(min_d, min_i, winning);
+        let ambiguous = second_color < best_color + COLOR_AMBIGUOUS_MARGIN;
+        Some((chosen, ambiguous))
     }
 
     /// Picks the most common rarity among `candidates` whose `(distance, entry)` is within
@@ -164,16 +267,21 @@ impl Matcher {
     }
 
     /// Moves the sides of a rectangle (and turns it when `turns` is true) while it gets closer to
-    /// an illustration, by a distance to the illustrations: (distance, entry).
+    /// an illustration, by a distance to the illustrations: (distance, entry). Skips the fine
+    /// pass when the coarse pass finishes above `fine_limit`.
     fn refine(
         &self,
         r: Rect,
         turns: bool,
+        fine_limit: u32,
         dist: impl Fn(&Rect) -> (u32, usize),
     ) -> (Rect, u32, usize) {
         let mut best = r;
         let (mut best_d, mut best_i) = dist(&r);
-        for step in [0.02, 0.01] {
+        for (pass, step) in [0.02, 0.01].into_iter().enumerate() {
+            if pass > 0 && best_d > fine_limit {
+                break;
+            }
             loop {
                 let mut improved = false;
                 let s = best.w * step;
@@ -260,15 +368,20 @@ impl Matcher {
         }
         let candidates = &candidates[..len];
         // (straight rectangles stay straight: deck lists are)
-        let (rect, dist, entry) =
-            self.refine(r, r.a != 0.0, |c| self.closest_of(img, c, candidates));
+        let (rect, dist, entry) = self.refine(r, r.a != 0.0, accept + 30, |c| {
+            self.closest_of(img, c, candidates)
+        });
         if dist > accept {
             return None;
         }
         // the closest match with another artwork (reprints and cheers share artworks), while also
         // preferring a more common printing of the same artwork when visually near-tied
-        let hash = self.hash(img, &rect);
+        let mut raw = [0u8; (WORK_W * WORK_H * 3) as usize];
+        img.crop_into(&rect, &mut raw);
+        let hash = self.hasher.hash_raw(&raw);
         let art = self.index.entries[entry].hash;
+        let own_art = self.index.entries[entry].art;
+        let color_pick = self.disambiguate_color_variants(&raw, entry, &hash);
         let common_limit = dist.saturating_add(common_margin(dist));
         let mut second = 1000u32;
         let mut preferred = (
@@ -280,9 +393,11 @@ impl Matcher {
         for (i, e) in self.index.entries.iter().enumerate() {
             let d = hash::dist(&hash, &e.hash);
             let art_dist = hash::dist(&e.hash, &art);
-            if art_dist > SAME_ART {
+            let same_color_shape = color_pick.is_some()
+                && own_art.is_some_and(|oa| e.art.is_some_and(|ea| ea.dist(&oa) <= ART_SAME_COLOR));
+            if art_dist > SAME_ART && !same_color_shape {
                 second = second.min(d);
-            } else if art_dist <= SAME_LAYOUT && d <= common_limit {
+            } else if !same_color_shape && art_dist <= SAME_LAYOUT && d <= common_limit {
                 let key = (&e.rarity, d, e.illustration_idx, i);
                 if key < preferred {
                     preferred = key;
@@ -296,7 +411,7 @@ impl Matcher {
         // matched card (e.g. blank white UI text matching a sparse card), and reuse the artwork
         // distance below to assess confidence.
         let art_d = if dist > 110
-            && let Some(own_art) = self.index.entries[entry].art
+            && let Some(own_art) = own_art
         {
             let (art_h, activity) = art::hash(img, &rect);
             let ad = art_h.dist(&own_art);
@@ -313,13 +428,18 @@ impl Matcher {
         let card_risky = (dist > 155 && second < dist + 35)
             || (dist > 140 && second < dist + 25)
             || (dist > 125 && art_d.is_some_and(|ad| ad > 240));
-        let uncertain = card_risky && !art_d.is_some_and(|ad| ad <= 175);
+        let (final_entry, color_ambiguous) = match color_pick {
+            Some((chosen, ambiguous)) => (chosen, ambiguous),
+            None => (preferred.3, false),
+        };
+        let uncertain = color_ambiguous || (card_risky && !art_d.is_some_and(|ad| ad <= 175));
         Some(Found {
             rect,
             dist,
-            entry: preferred.3,
+            entry: final_entry,
             second,
             uncertain,
+            shingled: false,
         })
     }
 
@@ -370,13 +490,14 @@ impl Matcher {
             }
         }
         let printings = &printings[..print_len];
-        let (rect, dist, entry) =
-            self.refine(r, !in_columns, |c| self.closest_art_of(img, c, printings));
         let max_dist = if in_columns {
             GRID_ART_ACCEPT
         } else {
             ART_ACCEPT
         };
+        let (rect, dist, entry) = self.refine(r, !in_columns, max_dist + 60, |c| {
+            self.closest_art_of(img, c, printings)
+        });
         if dist > max_dist {
             return None;
         }
@@ -413,19 +534,37 @@ impl Matcher {
             })
             .map(|&(_, i)| i)
             .collect();
-        let card_hash = self.hash(img, &rect);
-        let (card_dist, entry) = if same.len() > 1 {
+        let mut raw = [0u8; (WORK_W * WORK_H * 3) as usize];
+        img.crop_into(&rect, &mut raw);
+        let card_hash = self.hasher.hash_raw(&raw);
+        let color_pick = self.disambiguate_color_variants(&raw, entry, &card_hash);
+        let (card_dist, entry, color_ambiguous) = if let Some((chosen, ambiguous)) = color_pick {
+            let min_d = same
+                .iter()
+                .map(|&i| hash::dist(&card_hash, &self.index.entries[i].hash))
+                .min()
+                .unwrap_or_else(|| hash::dist(&card_hash, &self.index.entries[chosen].hash));
+            (min_d, chosen, ambiguous)
+        } else if same.len() > 1 {
             let scored: Vec<(u32, usize)> = same
                 .iter()
                 .map(|&i| (hash::dist(&card_hash, &self.index.entries[i].hash), i))
                 .collect();
             let (min_d, min_i) = scored.iter().copied().min().unwrap_or((u32::MAX, entry));
             let chosen = self.prefer_common(min_d, min_i, scored);
-            (min_d, chosen)
+            let best_cn = self.index.entries[chosen].card_number.as_str();
+            let ambiguous = same
+                .iter()
+                .filter(|&&i| self.index.entries[i].card_number != best_cn)
+                .map(|&i| hash::dist(&card_hash, &self.index.entries[i].hash))
+                .min()
+                .is_some_and(|other| other < min_d + 20);
+            (min_d, chosen, ambiguous)
         } else {
             (
                 hash::dist(&card_hash, &self.index.entries[entry].hash),
                 entry,
+                false,
             )
         };
         let far_card = card_dist > ART_BORDERLINE_CARD;
@@ -436,18 +575,6 @@ impl Matcher {
         {
             return None;
         }
-        // When multiple distinct card numbers share the same artwork shape (e.g. color-swapped
-        // cheers), flag as uncertain if CardHash cannot cleanly separate the top two card numbers.
-        let color_ambiguous = if same.len() > 1 {
-            let best_cn = self.index.entries[entry].card_number.as_str();
-            same.iter()
-                .filter(|&&i| self.index.entries[i].card_number != best_cn)
-                .map(|&i| hash::dist(&card_hash, &self.index.entries[i].hash))
-                .min()
-                .is_some_and(|other| other < card_dist + 20)
-        } else {
-            false
-        };
         let art_borderline = dist >= 190
             || (dist >= 180 && second < dist + 105)
             // (the artwork is not close, or not apart, and the whole card is far)
@@ -458,6 +585,7 @@ impl Matcher {
             entry,
             second: card_dist.max(ACCEPT),
             uncertain: color_ambiguous || art_borderline,
+            shingled: false,
         })
     }
 
@@ -584,7 +712,10 @@ mod tests {
             illustration_idx,
             rarity,
             hash,
+            color: None,
             art: None,
+            max_amount: 4,
+            is_main: true,
         }
     }
 
@@ -592,6 +723,7 @@ mod tests {
         Matcher::new(HashIndex {
             entries,
             arts: vec![],
+            unique_arts: vec![],
         })
     }
 
@@ -706,9 +838,45 @@ mod tests {
                 entry: 0,
                 second: 250,
                 uncertain: false,
+                shingled: false,
             })
             .collect();
         let chosen = m.printings(&integral, &found, &[false; 3]);
         assert_eq!(chosen, vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn white_balanced_color_dist_separates_warm_lit_blue_from_purple_cheer() {
+        // Synthetic Blue Cheer card under warm indoor lighting + sleeve glare:
+        // white frame appears warm ([228, 216, 190]) and blue orb/background appears desaturated.
+        let (w, h) = (WORK_W as usize, WORK_H as usize);
+        let mut raw = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let border = x < 4 || x + 4 >= w || y < 5 || y + 5 >= h;
+                let rgb = if border {
+                    [228u8, 216, 190]
+                } else {
+                    [110u8, 114, 124]
+                };
+                let off = (y * w + x) * 3;
+                raw[off..off + 3].copy_from_slice(&rgb);
+            }
+        }
+        let obs = hash::white_balanced_cmy(&raw);
+        let blue_ref = [0x71, 0x40, 0x04];
+        let purple_ref = [0x10, 0x42, 0x06];
+        let white_ref = [0x0B, 0x06, 0x06];
+        let d_blue = hash::color_dist(obs, blue_ref);
+        let d_purple = hash::color_dist(obs, purple_ref);
+        let d_white = hash::color_dist(obs, white_ref);
+        assert!(
+            d_blue + 15.0 < d_purple,
+            "expected blue ({d_blue:.1}) well below purple ({d_purple:.1})"
+        );
+        assert!(
+            d_blue + 15.0 < d_white,
+            "expected blue ({d_blue:.1}) well below white ({d_white:.1})"
+        );
     }
 }

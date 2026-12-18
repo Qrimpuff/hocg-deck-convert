@@ -177,6 +177,92 @@ impl Integral {
         }
     }
 
+    /// Writes the light of the `48 x 36` artwork samples into `out` without heap allocation.
+    pub(crate) fn light_art_into(&self, r: &Rect, part: [f32; 4], out: &mut [f32; 48 * 36]) {
+        const COLS: usize = 48;
+        const ROWS: usize = 36;
+        let Rect {
+            x,
+            y,
+            w,
+            h,
+            a: degrees,
+        } = *r;
+        let (cell_w, cell_h) = (w * part[2] / COLS as f32, h * part[3] / ROWS as f32);
+        let span = |at: f32, len: f32, limit: usize| {
+            let from = ((at - len / 2.0).round().max(0.0) as usize).min(limit - 1);
+            let to = ((at + len / 2.0).round().max(0.0) as usize).clamp(from + 1, limit);
+            (from, to)
+        };
+        let stride = self.width + 1;
+        if degrees == 0.0 {
+            let x_spans: [(usize, usize); COLS] = std::array::from_fn(|c| {
+                span(
+                    x + w * part[0] + (c as f32 + 0.5) * cell_w,
+                    cell_w,
+                    self.width,
+                )
+            });
+            let y_spans: [(usize, usize); ROWS] = std::array::from_fn(|r| {
+                span(
+                    y + h * part[1] + (r as f32 + 0.5) * cell_h,
+                    cell_h,
+                    self.height,
+                )
+            });
+            for (row_idx, &(y0, y1)) in y_spans.iter().enumerate() {
+                let dy = (y1 - y0) as f32;
+                let (top, bot) = (&self.sums[y0 * stride..], &self.sums[y1 * stride..]);
+                let dst = &mut out[row_idx * COLS..(row_idx + 1) * COLS];
+                for (o, &(x0, x1)) in dst.iter_mut().zip(&x_spans) {
+                    let n = (x1 - x0) as f32 * dy;
+                    let r = bot[x1][0]
+                        .wrapping_sub(bot[x0][0])
+                        .wrapping_sub(top[x1][0])
+                        .wrapping_add(top[x0][0]) as f32;
+                    let g = bot[x1][1]
+                        .wrapping_sub(bot[x0][1])
+                        .wrapping_sub(top[x1][1])
+                        .wrapping_add(top[x0][1]) as f32;
+                    let b = bot[x1][2]
+                        .wrapping_sub(bot[x0][2])
+                        .wrapping_sub(top[x1][2])
+                        .wrapping_add(top[x0][2]) as f32;
+                    *o = (r * 0.299 + g * 0.587 + b * 0.114) / n;
+                }
+            }
+            return;
+        }
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        for row in 0..ROWS {
+            let v = h * part[1] + (row as f32 + 0.5) * cell_h - h / 2.0;
+            let dst = &mut out[row * COLS..(row + 1) * COLS];
+            for (column, o) in dst.iter_mut().enumerate() {
+                let u = w * part[0] + (column as f32 + 0.5) * cell_w - w / 2.0;
+                let (px, py) = (cx + u * cos - v * sin, cy + u * sin + v * cos);
+                let (x0, x1) = span(px, cell_w, self.width);
+                let (y0, y1) = span(py, cell_h, self.height);
+                let top = &self.sums[y0 * stride..];
+                let bot = &self.sums[y1 * stride..];
+                let n = ((x1 - x0) * (y1 - y0)) as f32;
+                let r = bot[x1][0]
+                    .wrapping_sub(bot[x0][0])
+                    .wrapping_sub(top[x1][0])
+                    .wrapping_add(top[x0][0]) as f32;
+                let g = bot[x1][1]
+                    .wrapping_sub(bot[x0][1])
+                    .wrapping_sub(top[x1][1])
+                    .wrapping_add(top[x0][1]) as f32;
+                let b = bot[x1][2]
+                    .wrapping_sub(bot[x0][2])
+                    .wrapping_sub(top[x1][2])
+                    .wrapping_add(top[x0][2]) as f32;
+                *o = (r * 0.299 + g * 0.587 + b * 0.114) / n;
+            }
+        }
+    }
+
     /// The light of `cols` x `rows` cells of a part of a rectangle (`part`: left, top, width,
     /// height, in fractions of the rectangle), row by row, each cell the average of an upright
     /// area.

@@ -5,8 +5,10 @@
 //! database, and by their artworks in photos (see [`search`]), in the picture straightened when
 //! it is a bit tilted (see [`tilt`]) or seen from above when it is a photo taken at an angle (see
 //! [`keystone`]). The numbers of copies are read from the labels that deck builders draw next to
-//! the cards (see [`labels`]).
+//! the cards (see [`labels`]), or the copies stacked under the cards of a photo are counted (see
+//! [`stacks`]).
 
+mod around;
 mod art;
 mod edges;
 mod grid;
@@ -15,15 +17,20 @@ mod integral;
 mod keystone;
 mod labels;
 mod matcher;
+mod partial;
 mod rect;
 mod search;
+mod shingles;
+mod stacks;
 mod tilt;
 
 use hocg_fan_sim_assets_model::CardsDatabase;
 pub use image::RgbImage;
 use image::imageops;
 use matcher::Matcher;
+use rect::Rect;
 use search::Search;
+use stacks::{Card, Stacks};
 use std::sync::Arc;
 
 /// With fewer cards, the picture may be sideways (e.g. a photo taken in portrait of cards in
@@ -44,6 +51,8 @@ pub struct FoundCard {
     pub angle: f32,
     /// the number of copies written next to the card, if it can be read
     pub amount: Option<u32>,
+    /// the number of copies that can be seen stacked under the card, and the card itself
+    pub stacked: u32,
     /// the card recognition was borderline and should be double-checked
     pub uncertain: bool,
 }
@@ -70,8 +79,9 @@ enum Prepared {
     Tilt(Option<f32>, Option<keystone::Samples>),
     /// the picture is straightened (carrying near-upright edges if it wasn't tilted)
     Straight(Option<keystone::Samples>),
-    /// how much narrower its top is than its bottom, if it is a photo taken at an angle
-    Keystone(Option<f32>),
+    /// which quarter-turn brings the far side to the top and how much narrower it is than the
+    /// near side, if it is a photo taken at an angle
+    Keystone(Option<(Turn, f32)>),
     /// the picture is seen from above
     Above,
     /// the search is ready
@@ -80,12 +90,50 @@ enum Prepared {
 
 /// How the picture is turned to be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Turn {
+pub(crate) enum Turn {
     Upright,
     /// a quarter turn clockwise
     Right,
     /// a quarter turn counterclockwise
     Left,
+}
+
+/// Pictures with at least this many individually recognized cards are laid out copy by copy
+/// (e.g. a 50-card grid screenshot), not fanned in stacks.
+const UNSTACKED_CARDS: usize = 40;
+
+/// Whether the cards found might have copies stacked under them (unlabelled and not a full
+/// copy-by-copy grid).
+fn may_have_stacks(cards: &[FoundCard]) -> bool {
+    if cards.is_empty() || cards.len() >= UNSTACKED_CARDS {
+        return false;
+    }
+    let written = cards.iter().filter(|c| c.amount.is_some()).count();
+    written * 2 < cards.len()
+}
+
+/// Input kept for stack counting once the winning search is chosen: searched picture and
+/// `(entry_idx, rect, shingled)` tuples.
+type StackInput = (RgbImage, Vec<(usize, Rect, bool)>);
+
+/// The cards of the best search done.
+struct Best {
+    /// (where they are in the picture searched)
+    cards: Vec<FoundCard>,
+    searched: Searched,
+    stack_input: Option<StackInput>,
+}
+
+/// How the picture searched was made from the straightened one.
+struct Searched {
+    turn: Turn,
+    /// the size of the picture before `turn`
+    size: (u32, u32),
+    above: Option<keystone::Keystone>,
+    /// quarter-turn applied before keystone when the far side was on the left or right
+    pre_turn: Turn,
+    /// the size of the straightened picture before `pre_turn`
+    pre_size: (u32, u32),
 }
 
 /// The reading of a picture, a step at a time: each step is short (a few milliseconds), so a
@@ -107,16 +155,20 @@ pub struct Reading {
     /// how the picture is straightened, and its tilt
     straightened: Option<(tilt::Turned, f32)>,
     /// how much narrower the top of the picture is than its bottom, if it is a photo taken at an
-    /// angle, and the picture before it is seen from above
+    /// angle, and the picture (already `pre_turn`ed) before it is seen from above
     keystone: Option<(f32, RgbImage)>,
+    /// quarter-turn applied before keystone, and the straightened picture size before it
+    pre_turn: Turn,
+    pre_size: (u32, u32),
     /// the view of the picture from above (the next one is a bit taller), if it was taken at an
     /// angle
     view: usize,
     above: Option<keystone::Keystone>,
     turn: Turn,
     search: Search,
-    /// the cards of the best search done (mapped back through its view from above, if any)
-    best: Option<Vec<FoundCard>>,
+    best: Option<Best>,
+    /// the count of the copies of the cards of the best search, the last thing done
+    stacks: Option<(Stacks, Searched)>,
     cards: Vec<FoundCard>,
     done: bool,
 }
@@ -130,6 +182,8 @@ impl Reading {
         Self {
             matcher: library.matcher,
             size: picture.dimensions(),
+            pre_turn: Turn::Upright,
+            pre_size: picture.dimensions(),
             picture,
             prepared: Prepared::Nothing,
             straightened: None,
@@ -139,6 +193,7 @@ impl Reading {
             turn: Turn::Upright,
             search: Search::new(RgbImage::new(0, 0)),
             best: None,
+            stacks: None,
             cards: vec![],
             done: false,
         }
@@ -175,14 +230,21 @@ impl Reading {
                     };
                     self.prepared = Prepared::Keystone(top);
                 }
-                Prepared::Keystone(top) => {
-                    if let Some(top) = top {
+                Prepared::Keystone(detected) => {
+                    if let Some((pre_turn, top)) = detected {
                         let straight = std::mem::take(&mut self.picture);
-                        let (w, h) = straight.dimensions();
+                        self.pre_turn = pre_turn;
+                        self.pre_size = straight.dimensions();
+                        let turned = match pre_turn {
+                            Turn::Upright => straight,
+                            Turn::Right => imageops::rotate90(&straight),
+                            Turn::Left => imageops::rotate270(&straight),
+                        };
+                        let (w, h) = turned.dimensions();
                         let above = keystone::Keystone::new(top, w, h, keystone::TALLER[0]);
-                        self.picture = above.warp(&straight);
+                        self.picture = above.warp(&turned);
                         self.above = Some(above);
-                        self.keystone = Some((top, straight));
+                        self.keystone = Some((top, turned));
                     }
                     self.prepared = Prepared::Above;
                 }
@@ -194,13 +256,20 @@ impl Reading {
             }
             return false;
         }
+        if let Some((stacks, _)) = &mut self.stacks {
+            if stacks.step() {
+                self.add_copies();
+                self.done = true;
+            }
+            return self.done;
+        }
         if self.done || !self.search.step(&self.matcher) {
             return self.done;
         }
         // keep the cards of the search that found the most, and drop the search buffers right away
         let search = std::mem::replace(&mut self.search, Search::new(RgbImage::new(0, 0)));
         let count = search.found().len();
-        let best_count = self.best.as_ref().map_or(0, Vec::len);
+        let best_count = self.found_count();
         if (self.turn == Turn::Upright || count >= SIDEWAYS_CARDS) && count > best_count
             || self.best.is_none()
         {
@@ -209,17 +278,31 @@ impl Reading {
             } else {
                 self.picture.dimensions()
             };
-            let mut cards = found_cards(&self.matcher, &search, self.turn, size);
-            // where the cards are in the photo taken at an angle
-            if let Some(above) = &self.above {
-                for card in &mut cards {
-                    card.rect = above.rect_back(card.rect);
-                }
-            }
-            self.best = Some(cards);
+            let cards = found_cards(&self.matcher, &search, self.turn, self.pre_turn);
+            let searched = Searched {
+                turn: self.turn,
+                size,
+                above: self.above.clone(),
+                pre_turn: self.pre_turn,
+                pre_size: self.pre_size,
+            };
+            let stack_input = may_have_stacks(&cards).then(|| {
+                let entries = search
+                    .found()
+                    .iter()
+                    .map(|f| (f.entry, f.rect, f.shingled))
+                    .collect();
+                (search.into_image(), entries)
+            });
+            self.best = Some(Best {
+                cards,
+                searched,
+                stack_input,
+            });
+        } else {
+            drop(search);
         }
-        drop(search);
-        let few = self.best.as_ref().map_or(0, Vec::len) < FEW_CARDS;
+        let few = self.found_count() < FEW_CARDS && !self.has_closeup_card();
         let next = match self.turn {
             Turn::Upright if few => Some(Turn::Right),
             Turn::Right if few => Some(Turn::Left),
@@ -253,30 +336,99 @@ impl Reading {
             self.turn = Turn::Upright;
             self.search = Search::new(warped);
         } else {
-            self.cards = self.best.take().unwrap_or_default();
-            // where the cards are in the original picture (inside its bounds)
-            let (orig_w, orig_h) = self.size;
-            if let Some((turned, degrees)) = &self.straightened {
-                for card in &mut self.cards {
-                    card.angle += degrees;
-                    card.rect = turned.rect_back(card.rect);
-                }
-            }
+            let best = self.best.take().expect("a search is done");
+            self.cards = best.cards;
             for card in &mut self.cards {
-                let [x, y, rw, rh] = card.rect;
-                let (x0, y0) = (x.max(0.0), y.max(0.0));
-                let (x1, y1) = ((x + rw).min(orig_w as f32), (y + rh).min(orig_h as f32));
-                card.rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
+                place_in_picture(card, &best.searched, &self.straightened, self.size);
             }
+            self.stacks = best.stack_input.map(|(picture, entries)| {
+                let artworks = self.matcher.artworks();
+                let index = &self.matcher.index;
+                let shingled_rects: Vec<Rect> = entries
+                    .iter()
+                    .filter(|(_, _, s)| *s)
+                    .map(|(_, r, _)| *r)
+                    .collect();
+                let cards = entries
+                    .into_iter()
+                    .map(|(entry_idx, rect, shingled)| {
+                        let entry = &index.entries[entry_idx];
+                        let in_shingled =
+                            shingled || shingled_rects.iter().any(|sr| sr.overlap(&rect) > 0.15);
+                        Card {
+                            number: artworks.card(&entry.card_number),
+                            rect,
+                            max: if in_shingled { 1 } else { entry.max_amount },
+                            is_main: entry.is_main,
+                        }
+                    })
+                    .collect();
+                (Stacks::new(picture, cards, artworks), best.searched)
+            });
             self.picture = RgbImage::new(0, 0);
             self.keystone = None;
-            self.done = true;
+            self.done = self.stacks.is_none();
         }
         self.done
     }
 
+    /// Adds what the count of the stacked copies found to the cards.
+    fn add_copies(&mut self) {
+        let Some((stacks, searched)) = self.stacks.take() else {
+            return;
+        };
+        let copies = stacks.copies();
+        let (copies, copies_of_hidden) = copies.split_at(self.cards.len());
+        for (card, &copies) in self.cards.iter_mut().zip(copies) {
+            card.stacked = copies;
+        }
+        // the cards hidden under the others, after the ones over them
+        let mut after: Vec<Vec<FoundCard>> = vec![vec![]; self.cards.len()];
+        let mut over = vec![];
+        for (hidden, &copies) in stacks.hidden().iter().zip(copies_of_hidden) {
+            let entry = &self.matcher.index.entries[hidden.entry];
+            let mut card = FoundCard {
+                card_number: entry.card_number.clone(),
+                illustration_idx: entry.illustration_idx,
+                rect: hidden.card.rect.into(),
+                angle: hidden.card.rect.a,
+                amount: None,
+                stacked: copies,
+                uncertain: false,
+            };
+            place_in_picture(&mut card, &searched, &self.straightened, self.size);
+            // (the one over it can also be a hidden one)
+            let top = match hidden.under.checked_sub(after.len()) {
+                Some(hidden) => over[hidden],
+                None => hidden.under,
+            };
+            over.push(top);
+            after[top].push(card);
+        }
+        let cards = std::mem::take(&mut self.cards).into_iter().zip(after);
+        self.cards = cards
+            .flat_map(|(card, hidden)| std::iter::once(card).chain(hidden))
+            .collect();
+    }
+
+    fn found_count(&self) -> usize {
+        self.best.as_ref().map_or(0, |best| best.cards.len())
+    }
+
+    fn has_closeup_card(&self) -> bool {
+        self.best.as_ref().is_some_and(|best| {
+            let w = best.searched.size.0.max(1) as f32;
+            best.cards
+                .iter()
+                .any(|c| !c.uncertain && c.rect[2] >= w * 0.35)
+        })
+    }
+
     /// From 0 to 1, for the current turn of the picture.
     pub fn progress(&self) -> f32 {
+        if let Some((stacks, _)) = &self.stacks {
+            return stacks.progress();
+        }
         match (self.done, &self.prepared) {
             (true, _) => 1.0,
             (_, Prepared::Search) => self.search.progress(),
@@ -294,27 +446,34 @@ impl Reading {
         self.view > 0
     }
 
+    /// The copies stacked under the cards found are being counted.
+    pub fn is_counting_copies(&self) -> bool {
+        self.stacks.is_some()
+    }
+
     /// The cards in the picture, row by row (when done).
     pub fn cards(&self) -> &[FoundCard] {
         &self.cards
     }
 }
 
-/// The cards found by a search, with their number of copies, where they are in the picture.
-fn found_cards(m: &Matcher, search: &Search, turn: Turn, (w, h): (u32, u32)) -> Vec<FoundCard> {
+/// The cards found by a search, with their number of copies, where they are in the picture
+/// searched.
+fn found_cards(m: &Matcher, search: &Search, turn: Turn, pre_turn: Turn) -> Vec<FoundCard> {
     let found = search.found();
     let rects: Vec<_> = found.iter().map(|f| f.rect).collect();
     // deck builders show their cards upright, and more than one: the labels next to cards
     // turned sideways, or next to a card alone, are something else (e.g. the cards of a photo,
     // the case of a card)
-    let amounts = match turn {
-        Turn::Upright if rects.len() > 1 => labels::amounts(search.image(), &rects),
+    let amounts = match (turn, pre_turn) {
+        (Turn::Upright, Turn::Upright) if rects.len() > 1 => {
+            labels::amounts(search.image(), &rects)
+        }
         _ => vec![None; rects.len()],
     };
     let counted: Vec<bool> = amounts.iter().map(Option::is_some).collect();
     // (copies of a card in a photo, or tiles of a deck builder, are given a single printing)
     let printings = m.printings(search.integral(), found, &counted);
-    let (w, h) = (w as f32, h as f32);
     found
         .iter()
         .zip(amounts)
@@ -325,13 +484,48 @@ fn found_cards(m: &Matcher, search: &Search, turn: Turn, (w, h): (u32, u32)) -> 
             FoundCard {
                 card_number: entry.card_number.clone(),
                 illustration_idx: entry.illustration_idx,
-                rect: unturn([r.x, r.y, r.w, r.h], turn, w, h),
+                rect: r.into(),
                 angle: r.a,
                 amount,
+                stacked: 1,
                 uncertain: f.uncertain,
             }
         })
         .collect()
+}
+
+/// Moves a card from where it is in the picture searched to where it is in the original one
+/// (inside its bounds).
+fn place_in_picture(
+    card: &mut FoundCard,
+    searched: &Searched,
+    straightened: &Option<(tilt::Turned, f32)>,
+    (w, h): (u32, u32),
+) {
+    let (searched_w, searched_h) = searched.size;
+    card.rect = unturn(
+        card.rect,
+        searched.turn,
+        searched_w as f32,
+        searched_h as f32,
+    );
+    if let Some(above) = &searched.above {
+        card.rect = above.rect_back(card.rect);
+    }
+    card.rect = unturn(
+        card.rect,
+        searched.pre_turn,
+        searched.pre_size.0 as f32,
+        searched.pre_size.1 as f32,
+    );
+    if let Some((turned, degrees)) = straightened {
+        card.angle += degrees;
+        card.rect = turned.rect_back(card.rect);
+    }
+    let [x, y, rw, rh] = card.rect;
+    let (x0, y0) = (x.max(0.0), y.max(0.0));
+    let (x1, y1) = ((x + rw).min(w as f32), (y + rh).min(h as f32));
+    card.rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
 }
 
 /// A rectangle of the turned picture, in the `w` x `h` picture: a pixel (x, y) is turned right

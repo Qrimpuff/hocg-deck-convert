@@ -171,6 +171,7 @@ mod tests {
                 entry: 0,
                 second: 200,
                 uncertain: false,
+                shingled: false,
             })
             .into();
         assert_eq!(grid_hypotheses(&found, 500.0, 500.0), (vec![], false));

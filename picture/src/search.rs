@@ -13,6 +13,7 @@ use crate::grid::{art_scan_windows, grid_hypotheses, median_size};
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, ART_NEAR, Found, Matcher};
 use crate::rect::{CARD_RATIO, Rect};
+use crate::shingles::Shingles;
 use image::RgbImage;
 
 /// Turned rectangles are tried when their sides are on edges this much (the cards turned are
@@ -101,6 +102,8 @@ enum Stage {
     ArtScreen(Vec<Rect>, usize, Vec<(u32, Rect)>),
     /// trying them, from the next one
     ArtTries(Vec<Rect>, usize),
+    /// walking shingled (overlapping) rows detected from periodic card-side edges
+    Shingles(Box<Shingles>),
     Done,
 }
 
@@ -152,6 +155,10 @@ impl Search {
         }
     }
 
+    pub fn into_image(self) -> RgbImage {
+        self.img
+    }
+
     pub fn image(&self) -> &RgbImage {
         &self.img
     }
@@ -175,7 +182,8 @@ impl Search {
             Stage::TurnedHypotheses(next, _) => 0.72 + 0.08 * part(*next, TURNS.len()),
             Stage::Turned(all, next, _) => 0.80 + 0.10 * part(*next, all.len()),
             Stage::ArtScreen(all, next, _) => 0.90 + 0.06 * part(*next, all.len()),
-            Stage::ArtTries(all, next) => 0.96 + 0.04 * part(*next, all.len()),
+            Stage::ArtTries(all, next) => 0.96 + 0.03 * part(*next, all.len()),
+            Stage::Shingles(_) => 0.99,
             Stage::Done => 1.0,
         }
     }
@@ -389,11 +397,19 @@ impl Search {
                         return false;
                     }
                     drop_small(&mut self.found);
-                    self.found.sort_by(|a, b| {
-                        let row = |f: &Found| (f.rect.y / (f.rect.h * 0.5)) as i32;
-                        row(a).cmp(&row(b)).then(a.rect.x.total_cmp(&b.rect.x))
-                    });
-                    self.stage = Stage::Done;
+                    if !self.found.is_empty()
+                        && self.found.len() < 40
+                        && let Some(shingles) = Shingles::detect(
+                            &self.edges,
+                            &self.found,
+                            self.img.width() as usize,
+                            self.img.height() as usize,
+                        )
+                    {
+                        self.stage = Stage::Shingles(Box::new(shingles));
+                        return false;
+                    }
+                    self.finish_found();
                     return true;
                 };
                 *next = i + 1;
@@ -421,8 +437,45 @@ impl Search {
                     self.found.push(f);
                 }
             }
+            Stage::Shingles(shingles) => {
+                let done = shingles.step_row(
+                    &self.edges,
+                    img,
+                    m,
+                    &self.found,
+                    self.img.width() as usize,
+                    self.img.height() as usize,
+                );
+                if done {
+                    if let Stage::Shingles(shingles) =
+                        std::mem::replace(&mut self.stage, Stage::Done)
+                    {
+                        for f in shingles.finish() {
+                            let (cx, cy) = (f.rect.x + f.rect.w / 2.0, f.rect.y + f.rect.h / 2.0);
+                            let dup = self.found.iter().any(|o| {
+                                let (ox, oy) =
+                                    (o.rect.x + o.rect.w / 2.0, o.rect.y + o.rect.h / 2.0);
+                                (ox - cx).hypot(oy - cy) < f.rect.w * 0.25
+                            });
+                            if !dup {
+                                self.found.push(f);
+                            }
+                        }
+                    }
+                    self.finish_found();
+                    return true;
+                }
+            }
             Stage::Done => {}
         }
         matches!(self.stage, Stage::Done)
+    }
+
+    fn finish_found(&mut self) {
+        self.found.sort_by(|a, b| {
+            let row = |f: &Found| (f.rect.y / (f.rect.h * 0.5)) as i32;
+            row(a).cmp(&row(b)).then(a.rect.x.total_cmp(&b.rect.x))
+        });
+        self.stage = Stage::Done;
     }
 }

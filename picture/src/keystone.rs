@@ -7,6 +7,7 @@
 //! widened as much as the near side is, and the picture is made taller as much as it is widened
 //! on average, about the squash of the cards).
 
+use crate::Turn;
 use crate::tilt::{bilinear, for_each_edge};
 use image::RgbImage;
 
@@ -21,13 +22,14 @@ const MAX_WIDENING: f32 = 2.0;
 /// more or less with the lens): both views are read, the one with more cards is kept.
 pub const TALLER: [f32; 2] = [1.05, 1.25];
 
-/// Near-upright edge samples collected from a picture, reusable from [`crate::tilt::measure_with`]
-/// when the picture is not tilted.
+/// Near-upright and near-horizontal edge samples collected from a picture, reusable from
+/// [`crate::tilt::measure_with`] when the picture is not tilted.
 pub(crate) struct Samples {
     w: f32,
     h: f32,
     max: f32,
-    items: Vec<(f32, f32, f32, f32)>,
+    vert: Vec<(f32, f32, f32, f32)>,
+    horiz: Vec<(f32, f32, f32, f32)>,
 }
 
 impl Samples {
@@ -36,91 +38,155 @@ impl Samples {
             w: w as f32,
             h: h as f32,
             max: MAX_LEAN.to_radians().tan(),
-            items: vec![],
+            vert: vec![],
+            horiz: vec![],
         }
     }
 
     #[inline]
     pub fn push(&mut self, x: usize, y: usize, gx: f32, gy: f32, strength: f32) {
         if gy.abs() < gx.abs() * self.max {
-            self.items
+            self.vert
                 .push((x as f32 / self.w - 0.5, -gy / gx, strength, y as f32));
+        } else if gx.abs() < gy.abs() * self.max {
+            // In the quarter-turn-clockwise (`Turn::Right`) frame:
+            // x' = h - 1 - y, y' = x, dx'/dy' = gx / gy.
+            self.horiz.push((
+                (self.h - 1.0 - y as f32) / self.h - 0.5,
+                gx / gy,
+                strength,
+                x as f32,
+            ));
         }
     }
 
-    /// How much narrower the top of the picture is than its bottom, if the photo is taken at an
-    /// angle.
-    pub fn measure(self) -> Option<f32> {
-        let Self {
-            w,
-            h,
-            items: samples,
-            ..
-        } = self;
-        if samples.len() < 100 {
-            return None;
+    /// Which quarter-turn brings the far side to the top, and how much narrower the far side is
+    /// than the near side, if the photo is taken at an angle.
+    pub fn measure(self) -> Option<(Turn, f32)> {
+        if let Some(top) = fit_upright(&self.vert, self.w, self.h) {
+            return Some((Turn::Upright, top));
         }
-        // the lean as a line along the picture (lean = c + spread * x), fitted on the edges closest
-        // to it again and again (the edges of the artworks lean every way)
-        let mut spread = 0.0;
-        let mut keep = vec![true; samples.len()];
-        for _ in 0..8 {
-            let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0f64, 0.0f64, 0.0, 0.0, 0.0);
-            for (&(x, t, s, _), _) in samples.iter().zip(&keep).filter(|(_, k)| **k) {
-                let (x, t, s) = (x as f64, t as f64, s as f64);
-                sw += s;
-                sx += s * x;
-                sy += s * t;
-                sxx += s * x * x;
-                sxy += s * x * t;
-            }
-            let det = sw * sxx - sx * sx;
-            if det <= 0.0 {
-                return None;
-            }
-            spread = ((sw * sxy - sx * sy) / det) as f32;
-            let c = ((sy - spread as f64 * sx) / sw) as f32;
-            let mut residuals: Vec<f32> = (samples.iter())
-                .map(|(x, t, _, _)| (t - c - spread * x).abs())
-                .collect();
-            let half = residuals.len() / 2;
-            let median = *residuals.select_nth_unstable_by(half, f32::total_cmp).1;
-            for (k, (x, t, _, _)) in keep.iter_mut().zip(&samples) {
-                *k = (t - c - spread * x).abs() <= median * 2.0;
-            }
-        }
-        // Only correct perspective where the top of the photo is narrower than the bottom (camera
-        // above and in front of upright cards). Negative spread (`top > 1.0`) is caused by outward
-        // card tilts on the left and right edges of a flat layout, not upside-down perspective.
-        if spread < MIN_SPREAD {
-            return None;
-        }
-        // where the sides meet, above (or below) the picture: the edges lean (x - mx) / (y - my)
-        // toward that point (mx, my), so mx - lean * my = x - lean * y (least squares, on the edges
-        // of the sides)
-        let (mut a, mut b, mut cc, mut d, mut e) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        for (&(x, t, s, y), _) in samples.iter().zip(&keep).filter(|(_, k)| **k) {
-            let (x, t, s, y) = (((x + 0.5) * w) as f64, t as f64, s as f64, y as f64);
-            let r = x - t * y;
-            // rows (1, -t), weighted
-            a += s;
-            b -= s * t;
-            cc += s * t * t;
-            d += s * r;
-            e -= s * t * r;
-        }
-        let det = a * cc - b * b;
-        if det <= 0.0 {
-            return None;
-        }
-        let meet = ((a * e - b * d) / det) as f32;
-        let top = meet / (meet - h);
-        (top > 0.0 && top < 1.0).then_some(top.clamp(1.0 / MAX_WIDENING, 1.0))
+        fit_sideways(&self.horiz, self.h, self.w)
     }
 }
 
-/// How much narrower the top of a picture is than its bottom, if the photo is taken at an angle.
-pub fn measure(img: &RgbImage) -> Option<f32> {
+/// Robustly fits `lean = c + spread * x_norm` and returns `(spread, keep_mask)`.
+fn fit_spread(samples: &[(f32, f32, f32, f32)]) -> Option<(f32, Vec<bool>)> {
+    if samples.len() < 100 {
+        return None;
+    }
+    let mut spread = 0.0;
+    let mut keep = vec![true; samples.len()];
+    for _ in 0..8 {
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0f64, 0.0f64, 0.0, 0.0, 0.0);
+        for (&(x, t, s, _), _) in samples.iter().zip(&keep).filter(|(_, k)| **k) {
+            let (x, t, s) = (x as f64, t as f64, s as f64);
+            sw += s;
+            sx += s * x;
+            sy += s * t;
+            sxx += s * x * x;
+            sxy += s * x * t;
+        }
+        let det = sw * sxx - sx * sx;
+        if det <= 0.0 {
+            return None;
+        }
+        spread = ((sw * sxy - sx * sy) / det) as f32;
+        let c = ((sy - spread as f64 * sx) / sw) as f32;
+        let mut residuals: Vec<f32> = (samples.iter())
+            .map(|(x, t, _, _)| (t - c - spread * x).abs())
+            .collect();
+        let half = residuals.len() / 2;
+        let median = *residuals.select_nth_unstable_by(half, f32::total_cmp).1;
+        for (k, (x, t, _, _)) in keep.iter_mut().zip(samples) {
+            *k = (t - c - spread * x).abs() <= median * 2.0;
+        }
+    }
+    Some((spread, keep))
+}
+
+/// Solves for the top-to-bottom width ratio from kept `(x, lean, strength, y)` samples.
+fn solve_top(samples: impl Iterator<Item = (f64, f64, f64, f64)>, h: f32) -> Option<f32> {
+    // where the sides meet, above the picture: the edges lean (x - mx) / (y - my) toward
+    // (mx, my), so mx - lean * my = x - lean * y (least squares, on the edges of the sides)
+    let (mut a, mut b, mut cc, mut d, mut e) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (x, t, s, y) in samples {
+        let r = x - t * y;
+        // rows (1, -t), weighted
+        a += s;
+        b -= s * t;
+        cc += s * t * t;
+        d += s * r;
+        e -= s * t * r;
+    }
+    let det = a * cc - b * b;
+    if det <= 0.0 {
+        return None;
+    }
+    let meet = ((a * e - b * d) / det) as f32;
+    let top = meet / (meet - h);
+    (top > 0.0 && top < 1.0).then_some(top.clamp(1.0 / MAX_WIDENING, 1.0))
+}
+
+fn fit_upright(samples: &[(f32, f32, f32, f32)], w: f32, h: f32) -> Option<f32> {
+    let (spread, keep) = fit_spread(samples)?;
+    // Only correct perspective where the top of the photo is narrower than the bottom (camera
+    // above and in front of upright cards). Negative spread (`top > 1.0`) is caused by outward
+    // card tilts on the left and right edges of a flat layout, not upside-down perspective.
+    if spread < MIN_SPREAD {
+        return None;
+    }
+    solve_top(
+        samples
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(&(x, t, s, y), _)| (((x + 0.5) * w) as f64, t as f64, s as f64, y as f64)),
+        h,
+    )
+}
+
+fn fit_sideways(samples: &[(f32, f32, f32, f32)], rot_w: f32, rot_h: f32) -> Option<(Turn, f32)> {
+    let (spread, keep) = fit_spread(samples)?;
+    if spread >= MIN_SPREAD {
+        let top = solve_top(
+            samples
+                .iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(&(x, t, s, y), _)| {
+                    (((x + 0.5) * rot_w) as f64, t as f64, s as f64, y as f64)
+                }),
+            rot_h,
+        )?;
+        Some((Turn::Right, top))
+    } else if spread <= -MIN_SPREAD {
+        // Mirror `Turn::Right` coordinates into `Turn::Left`:
+        // x_left = rot_w - 1 - x_right, y_left = rot_h - 1 - y_right, lean_left = lean_right.
+        let top = solve_top(
+            samples
+                .iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(&(x, t, s, y), _)| {
+                    (
+                        (rot_w - 1.0 - (x + 0.5) * rot_w) as f64,
+                        t as f64,
+                        s as f64,
+                        (rot_h - 1.0 - y) as f64,
+                    )
+                }),
+            rot_h,
+        )?;
+        Some((Turn::Left, top))
+    } else {
+        None
+    }
+}
+
+/// Which quarter-turn brings the far side to the top, and how much narrower it is than the near
+/// side, if the photo is taken at an angle.
+pub fn measure(img: &RgbImage) -> Option<(Turn, f32)> {
     let mut samples = Samples::new(img.width(), img.height());
     for_each_edge(img, |x, y, gx, gy, strength| {
         samples.push(x, y, gx, gy, strength);
@@ -272,11 +338,21 @@ mod tests {
             None
         );
         for top in [0.75, 0.6] {
-            let measured = measure(&table(top)).unwrap();
+            let (turn, measured) = measure(&table(top)).unwrap();
+            assert_eq!(turn, Turn::Upright);
             assert!((measured - top).abs() < 0.05, "{measured} instead of {top}");
         }
         // Outward-diverging edges (top wider than bottom) must not trigger a perspective warp.
         assert_eq!(measure(&table(1.3)), None);
+        // Sideways photos taken at an angle detect the turn that puts the far side on top.
+        let ccw = image::imageops::rotate270(&table(0.6));
+        let (turn, measured) = measure(&ccw).unwrap();
+        assert_eq!(turn, Turn::Right);
+        assert!((measured - 0.6).abs() < 0.05, "{measured} instead of 0.6");
+        let cw = image::imageops::rotate90(&table(0.6));
+        let (turn, measured) = measure(&cw).unwrap();
+        assert_eq!(turn, Turn::Left);
+        assert!((measured - 0.6).abs() < 0.05, "{measured} instead of 0.6");
     }
 
     #[test]

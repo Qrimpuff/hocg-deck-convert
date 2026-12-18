@@ -33,8 +33,9 @@ column are enough (add `Rarity` or `Set Code` to pick a printing). A `Deck` colu
 
 Import a deck from a picture people post: load it, paste it, or drag and drop it onto the app. Screenshots of deck builders work
 best; photos work when the cards are flat, straight and large enough. The cards are recognized by
-their art, and the number of copies is read from the labels next to them (e.g. "x3"). The cards
-found are outlined on the picture so you can check them. The picture stays on your device.
+their art, and the number of copies is read from the labels next to them (e.g. "x3"), or counted
+from the copies fanned out under each card in a photo. The cards found are outlined on the picture
+so you can check them. The picture stays on your device.
 
 ## Development
 
