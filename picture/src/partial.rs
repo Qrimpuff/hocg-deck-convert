@@ -252,6 +252,11 @@ impl Art {
             cells,
         }
     }
+
+    /// (an oshi is alone in a deck)
+    fn is_cheer(&self) -> bool {
+        !self.is_main && self.max_amount > 1
+    }
 }
 
 /// The artworks of the cards, to find what a part of one is.
@@ -271,6 +276,17 @@ pub struct Recognized {
     pub max_amount: u32,
     /// it goes in the main deck
     pub is_main: bool,
+    pub certainty: f32,
+}
+
+/// A card that looks like a part (see [`Artworks::rank`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Ranked {
+    pub card: usize,
+    /// the entry of its closest artwork
+    pub entry: usize,
+    /// the part it looks like
+    pub part: usize,
     pub certainty: f32,
 }
 
@@ -399,38 +415,66 @@ impl Artworks {
         ))
     }
 
-    /// Like [`Self::recognize_best`], also returning the certainty margin over the second-best
-    /// distinct card for the winning candidate part.
-    pub fn recognize_with_margin(&self, parts: &[Partial]) -> Option<(usize, Recognized, f32)> {
-        let (idx, rec) = self.recognize_best(parts)?;
-        let part = &parts[idx];
-        let mut second_sim = f32::NEG_INFINITY;
-        let mut second_sq = 0.0f32;
-        for art in &self.arts {
-            if art.card == rec.card {
-                continue;
-            }
-            let (common, spreads) = part.raw_match(art);
-            if second_sim >= 0.0 {
-                if common <= 0.0 {
+    /// How certain a part is of a card, by the closest of its artworks (its entry).
+    pub fn certainty_of(&self, part: &Partial, card: usize) -> Option<(f32, usize)> {
+        let first = self.arts.partition_point(|a| a.card < card);
+        self.arts[first..]
+            .iter()
+            .take_while(|a| a.card == card)
+            .map(|a| (part.similarity(a), a.entry))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(similarity, entry)| (part.certainty(similarity), entry))
+    }
+
+    /// The cards that look like any of some parts, the most certain first: each with its closest
+    /// artwork and part. The certainty of each part is increased by its `bonus`. Only the cheers
+    /// are looked for, or only the other cards.
+    pub fn rank(
+        &self,
+        parts: &[&Partial],
+        bonus: &[f32],
+        at_least: f32,
+        cheers: bool,
+    ) -> Vec<Ranked> {
+        // the least similarity of each part, squared (the certainty takes longer to compute)
+        let least: Vec<f32> = parts
+            .iter()
+            .zip(bonus)
+            .map(|(p, bonus)| {
+                let n = (p.cells() * DIRECTIONS) as f32 - 3.0;
+                let least = (at_least - bonus).max(0.0) / n.max(1.0).sqrt();
+                least.tanh().powi(2)
+            })
+            .collect();
+        let mut ranked: Vec<Ranked> = vec![];
+        for art in self.arts.iter().filter(|a| a.is_cheer() == cheers) {
+            let mut best = match ranked.last() {
+                Some(last) if last.card == art.card => last.certainty,
+                _ => at_least,
+            };
+            for (i, part) in parts.iter().enumerate() {
+                let (common, spreads) = part.raw_match(art);
+                if common <= 0.0 || common * common < least[i] * spreads {
                     continue;
                 }
-                if second_sim > 0.0 && common * common <= second_sq * spreads {
-                    continue;
+                let certainty = part.certainty(common / spreads.sqrt()) + bonus[i];
+                if certainty > best {
+                    best = certainty;
+                    let new = Ranked {
+                        card: art.card,
+                        entry: art.entry,
+                        part: i,
+                        certainty,
+                    };
+                    match ranked.last_mut() {
+                        Some(last) if last.card == art.card => *last = new,
+                        _ => ranked.push(new),
+                    }
                 }
-            }
-            let sim = common / spreads.sqrt();
-            if sim.total_cmp(&second_sim).is_gt() {
-                second_sim = sim;
-                second_sq = if sim > 0.0 { sim * sim } else { 0.0 };
             }
         }
-        let second_cert = if second_sim.is_finite() {
-            part.certainty(second_sim)
-        } else {
-            0.0
-        };
-        Some((idx, rec, rec.certainty - second_cert))
+        ranked.sort_by(|a, b| b.certainty.total_cmp(&a.certainty));
+        ranked
     }
 
     /// How many other cards look more like some parts than a card does, if they can tell.
@@ -485,6 +529,33 @@ mod tests {
         assert!(arts.is_card(&part, 7, 5.0).is_some());
         assert!(arts.is_card(&part, 8, 0.0).is_none());
         assert_eq!(arts.better_than(std::slice::from_ref(&part), 7), Some(0));
+    }
+
+    #[test]
+    fn the_cards_that_look_like_parts_are_ranked() {
+        let arts = Artworks::of_hashes((0..50).map(|seed| ArtHash::of_light(&light(seed)).0));
+        // the left third of two artworks
+        let third = |seed: u32| {
+            let seen = |i: usize| i % SAMPLES.0 < SAMPLES.0 / 3;
+            let part = light(seed).into_iter().enumerate();
+            let part: Vec<_> = part.map(|(i, l)| seen(i).then_some(l)).collect();
+            Partial::new(&part)
+        };
+        let (a, b) = (third(7), third(30));
+        let ranked = arts.rank(&[&a, &b], &[0.0, 0.0], 3.0, false);
+        let mut first: Vec<_> = ranked[..2].iter().map(|r| (r.part, r.card)).collect();
+        first.sort_unstable();
+        assert_eq!(first, [(0, 7), (1, 30)]);
+        assert!(ranked.is_sorted_by(|a, b| a.certainty >= b.certainty));
+        assert!(ranked.iter().all(|r| r.certainty >= 3.0));
+        // it is as certain as the card alone, with the bonus of its part
+        let (certainty, entry) = arts.certainty_of(&b, 30).unwrap();
+        let more = arts.rank(&[&a, &b], &[0.0, 5.0], 3.0, false);
+        assert_eq!((more[0].card, more[0].entry), (30, entry));
+        assert!((more[0].certainty - certainty - 5.0).abs() < 0.01);
+        // none of them is a cheer
+        assert!(arts.rank(&[&a, &b], &[0.0, 0.0], 0.0, true).is_empty());
+        assert!(arts.certainty_of(&a, 50).is_none());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use crate::matcher::Found;
 use crate::rect::{CARD_RATIO, Rect};
 use image::RgbImage;
+use std::ops::Range;
 
 /// Edge strength (largest difference of a color channel) of a card side.
 const EDGE_THRESHOLD: u8 = 24;
@@ -45,42 +46,51 @@ impl Edges {
         Self { w, h, gx, gy }
     }
 
-    /// Sum of strong vertical-dominant edge strengths per column over rows `y0..y1`.
-    pub(crate) fn vertical_profile(&self, y0: usize, y1: usize) -> Vec<f32> {
-        let y0 = y0.min(self.h);
-        let y1 = y1.min(self.h);
-        let mut prof = vec![0.0f32; self.w];
-        for y in y0..y1 {
-            let row = y * self.w;
-            for x in 0..self.w {
-                let gx = self.gx[row + x];
-                let gy = self.gy[row + x];
-                if gx >= EDGE_THRESHOLD && gx as u16 > gy as u16 * 2 {
-                    prof[x] += gx as f32;
+    /// How much of a vertical line through each column of `at` is on an edge, between two rows
+    /// (or of a horizontal line through each row, between two columns). The line can lean a bit,
+    /// like the sides of cards laid by hand: `at` is for its middle.
+    pub(crate) fn lines(&self, vertical: bool, at: Range<i64>, along: Range<usize>) -> Vec<f32> {
+        const LEANS: [f32; 5] = [-0.05, -0.025, 0.0, 0.025, 0.05];
+        let (strengths, across_len, along_len, across_step, along_step) = if vertical {
+            (&self.gx, self.w, self.h, 1, self.w)
+        } else {
+            (&self.gy, self.h, self.w, self.w, 1)
+        };
+        let n = (at.end - at.start).max(0) as usize;
+        let (from, to) = (along.start, along.end.min(along_len));
+        if from >= to || n == 0 {
+            return vec![0.0; n];
+        }
+        let middle = (from + to) as f32 / 2.0;
+        let most = ((to - from) as f32 / 2.0 * LEANS[4]).ceil() as i64 + 1;
+        // where an edge is on the line, or next to it
+        let first = (at.start - most).clamp(0, across_len as i64) as usize;
+        let last = (at.end + most).clamp(0, across_len as i64) as usize;
+        let mut on = vec![0u16; last - first];
+        let mut counts = vec![[0u16; LEANS.len()]; n];
+        for v in from..to {
+            let strong = |u: usize| strengths[v * along_step + u * across_step] >= EDGE_THRESHOLD;
+            for (i, on) in on.iter_mut().enumerate() {
+                let u = first + i;
+                let near =
+                    strong(u) || (u > 0 && strong(u - 1)) || (u + 1 < across_len && strong(u + 1));
+                *on = u16::from(near);
+            }
+            for (l, lean) in LEANS.iter().enumerate() {
+                let shift = at.start + ((v as f32 - middle) * lean).round() as i64 - first as i64;
+                for (i, counts) in counts.iter_mut().enumerate() {
+                    let u = shift + i as i64;
+                    if u >= 0 && (u as usize) < on.len() {
+                        counts[l] += on[u as usize];
+                    }
                 }
             }
         }
-        prof
-    }
-
-    /// Sum of strong horizontal-dominant edge strengths per row over columns `x0..x1`.
-    pub(crate) fn horizontal_profile(&self, x0: usize, x1: usize) -> Vec<f32> {
-        let x0 = x0.min(self.w);
-        let x1 = x1.min(self.w);
-        let mut prof = vec![0.0f32; self.h];
-        for (y, slot) in prof.iter_mut().enumerate() {
-            let row = y * self.w;
-            let mut sum = 0.0f32;
-            for x in x0..x1 {
-                let gx = self.gx[row + x];
-                let gy = self.gy[row + x];
-                if gy >= EDGE_THRESHOLD && gy as u16 > gx as u16 * 2 {
-                    sum += gy as f32;
-                }
-            }
-            *slot = sum;
-        }
-        prof
+        let len = (to - from) as f32;
+        counts
+            .iter()
+            .map(|c| f32::from(*c.iter().max().unwrap()) / len)
+            .collect()
     }
 
     /// Runs of strong edges along columns (vertical) or rows (horizontal), turned clockwise by
@@ -469,6 +479,32 @@ pub fn best_apart(mut scored: Vec<(f32, Rect)>) -> Vec<(f32, Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaning_lines_are_found() {
+        // the side of a card, leaning 4 pixels over 100, over the upper half of the picture
+        let img = RgbImage::from_fn(120, 200, |x, y| {
+            let side = 60.0 + (y as f32 - 50.0) * 0.04;
+            image::Rgb([if y < 100 && x as f32 >= side { 200 } else { 40 }; 3])
+        });
+        let edges = Edges::new(&img);
+        let at = |lines: &[f32]| (0..lines.len()).max_by(|&a, &b| lines[a].total_cmp(&lines[b]));
+        let lines = edges.lines(true, 20..100, 5..95);
+        assert_eq!(lines.len(), 80);
+        let strongest = at(&lines).unwrap();
+        assert!((38..=42).contains(&strongest), "{strongest}");
+        assert!(lines[strongest] > 0.95);
+        assert!(lines[..30].iter().chain(&lines[50..]).all(|&l| l == 0.0));
+        // half of it is past the end of the card
+        let half = edges.lines(true, 20..100, 50..150);
+        assert!((0.4..0.6).contains(&half[40]), "{}", half[40]);
+        // the end of the card is a line across, there is none out of the picture
+        let across = edges.lines(false, 90..110, 70..110);
+        assert!((8..=11).contains(&at(&across).unwrap()));
+        let out = edges.lines(true, -30..-10, 5..95);
+        assert_eq!(out, vec![0.0; 20]);
+        assert!(edges.lines(true, 20..20, 5..95).is_empty());
+    }
 
     #[test]
     fn turned_cards_are_hypotheses() {
