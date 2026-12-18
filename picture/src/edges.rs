@@ -46,6 +46,17 @@ impl Edges {
         Self { w, h, gx, gy }
     }
 
+    /// The fraction of the picture that is perfectly flat: the background of a screenshot is,
+    /// and the noise of a camera never is.
+    pub(crate) fn flatness(&self) -> f32 {
+        let flat = self
+            .gx
+            .iter()
+            .zip(&self.gy)
+            .filter(|&(&gx, &gy)| gx == 0 && gy == 0);
+        flat.count() as f32 / self.gx.len().max(1) as f32
+    }
+
     /// How much of a vertical line through each column of `at` is on an edge, between two rows
     /// (or of a horizontal line through each row, between two columns). The line can lean a bit,
     /// like the sides of cards laid by hand: `at` is for its middle.
@@ -504,6 +515,20 @@ mod tests {
         let out = edges.lines(true, -30..-10, 5..95);
         assert_eq!(out, vec![0.0; 20]);
         assert!(edges.lines(true, 20..20, 5..95).is_empty());
+    }
+
+    #[test]
+    fn screenshots_are_flat() {
+        // noise on half of the picture, or all of it
+        let noise = |x: u32, y: u32| (x * 7 + y * 13 + x * y % 11) as u8 % 64;
+        let picture = |flat: u32| {
+            RgbImage::from_fn(200, 100, |x, y| {
+                image::Rgb([if x < flat { 40 } else { 40 + noise(x, y) }; 3])
+            })
+        };
+        let flatness = |flat| Edges::new(&picture(flat)).flatness();
+        assert!((0.45..0.55).contains(&flatness(100)), "{}", flatness(100));
+        assert!(flatness(0) < 0.1, "{}", flatness(0));
     }
 
     #[test]

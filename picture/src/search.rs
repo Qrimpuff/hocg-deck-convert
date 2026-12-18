@@ -9,7 +9,7 @@
 //! in photos.
 
 use crate::edges::{self, Edges, TURNS};
-use crate::grid::{art_scan_windows, grid_hypotheses, median_size};
+use crate::grid::{art_scan_windows, grid_hypotheses, median_size, sizes};
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, ART_NEAR, Found, Matcher};
 use crate::rect::{CARD_RATIO, Rect};
@@ -48,9 +48,15 @@ const ART_SCAN_SMALLER: &[(f32, f32, f32, f32)] = &[
 const GRID_ART_SCAN: &[(f32, f32, f32, f32)] = &[
     (1.0, 0.0, 0.08, 3000.0),
     (1.18, 0.0, 0.08, 3000.0),
-    (1.38, 0.0, 0.08, 3000.0),
-    (1.50, 0.0, 0.08, 3000.0),
+    (1.38, 0.0, 0.08, 6000.0),
+    (1.50, 0.0, 0.08, 6000.0),
 ];
+/// Windows of the other sizes of the cards found in a screenshot (its sections can have different
+/// ones, e.g. a large oshi next to large cheers): (step in card sizes, at most this many windows).
+const SECTION_ART_SCAN: (f32, f32) = (0.06, 3000.0);
+/// A picture at least this flat is likely a screenshot: most photos are much less, but not all
+/// (e.g. with a dark or overexposed table), so the cards found have to tell too.
+const SCREENSHOT_FLATNESS: f32 = 0.2;
 /// With no card found (e.g. a close-up of a card), its artwork is looked for with windows of the
 /// largest card the picture can show, and smaller: (scale, step in card sizes, at most this many
 /// windows).
@@ -77,6 +83,10 @@ pub struct Search {
     integral: Integral,
     /// the cards are in columns (a deck list), not in piles
     in_columns: bool,
+    /// the cards of a screenshot are likely in columns, but too few were found to tell: it is
+    /// read as a deck list until its artworks tell. With the cards found before, to go back to
+    /// them if it is a photo after all.
+    maybe_columns: Option<Vec<Found>>,
     /// the rectangles tried that were not cards
     rejected: Vec<Rect>,
     /// the artworks were looked for with windows of large cards (no card was found before)
@@ -90,8 +100,9 @@ enum Stage {
     Hypotheses,
     /// trying them, from the next one
     Cards(Vec<(f32, Rect)>, usize),
-    /// trying the places of a grid of cards without a card, from the next one
-    Grid(Vec<(Rect, bool)>, usize),
+    /// trying the places of a grid of cards without a card, from the next one, and if the grid is
+    /// larger than it was (a card was found out of it)
+    Grid(Vec<(Rect, bool)>, usize, bool),
     /// the rectangles turned a bit that could be cards (cards on a table are not all straight),
     /// a turn at a time: the next turn, and the ones of the turns done
     TurnedHypotheses(usize, Vec<(f32, Rect)>),
@@ -112,11 +123,20 @@ fn on_card(found: &[Found], r: &Rect, max_overlap: f32) -> bool {
     found.iter().any(|f| f.rect.overlap(r) > max_overlap)
 }
 
-/// Drops the cards much smaller than the others: a part of a card that looks like a card.
+/// Drops the cards much smaller than the others: a part of a card that looks like a card (but not
+/// small cards in line with each other: a section of a deck builder).
 fn drop_small(found: &mut Vec<Found>) {
     if found.len() >= 3 {
         let (w, _) = median_size(found);
-        found.retain(|f| f.rect.w >= w * 0.5);
+        let small = |r: &Rect| r.w < w * 0.5;
+        let all: Vec<Rect> = found.iter().map(|f| f.rect).collect();
+        let in_line = |r: &Rect| {
+            let near = |a: f32, b: f32| (a - b).abs() <= r.w * 0.06;
+            let same = (all.iter()).filter(|o| near(o.w, r.w) && near(o.h, r.h));
+            let in_line = same.filter(|o| near(o.x, r.x) || near(o.y, r.y));
+            in_line.count() >= 3 && !all.iter().any(|o| !small(o) && o.overlap(r) > 0.1)
+        };
+        found.retain(|f| !small(&f.rect) || in_line(&f.rect));
     }
 }
 
@@ -148,6 +168,7 @@ impl Search {
             integral: Integral::new(&img),
             img,
             in_columns: false,
+            maybe_columns: None,
             rejected: vec![],
             alone: false,
             stage,
@@ -178,7 +199,7 @@ impl Search {
         match &self.stage {
             Stage::Hypotheses => 0.0,
             Stage::Cards(all, next) => 0.05 + 0.55 * part(*next, all.len()),
-            Stage::Grid(all, next) => 0.60 + 0.12 * part(*next, all.len()),
+            Stage::Grid(all, next, _) => 0.60 + 0.12 * part(*next, all.len()),
             Stage::TurnedHypotheses(next, _) => 0.72 + 0.08 * part(*next, TURNS.len()),
             Stage::Turned(all, next, _) => 0.80 + 0.10 * part(*next, all.len()),
             Stage::ArtScreen(all, next, _) => 0.90 + 0.06 * part(*next, all.len()),
@@ -200,12 +221,21 @@ impl Search {
     /// The rectangles that were not cards (about the size of the cards), and windows across
     /// uncovered areas, to try by their artwork.
     fn enter_art_screen(&mut self) {
-        let mut all = std::mem::take(&mut self.rejected);
+        let mut all = if self.maybe_columns.is_some() {
+            self.rejected.clone()
+        } else {
+            std::mem::take(&mut self.rejected)
+        };
         all.retain(|r| r.w >= 48.0);
         if self.found.len() >= 3 {
-            let (mw, mh) = median_size(&self.found);
+            let mut near = vec![median_size(&self.found)];
+            if self.in_columns {
+                near.extend(sizes(&self.found));
+            }
             all.retain(|r| {
-                (mw * 0.72..=mw / 0.72).contains(&r.w) && (mh * 0.72..=mh / 0.72).contains(&r.h)
+                near.iter().any(|(w, h)| {
+                    (w * 0.72..=w / 0.72).contains(&r.w) && (h * 0.72..=h / 0.72).contains(&r.h)
+                })
             });
         }
         self.alone = self.found.is_empty();
@@ -234,11 +264,19 @@ impl Search {
             [ART_SCAN, if smaller { ART_SCAN_SMALLER } else { &[] }].concat()
         };
         let (cw, ch) = median_size(&self.found);
-        (scans.into_iter())
+        let mut windows: Vec<Rect> = (scans.into_iter())
             .flat_map(|(scale, a, step, max)| {
                 art_scan_windows((cw * scale, ch * scale), w, h, a, step, max)
             })
-            .collect()
+            .collect();
+        if self.in_columns {
+            let (step, max) = SECTION_ART_SCAN;
+            let others = sizes(&self.found).into_iter();
+            for size in others.filter(|(w, _)| *w >= 48.0 && !(0.94..1.5).contains(&(w / cw))) {
+                windows.extend(art_scan_windows(size, w, h, 0.0, step, max));
+            }
+        }
+        windows
     }
 
     /// Does a step of the search. Returns `true` when it is done.
@@ -259,9 +297,9 @@ impl Search {
                 let Some(i) = free else {
                     drop_small(&mut self.found);
                     let (w, h) = (self.img.width() as f32, self.img.height() as f32);
-                    let (grid, in_columns) = grid_hypotheses(&self.found, w, h);
+                    let (grid, in_columns) = grid_hypotheses(&self.found, w, h, false);
                     self.in_columns = in_columns;
-                    self.stage = Stage::Grid(grid, 0);
+                    self.stage = Stage::Grid(grid, 0, false);
                     return false;
                 };
                 *next = i + 1;
@@ -272,10 +310,26 @@ impl Search {
                 }
             }
             // cards of deck lists are in a grid: try the places of the grid without a card
-            Stage::Grid(all, next) => {
+            Stage::Grid(all, next, larger) => {
                 let free = (*next..all.len()).find(|&i| !on_card(&self.found, &all[i].0, 0.3));
                 let Some(i) = free else {
+                    if self.in_columns && *larger {
+                        // the places that are now between cards
+                        let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+                        let flat = self.edges.flatness() >= SCREENSHOT_FLATNESS;
+                        let (mut grid, _) = grid_hypotheses(&self.found, w, h, flat);
+                        grid.retain(|(_, between)| *between);
+                        self.stage = Stage::Grid(grid, 0, false);
+                        return false;
+                    }
                     // (deck-builder screenshots only have upright cards)
+                    if !self.in_columns
+                        && self.found.len() >= 2
+                        && self.edges.flatness() >= SCREENSHOT_FLATNESS
+                    {
+                        self.maybe_columns = Some(self.found.clone());
+                        self.in_columns = true;
+                    }
                     if self.in_columns {
                         self.enter_art_screen();
                     } else {
@@ -310,9 +364,23 @@ impl Search {
                             && !on_card(&self.found, &f.rect, 0.3)
                         {
                             self.found.push(f);
+                            *larger |= !between;
                         }
                     }
-                    None => self.rejected.push(r),
+                    // (by its artwork, when a label or a foil changes the whole card too much)
+                    None => {
+                        let by_art = (self.in_columns)
+                            .then(|| m.try_art_in_grid(img, r, between))
+                            .flatten()
+                            .filter(|f| !on_card(&self.found, &f.rect, 0.3));
+                        match by_art {
+                            Some(f) => {
+                                self.found.push(f);
+                                *larger |= !between;
+                            }
+                            None => self.rejected.push(r),
+                        }
+                    }
                 }
             }
             Stage::TurnedHypotheses(next, all) => {
@@ -397,8 +465,23 @@ impl Search {
                         return false;
                     }
                     drop_small(&mut self.found);
+                    if let Some(before) = self.maybe_columns.take() {
+                        // the places of the grid, now that it can be told, or a photo after all
+                        let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+                        let (grid, in_columns) = grid_hypotheses(&self.found, w, h, true);
+                        self.in_columns = in_columns;
+                        self.stage = if in_columns {
+                            Stage::Grid(grid, 0, false)
+                        } else {
+                            self.found = before;
+                            Stage::TurnedHypotheses(0, vec![])
+                        };
+                        return false;
+                    }
+                    // (the fans of a deck list are copies of the card found at their start)
                     if !self.found.is_empty()
                         && self.found.len() < 40
+                        && !self.in_columns
                         && let Some(shingles) = Shingles::detect(
                             &self.edges,
                             &self.found,
@@ -430,8 +513,12 @@ impl Search {
                             }
                         })
                 };
+                let section_size = |f: &Found| {
+                    let near = |o: &Found| (0.94..=1.06).contains(&(o.rect.w / f.rect.w));
+                    self.in_columns && self.found.iter().any(near)
+                };
                 if let Some(f) = m.try_art(img, all[i], self.in_columns)
-                    && about_size(&self.found, &f, 0.75, max_scale)
+                    && (about_size(&self.found, &f, 0.75, max_scale) || section_size(&f))
                     && !conflicts(&f)
                 {
                     self.found.push(f);
@@ -477,5 +564,80 @@ impl Search {
             row(a).cmp(&row(b)).then(a.rect.x.total_cmp(&b.rect.x))
         });
         self.stage = Stage::Done;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(x: f32, y: f32, w: f32) -> Found {
+        Found {
+            rect: Rect::upright(x, y, w, w / CARD_RATIO),
+            dist: 50,
+            entry: 0,
+            second: 200,
+            uncertain: false,
+            shingled: false,
+        }
+    }
+
+    /// The search in a flat picture with these cards found, after it was read as a deck list where
+    /// one more card was found.
+    fn read_as_a_deck_list(cards: &[Found]) -> Search {
+        let matcher = crate::matcher::tests::any_matcher();
+        let mut search = Search::new(RgbImage::from_pixel(900, 900, image::Rgb([40; 3])));
+        search.found = cards.to_vec();
+        search.stage = Stage::Grid(vec![], 0, false);
+        search.step(&matcher);
+        assert!(search.in_columns && matches!(search.stage, Stage::ArtScreen(..)));
+        search.found.push(found(420.0, 420.0, 100.0));
+        search.stage = Stage::ArtTries(vec![], 0);
+        search.step(&matcher);
+        search
+    }
+
+    #[test]
+    fn a_flat_photo_is_not_read_as_a_deck_list() {
+        // cards on a dark table, not in columns
+        let cards = [(20.0, 30.0), (190.0, 75.0), (345.0, 10.0)].map(|(x, y)| found(x, y, 100.0));
+        let search = read_as_a_deck_list(&cards);
+        assert!(!search.in_columns && matches!(search.stage, Stage::TurnedHypotheses(..)));
+        // what was found by reading it as one is forgotten
+        assert_eq!(search.found.len(), 3);
+
+        // a deck list: 3 columns and 3 rows
+        let cards: Vec<Found> = (0..8)
+            .map(|i| {
+                let (column, row) = ((i % 3) as f32, (i / 3) as f32);
+                found(20.0 + column * 200.0, 20.0 + row * 200.0, 100.0)
+            })
+            .collect();
+        let search = read_as_a_deck_list(&cards[..]);
+        assert!(search.in_columns && matches!(search.stage, Stage::Grid(..)));
+        assert_eq!(search.found.len(), 9);
+    }
+
+    #[test]
+    fn small_cards_in_line_are_a_section() {
+        let mut cards: Vec<Found> = (0..5)
+            .map(|i| found(i as f32 * 120.0, 200.0, 100.0))
+            .collect();
+        // the cheers of a deck builder, a row of 3 small cards
+        let section: Vec<Found> = (0..3)
+            .map(|i| found(i as f32 * 200.0, 20.0, 40.0))
+            .collect();
+        cards.extend(section.clone());
+        drop_small(&mut cards);
+        assert_eq!(cards.len(), 8);
+
+        // parts of cards that look like a card: alone, not in line, or on the cards
+        cards.truncate(5);
+        cards.push(found(0.0, 20.0, 40.0));
+        cards.push(found(300.0, 90.0, 40.0));
+        cards.extend((0..3).map(|i| found(20.0 + i as f32 * 120.0, 230.0, 42.0)));
+        drop_small(&mut cards);
+        assert_eq!(cards.len(), 5);
+        assert!(cards.iter().all(|c| c.rect.w == 100.0));
     }
 }

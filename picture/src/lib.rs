@@ -49,7 +49,8 @@ pub struct FoundCard {
     pub rect: [f32; 4],
     /// how much the card is turned clockwise about its center, in degrees
     pub angle: f32,
-    /// the number of copies written next to the card, if it can be read
+    /// the number of copies written next to the card, if it can be read (or 1 when only the other
+    /// cards have theirs written)
     pub amount: Option<u32>,
     /// the number of copies that can be seen stacked under the card, and the card itself
     pub stacked: u32,
@@ -112,9 +113,19 @@ fn may_have_stacks(cards: &[FoundCard]) -> bool {
     written * 2 < cards.len()
 }
 
-/// Input kept for stack counting once the winning search is chosen: searched picture and
-/// `(entry_idx, rect, shingled)` tuples.
-type StackInput = (RgbImage, Vec<(usize, Rect, bool)>);
+/// A card found, for stack counting: `(entry_idx, rect, shingled)`.
+type StackEntry = (usize, Rect, bool);
+
+/// Input kept for stack counting once the winning search is chosen: searched picture and the
+/// cards found.
+type StackInput = (RgbImage, Vec<StackEntry>);
+
+/// The cards found that are in the deck: a deck builder can also show the others, with 0 copies.
+fn in_deck(cards: Vec<FoundCard>, entries: Vec<StackEntry>) -> (Vec<FoundCard>, Vec<StackEntry>) {
+    (cards.into_iter().zip(entries))
+        .filter(|(card, _)| card.amount != Some(0))
+        .unzip()
+}
 
 /// The cards of the best search done.
 struct Best {
@@ -278,7 +289,12 @@ impl Reading {
             } else {
                 self.picture.dimensions()
             };
-            let cards = found_cards(&self.matcher, &search, self.turn, self.pre_turn);
+            let (cards, entries) = in_deck(
+                found_cards(&self.matcher, &search, self.turn, self.pre_turn),
+                (search.found().iter())
+                    .map(|f| (f.entry, f.rect, f.shingled))
+                    .collect(),
+            );
             let searched = Searched {
                 turn: self.turn,
                 size,
@@ -286,14 +302,7 @@ impl Reading {
                 pre_turn: self.pre_turn,
                 pre_size: self.pre_size,
             };
-            let stack_input = may_have_stacks(&cards).then(|| {
-                let entries = search
-                    .found()
-                    .iter()
-                    .map(|f| (f.entry, f.rect, f.shingled))
-                    .collect();
-                (search.into_image(), entries)
-            });
+            let stack_input = may_have_stacks(&cards).then(|| (search.into_image(), entries));
             self.best = Some(Best {
                 cards,
                 searched,
@@ -467,7 +476,8 @@ fn found_cards(m: &Matcher, search: &Search, turn: Turn, pre_turn: Turn) -> Vec<
     // the case of a card)
     let amounts = match (turn, pre_turn) {
         (Turn::Upright, Turn::Upright) if rects.len() > 1 => {
-            labels::amounts(search.image(), &rects)
+            let ids: Vec<_> = found.iter().map(|f| f.entry).collect();
+            labels::amounts(search.image(), &rects, &ids)
         }
         _ => vec![None; rects.len()],
     };
@@ -588,6 +598,27 @@ mod tests {
                 [5.0, 2.0, 4.0, 6.0]
             );
         }
+    }
+
+    #[test]
+    fn cards_with_0_copies_are_not_in_the_deck() {
+        let card = |amount| FoundCard {
+            card_number: "hY01-001".into(),
+            illustration_idx: 0,
+            rect: [0.0; 4],
+            angle: 0.0,
+            amount,
+            stacked: 1,
+            uncertain: false,
+        };
+        let amounts = [Some(20), Some(0), None, Some(0), Some(1)];
+        let entries = (0..5).map(|i| (i, Rect::default(), false)).collect();
+        let (cards, entries) = in_deck(amounts.map(card).into(), entries);
+        let amounts: Vec<_> = cards.iter().map(|c| c.amount).collect();
+        assert_eq!(amounts, [Some(20), None, Some(1)]);
+        // (each card with its own entry)
+        let entries: Vec<_> = entries.iter().map(|e| e.0).collect();
+        assert_eq!(entries, [0, 2, 4]);
     }
 
     #[test]

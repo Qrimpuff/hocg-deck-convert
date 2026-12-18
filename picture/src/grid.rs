@@ -50,6 +50,18 @@ pub fn median_size(found: &[Found]) -> (f32, f32) {
     (median(|f| f.rect.w), median(|f| f.rect.h))
 }
 
+/// The sizes of the cards found: a deck builder can show its sections in different ones.
+pub fn sizes(found: &[Found]) -> Vec<(f32, f32)> {
+    let widths = cluster(found.iter().map(|f| f.rect.w).collect(), 4.0);
+    (widths.into_iter())
+        .filter_map(|size| {
+            let near = |f: &&Found| (f.rect.w - size).abs() <= size * 0.06;
+            let same: Vec<Found> = found.iter().filter(near).cloned().collect();
+            (!same.is_empty()).then(|| median_size(&same))
+        })
+        .collect()
+}
+
 /// Groups close values, returns the average of each group.
 fn cluster(mut values: Vec<f32>, tolerance: f32) -> Vec<f32> {
     values.sort_by(f32::total_cmp);
@@ -84,13 +96,47 @@ fn pitch(positions: &[f32], size: f32) -> Option<f32> {
         .max_by(f32::total_cmp)
 }
 
+/// The left sides of the columns of cards of the same size (`w` x `h`), when most of them line up
+/// in a regular grid, with at least `min` in their column and in their row. A few cards can be out
+/// of it: e.g. a section of a deck list laid out differently, under the others.
+fn regular_columns(cards: &[&Found], (w, h): (f32, f32), min: usize) -> Option<Vec<f32>> {
+    // (by their centers: the sides of a card partly under a label can be a bit off)
+    let mut xs: Vec<f32> = cards.iter().map(|f| f.rect.x + f.rect.w / 2.0).collect();
+    let ys: Vec<f32> = cards.iter().map(|f| f.rect.y + f.rect.h / 2.0).collect();
+    xs.sort_by(f32::total_cmp);
+    let mut columns: Vec<Vec<f32>> = vec![];
+    for x in xs {
+        match columns.last_mut() {
+            Some(c) if x - c[0] <= w * 0.08 => c.push(x),
+            _ => columns.push(vec![x]),
+        }
+    }
+    columns.retain(|c| c.len() >= min);
+    let in_columns = columns.iter().map(Vec::len).sum::<usize>();
+    let in_rows = (ys.iter())
+        .filter(|&y| ys.iter().filter(|&o| (y - o).abs() <= h * 0.08).count() >= min)
+        .count();
+    let columns: Vec<f32> = (columns.iter())
+        .map(|c| c.iter().sum::<f32>() / c.len() as f32 - w / 2.0)
+        .collect();
+    let most = |n: usize| n * 5 >= cards.len() * 4;
+    (columns.len() >= 3 && most(in_columns) && most(in_rows) && pitch(&columns, w).is_some())
+        .then_some(columns)
+}
+
 /// Places of a grid of cards of the same size as the cards found with confidence.
 /// `true` with the places between cards in regular columns, `false` with the others (that
-/// extend the grid, or between cards that are not in a grid). Also if there are columns.
-pub fn grid_hypotheses(found: &[Found], width: f32, height: f32) -> (Vec<(Rect, bool)>, bool) {
+/// extend the grid, or between cards that are not in a grid). Also if there are columns (fewer
+/// cards tell it in a `screenshot`: it is likely a deck list).
+pub fn grid_hypotheses(
+    found: &[Found],
+    width: f32,
+    height: f32,
+    screenshot: bool,
+) -> (Vec<(Rect, bool)>, bool) {
     let sure = found
         .iter()
-        .filter(|f| f.dist <= 120 && f.second >= f.dist + 50);
+        .filter(|f| screenshot || f.dist <= 120 && f.second >= f.dist + 50);
     let mut out = vec![];
     let mut in_columns = false;
     // one grid per card size
@@ -108,18 +154,31 @@ pub fn grid_hypotheses(found: &[Found], width: f32, height: f32) -> (Vec<(Rect, 
         let h = cards.iter().map(|f| f.rect.h).sum::<f32>() / n;
         let mut xs = cluster(cards.iter().map(|f| f.rect.x).collect(), w * 0.25);
         let mut ys = cluster(cards.iter().map(|f| f.rect.y).collect(), h * 0.25);
-        let x_range = xs[0]..=xs[xs.len() - 1];
-        let y_range = ys[0]..=ys[ys.len() - 1];
         // deck lists have regular, tightly aligned columns (their rows can be apart, between
         // sections); piles of cards on a table don't sit on a rigid pixel grid
         let tight_cols = cards
             .iter()
             .all(|f| xs.iter().any(|&x| (f.rect.x - x).abs() <= w * 0.08));
-        let columns = xs.len() >= 3
+        let mut columns = xs.len() >= 3
             && (xs.len() >= 4 || (ys.len() >= 2 && cards.len() >= xs.len() + 2))
             && tight_cols
             && pitch(&xs, w).is_some();
+        if !columns {
+            let min = if screenshot { 2 } else { 3 };
+            if let Some(regular) = regular_columns(&cards, (w, h), min) {
+                xs = regular;
+                columns = true;
+            }
+        }
         in_columns |= columns;
+        // the part of the picture the cards are in, with the columns of a single card
+        let range = |of: fn(&Found) -> f32, size: f32| {
+            let (first, last) = cards.iter().fold((f32::MAX, f32::MIN), |(first, last), f| {
+                (first.min(of(f)), last.max(of(f)))
+            });
+            first - size * 0.08..=last + size * 0.08
+        };
+        let (x_range, y_range) = (range(|f| f.rect.x, w), range(|f| f.rect.y, h));
         // extend the grid with its step, over the whole picture
         for (values, size, limit) in [(&mut xs, w, width), (&mut ys, h, height)] {
             let Some(step) = pitch(values, size) else {
@@ -174,7 +233,97 @@ mod tests {
                 shingled: false,
             })
             .into();
-        assert_eq!(grid_hypotheses(&found, 500.0, 500.0), (vec![], false));
+        assert_eq!(
+            grid_hypotheses(&found, 500.0, 500.0, false),
+            (vec![], false)
+        );
+    }
+
+    fn found(rect: Rect) -> Found {
+        Found {
+            rect,
+            dist: 50,
+            entry: 0,
+            second: 200,
+            uncertain: false,
+            shingled: false,
+        }
+    }
+
+    fn places(found: &[Found], screenshot: bool) -> (Vec<(Rect, bool)>, bool) {
+        grid_hypotheses(found, 800.0, 800.0, screenshot)
+    }
+
+    #[test]
+    fn sizes_of_the_sections_of_a_deck_list() {
+        let cards = [(100.0, 140.0), (50.0, 70.0), (101.0, 141.0), (50.0, 71.0)]
+            .map(|(w, h)| found(Rect::upright(0.0, 0.0, w, h)));
+        let mut sizes = sizes(&cards);
+        sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(sizes, [(50.0, 71.0), (101.0, 141.0)]);
+    }
+
+    #[test]
+    fn columns_with_a_section_out_of_the_grid() {
+        // 3 rows of 4 cards, and 2 more under them, between the columns
+        let mut cards: Vec<Found> = (0..12)
+            .map(|i| ((i % 4) as f32 * 120.0, (i / 4) as f32 * 160.0))
+            .chain([(60.0, 600.0), (310.0, 600.0)])
+            .map(|(x, y)| found(Rect::upright(20.0 + x, 20.0 + y, 100.0, 140.0)))
+            .collect();
+        assert!(places(&cards, false).1);
+        // the piles of a photo are not in columns
+        for (i, card) in cards.iter_mut().enumerate() {
+            card.rect.x += [0.0, 25.0, -18.0, 12.0, 31.0][i % 5];
+        }
+        assert!(!places(&cards, false).1);
+    }
+
+    #[test]
+    fn fewer_cards_tell_the_columns_of_a_screenshot() {
+        let cards = [
+            (0, 0),
+            (1, 0),
+            (3, 0),
+            (0, 1),
+            (1, 1),
+            (3, 2),
+            (2, 2),
+            (2, 1),
+        ]
+        .map(|(x, y)| Rect::upright(x as f32 * 120.0, y as f32 * 160.0, 100.0, 140.0));
+        let mut cards: Vec<Found> = cards.map(found).into();
+        // (one more out of the grid)
+        cards.push(found(Rect::upright(60.0, 640.0, 100.0, 140.0)));
+        assert!(!places(&cards, false).1);
+        let (grid, in_columns) = places(&cards, true);
+        assert!(in_columns);
+        // a place between the cards, and one out of them
+        let at = |x: f32, y: f32| {
+            let near = |r: &Rect| (r.x - x).abs() < 5.0 && (r.y - y).abs() < 5.0;
+            grid.iter()
+                .find(|(r, _)| near(r))
+                .map(|(_, between)| *between)
+        };
+        assert_eq!(at(360.0, 160.0), Some(true));
+        assert_eq!(at(480.0, 160.0), Some(false));
+    }
+
+    #[test]
+    fn a_column_with_a_card_is_between_cards() {
+        // the last column has a single card, in the first row
+        let cards: Vec<Found> = (0..8)
+            .map(|i| ((i % 4) as f32 * 120.0, (i / 4) as f32 * 160.0))
+            .chain([(480.0, 0.0), (60.0, 640.0)])
+            .map(|(x, y)| found(Rect::upright(x, y, 100.0, 140.0)))
+            .collect();
+        let (grid, in_columns) = places(&cards, true);
+        assert!(in_columns);
+        let place = Rect::upright(480.0, 160.0, 100.0, 140.0);
+        assert!(
+            grid.iter()
+                .any(|(r, between)| *between && r.iou(&place) > 0.95)
+        );
     }
 
     #[test]

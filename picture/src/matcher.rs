@@ -55,9 +55,14 @@ const ART_BORDERLINE_CARD: u32 = 235;
 const ART_GOOD: u32 = 170;
 const ART_GOOD_MAX_CARD: u32 = 260;
 /// Stricter artwork distance and whole-card distance caps in clean deck-builder screenshots
-/// (`in_columns`).
+/// (`in_columns`). An artwork apart from the others (`ART_STRONG_MARGIN`) is the one of the card,
+/// whatever else is on it: e.g. a saturated badge changes most of the whole-card hash.
 const GRID_ART_ACCEPT: u32 = 140;
 const GRID_ART_MAX_CARD: u32 = 220;
+/// A card found by its artwork at a place of a grid is at this place (intersection over union).
+const GRID_IOU: f32 = 0.75;
+/// How far from its place it is looked for at first, twice each way (in card widths).
+const GRID_MOVE: f32 = 0.03;
 /// Artworks closer than this are the same shape (reprints, rarities, color-swapped cheers),
 pub(crate) const ART_SAME: u32 = 120;
 /// Artworks closer than this across different card numbers differ only in color (e.g. the 6 basic
@@ -418,6 +423,18 @@ impl Matcher {
             if activity.active_cells < 16 || activity.mean_gradient < 4.0 || ad > 380 {
                 return None;
             }
+            // (accepted farther because a card is likely there, not because it is this one: e.g.
+            // a saturated badge on a card is a large part of its hash, but not of its artwork)
+            if dist > ACCEPT && ad > ART_NEAR {
+                return None;
+            }
+            // (the artwork is the one of another card)
+            let other = (ad > ART_ACCEPT)
+                .then(|| self.closest_art(&art_h))
+                .flatten();
+            if other.is_some_and(|d| d <= ART_ACCEPT && d + ART_MARGIN <= ad) {
+                return None;
+            }
             Some(ad)
         } else {
             None
@@ -447,6 +464,49 @@ impl Matcher {
     /// that are too different from their illustration as a whole: glossy, worn, foiled..., and
     /// for larger or edge-cropped Oshi/Cheer cards in deck-builder screenshots).
     pub fn try_art(&self, img: &Integral, r: Rect, in_columns: bool) -> Option<Found> {
+        let max_dist = if in_columns {
+            GRID_ART_ACCEPT
+        } else {
+            ART_ACCEPT
+        };
+        self.try_art_within(img, r, in_columns, max_dist)
+    }
+
+    /// Checks if a place of a grid of cards is a card by the hash of its artwork: a farther one is
+    /// accepted `between` cards, since a card is likely there.
+    pub(crate) fn try_art_in_grid(&self, img: &Integral, r: Rect, between: bool) -> Option<Found> {
+        let max_dist = if between { ART_ACCEPT } else { GRID_ART_ACCEPT };
+        // (a card can be a bit off its place: it is where the artwork is the closest)
+        let moves = [
+            0.0,
+            -GRID_MOVE,
+            GRID_MOVE,
+            -2.0 * GRID_MOVE,
+            2.0 * GRID_MOVE,
+        ];
+        let (_, start) = (moves.iter())
+            .flat_map(|dy| moves.iter().map(move |dx| (dx * r.w, dy * r.w)))
+            .filter_map(|(dx, dy)| {
+                let moved = Rect {
+                    x: r.x + dx,
+                    y: r.y + dy,
+                    ..r
+                };
+                Some((self.closest_art(&self.art_hash(img, &moved)?)?, moved))
+            })
+            .min_by_key(|(dist, _)| *dist)?;
+        let found = self.try_art_within(img, start, true, max_dist)?;
+        (found.rect.iou(&r) >= GRID_IOU).then_some(found)
+    }
+
+    /// [`Self::try_art`], at this artwork distance at most.
+    fn try_art_within(
+        &self,
+        img: &Integral,
+        r: Rect,
+        in_columns: bool,
+        max_dist: u32,
+    ) -> Option<Found> {
         let art = self.art_hash(img, &r)?;
         if self.closest_art(&art)? > ART_NEAR {
             return None;
@@ -490,11 +550,6 @@ impl Matcher {
             }
         }
         let printings = &printings[..print_len];
-        let max_dist = if in_columns {
-            GRID_ART_ACCEPT
-        } else {
-            ART_ACCEPT
-        };
         let (rect, dist, entry) = self.refine(r, !in_columns, max_dist + 60, |c| {
             self.closest_art_of(img, c, printings)
         });
@@ -568,17 +623,16 @@ impl Matcher {
             )
         };
         let far_card = card_dist > ART_BORDERLINE_CARD;
-        if (in_columns && card_dist > GRID_ART_MAX_CARD)
-            || (far_card
-                && second < dist + ART_STRONG_MARGIN
-                && (dist > ART_GOOD || card_dist > ART_GOOD_MAX_CARD))
+        let apart = second >= dist + ART_STRONG_MARGIN;
+        if (in_columns && card_dist > GRID_ART_MAX_CARD && !apart)
+            || (far_card && !apart && (dist > ART_GOOD || card_dist > ART_GOOD_MAX_CARD))
         {
             return None;
         }
         let art_borderline = dist >= 190
             || (dist >= 180 && second < dist + 105)
             // (the artwork is not close, or not apart, and the whole card is far)
-            || (far_card && (dist > ART_GOOD || second < dist + ART_STRONG_MARGIN));
+            || (far_card && (dist > ART_GOOD || !apart));
         Some(Found {
             rect,
             dist: card_dist.max(ACCEPT),
@@ -655,7 +709,7 @@ impl Matcher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::hash::{CardHasher, Entry};
     use crate::integral::tests::pattern;
@@ -725,6 +779,81 @@ mod tests {
             arts: vec![],
             unique_arts: vec![],
         })
+    }
+
+    /// A matcher of a single card.
+    pub(crate) fn any_matcher() -> Matcher {
+        let hash = hash_from_bits(0);
+        test_matcher(vec![make_entry("hBP01-001", 0, CardRarity::Common, hash)])
+    }
+
+    /// Pictures with another art each, of blocks.
+    fn blocks(w: u32, h: u32, seed: u32) -> RgbImage {
+        RgbImage::from_fn(w, h, |x, y| {
+            let (bx, by) = ((x * 9 + y * (seed % 3)) / w, (y * 12 + x * (seed % 2)) / h);
+            let block = (bx * 31 + by * 57 + seed * 101).wrapping_mul(2_654_435_761);
+            let [r, g, b, _] = block.to_be_bytes();
+            image::Rgb([r, g, b])
+        })
+    }
+
+    fn with_arts(mut entries: Vec<Entry>, arts: &[&RgbImage]) -> Matcher {
+        let mut index = Vec::new();
+        for (i, (entry, img)) in entries.iter_mut().zip(arts).enumerate() {
+            let rect = Rect::upright(0.0, 0.0, img.width() as f32, img.height() as f32);
+            let (art, _) = art::hash(&Integral::new(img), &rect);
+            entry.art = Some(art);
+            index.push((art, i));
+        }
+        Matcher::new(HashIndex {
+            unique_arts: index.iter().map(|(art, _)| *art).collect(),
+            arts: index,
+            entries,
+        })
+    }
+
+    #[test]
+    fn a_card_with_the_artwork_of_another_is_not_it() {
+        let (img, other) = (blocks(200, 280, 1), blocks(200, 280, 2));
+        let whole = Rect::upright(0.0, 0.0, 200.0, 280.0);
+        // the whole card is a bit closer to the illustration of another card than to its own
+        let near = || make_entry("hBP01-001", 0, CardRarity::Common, hash_near(&img, 135));
+        let far = || {
+            let hash = CardHasher::new().hash(&Integral::new(&other).crop(&whole));
+            make_entry("hBP01-002", 0, CardRarity::Common, hash)
+        };
+        let integral = Integral::new(&img);
+        let matcher = with_arts(vec![near(), far()], &[&other, &img]);
+        assert!(matcher.try_rect(&integral, whole, false).is_none());
+        // with an artwork that is not the one of another card, it is this card
+        let matcher = with_arts(vec![near(), far()], &[&img, &other]);
+        let found = matcher.try_rect(&integral, whole, false).unwrap();
+        assert_eq!(found.entry, 0);
+    }
+
+    #[test]
+    fn a_card_a_bit_off_its_place_in_the_grid() {
+        let (img, other) = (blocks(200, 280, 1), blocks(200, 280, 2));
+        let mut page = RgbImage::from_pixel(500, 500, image::Rgb([30; 3]));
+        image::imageops::replace(&mut page, &img, 100, 100);
+        let rect = Rect::upright(0.0, 0.0, 200.0, 280.0);
+        let hash = |img| CardHasher::new().hash(&Integral::new(img).crop(&rect));
+        let entries = vec![
+            make_entry("hBP01-001", 0, CardRarity::Common, hash(&img)),
+            make_entry("hBP01-002", 0, CardRarity::Common, hash(&other)),
+        ];
+        let matcher = with_arts(entries, &[&img, &other]);
+        let page = Integral::new(&page);
+        // (too far for the refinement alone)
+        let place = Rect::upright(116.0, 116.0, 200.0, 280.0);
+        assert!(matcher.try_art(&page, place, false).is_none());
+        let found = matcher.try_art_in_grid(&page, place, true).unwrap();
+        assert_eq!(found.entry, 0);
+        let card = Rect::upright(100.0, 100.0, 200.0, 280.0);
+        assert!(found.rect.iou(&card) > 0.95);
+        // (a card next to the place is not the one of the place)
+        let place = Rect::upright(120.0, 120.0, 200.0, 280.0);
+        assert!(matcher.try_art_in_grid(&page, place, true).is_none());
     }
 
     #[test]
