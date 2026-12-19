@@ -4,6 +4,8 @@
 //! Everything runs in the browser: the picture is decoded by the browser (no image codecs in
 //! the app), and never uploaded.
 
+mod camera;
+
 use dioxus::logger::tracing::debug;
 use dioxus::prelude::*;
 use futures::StreamExt;
@@ -564,6 +566,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
     let mut progress = use_signal(|| Option::<ReadProgress>::None);
     let mut error = use_signal(String::new);
     let mut result = use_signal(|| Option::<Shown>::None);
+    let mut camera = use_persisted(Some("picture.live_camera".into()), || false);
 
     let pictures = use_coroutine(
         move |mut pictures: UnboundedReceiver<(web_sys::Blob, ImportMode)>| async move {
@@ -682,6 +685,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         if PENDING_PICTURE.read().is_some()
             && let Some(dropped) = PENDING_PICTURE.write().take()
         {
+            camera.set(false);
             *file_name.write() = dropped.name;
             pictures.send((dropped.blob, *mode.peek()));
         }
@@ -709,6 +713,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 .find(|f| f.type_().starts_with("image/"));
             if let Some(picture) = picture {
                 e.prevent_default();
+                camera.set(false);
                 *file_name.write() = "Pasted picture".into();
                 pictures.send((picture.into(), *mode.peek()));
             }
@@ -758,60 +763,70 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
     let is_reading = progress.read().is_some();
     let has_picture = picture_url.read().is_some() || is_reading;
 
+    let is_camera = *camera.read();
+
     rsx! {
-        div { class: "picture-header",
-            span { class: "picture-header-label", "Import mode" }
+        div { class: "picture-source-tabs",
             div { class: "buttons has-addons mb-0",
                 button {
                     r#type: "button",
                     class: "button is-small",
-                    class: if *mode.read() == ImportMode::Replace { "is-link is-selected" },
-                    title: "Replace the current cards",
-                    onclick: move |_| *mode.write() = ImportMode::Replace,
+                    class: if !is_camera { "is-link is-selected" },
+                    title: "Import cards from a screenshot or photo",
+                    onclick: move |_| camera.set(false),
                     span { class: "icon is-small",
-                        i { class: "fa-solid fa-arrows-rotate" }
+                        i { class: "fa-solid fa-image" }
                     }
-                    span { "Replace" }
+                    span { "From picture" }
                 }
                 button {
                     r#type: "button",
                     class: "button is-small",
-                    class: if *mode.read() == ImportMode::Add { "is-link is-selected" },
-                    title: "Add to the current cards",
-                    onclick: move |_| *mode.write() = ImportMode::Add,
+                    class: if is_camera { "is-link is-selected" },
+                    title: "Recognize cards held in front of the camera, one at a time",
+                    onclick: move |_| camera.set(true),
                     span { class: "icon is-small",
-                        i { class: "fa-solid fa-plus" }
+                        i { class: "fa-solid fa-camera" }
                     }
-                    span { "Add" }
+                    span { "Live camera" }
                 }
             }
         }
 
-        div { class: "field",
-            if !has_picture {
-                label { "for": "picture_import_file", class: "picture-dropzone",
-                    input {
-                        id: "picture_import_file",
-                        r#type: "file",
-                        class: "picture-file-input",
-                        accept: "image/*",
-                        onchange: from_file,
+        if is_camera {
+            camera::Camera { common_deck, db }
+        } else {
+            div { class: "picture-header",
+                span { class: "picture-header-label", "Import mode" }
+                div { class: "buttons has-addons mb-0",
+                    button {
+                        r#type: "button",
+                        class: "button is-small",
+                        class: if *mode.read() == ImportMode::Replace { "is-link is-selected" },
+                        title: "Replace the current cards",
+                        onclick: move |_| *mode.write() = ImportMode::Replace,
+                        span { class: "icon is-small",
+                            i { class: "fa-solid fa-arrows-rotate" }
+                        }
+                        span { "Replace" }
                     }
-                    span { class: "icon is-medium picture-dropzone-icon",
-                        i { class: "fa-solid fa-image fa-lg" }
-                    }
-                    span { class: "picture-dropzone-title",
-                        "Choose a picture, drop it here, or paste"
-                    }
-                    span { class: "picture-dropzone-hint",
-                        "Deck builder screenshot or photo of cards laid flat · stays on your device"
+                    button {
+                        r#type: "button",
+                        class: "button is-small",
+                        class: if *mode.read() == ImportMode::Add { "is-link is-selected" },
+                        title: "Add to the current cards",
+                        onclick: move |_| *mode.write() = ImportMode::Add,
+                        span { class: "icon is-small",
+                            i { class: "fa-solid fa-plus" }
+                        }
+                        span { "Add" }
                     }
                 }
-            } else {
-                div { class: "picture-toolbar",
-                    label {
-                        "for": "picture_import_file",
-                        class: "button is-small picture-toolbar-load",
+            }
+
+            div { class: "field",
+                if !has_picture {
+                    label { "for": "picture_import_file", class: "picture-dropzone",
                         input {
                             id: "picture_import_file",
                             r#type: "file",
@@ -819,136 +834,159 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             accept: "image/*",
                             onchange: from_file,
                         }
-                        span { class: "icon is-small",
-                            i { class: "fa-solid fa-image" }
+                        span { class: "icon is-medium picture-dropzone-icon",
+                            i { class: "fa-solid fa-image fa-lg" }
                         }
-                        span { "Load another…" }
-                    }
-                    if !file_name.read().is_empty() {
-                        span {
-                            class: "picture-toolbar-name",
-                            title: "{file_name}",
-                            "{file_name}"
+                        span { class: "picture-dropzone-title",
+                            "Choose a picture, drop it here, or paste"
+                        }
+                        span { class: "picture-dropzone-hint",
+                            "Deck builder screenshot or photo of cards laid flat · stays on your device"
                         }
                     }
-                    button {
-                        r#type: "button",
-                        class: "button is-small picture-toolbar-clear",
-                        title: "Clear picture",
-                        "aria-label": "Clear picture",
-                        disabled: is_reading,
-                        onclick: move |_| {
-                            *file_name.write() = String::new();
-                            *error.write() = String::new();
-                            *result.write() = None;
-                            if let Some(url) = picture_url.write().take() {
-                                let _ = web_sys::Url::revoke_object_url(&url);
+                } else {
+                    div { class: "picture-toolbar",
+                        label {
+                            "for": "picture_import_file",
+                            class: "button is-small picture-toolbar-load",
+                            input {
+                                id: "picture_import_file",
+                                r#type: "file",
+                                class: "picture-file-input",
+                                accept: "image/*",
+                                onchange: from_file,
                             }
-                        },
-                        span { class: "icon is-small",
-                            i { class: "fa-solid fa-xmark" }
+                            span { class: "icon is-small",
+                                i { class: "fa-solid fa-image" }
+                            }
+                            span { "Load another…" }
                         }
-                        span { "Clear" }
-                    }
-                }
-            }
-        }
-
-        if let Some(p) = *progress.read() {
-            div { class: "field picture-progress",
-                p { class: "help mt-0 mb-1",
-                    if p.counting_copies {
-                        "Counting stacked copies…"
-                    } else if p.sideways {
-                        "Few cards found, reading the picture sideways…"
-                    } else if p.adjusting_angle {
-                        "Adjusting photo angle…"
-                    } else {
-                        "Reading the picture…"
-                    }
-                }
-                progress {
-                    class: "progress is-small is-link",
-                    max: "100",
-                    value: "{(p.done * 100.0).round()}",
-                }
-            }
-        }
-
-        if !error.read().is_empty() {
-            p { class: "help is-danger mb-2", "{error}" }
-        }
-        if !summary.is_empty() {
-            p { class: "help is-success mb-2", "{summary}" }
-        }
-
-        if unsure > 0 || uncertain > 0 {
-            article { class: "message is-warning is-small picture-review",
-                div { class: "message-body",
-                    div { class: "picture-review-lines",
-                        if uncertain > 0 {
-                            div { class: "picture-review-line",
-                                if uncertain == 1 {
-                                    "1 low-confidence match"
-                                } else {
-                                    "{uncertain} low-confidence matches"
+                        if !file_name.read().is_empty() {
+                            span {
+                                class: "picture-toolbar-name",
+                                title: "{file_name}",
+                                "{file_name}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "button is-small picture-toolbar-clear",
+                            title: "Clear picture",
+                            "aria-label": "Clear picture",
+                            disabled: is_reading,
+                            onclick: move |_| {
+                                *file_name.write() = String::new();
+                                *error.write() = String::new();
+                                *result.write() = None;
+                                if let Some(url) = picture_url.write().take() {
+                                    let _ = web_sys::Url::revoke_object_url(&url);
                                 }
+                            },
+                            span { class: "icon is-small",
+                                i { class: "fa-solid fa-xmark" }
                             }
+                            span { "Clear" }
                         }
-                        if unsure > 0 {
-                            div { class: "picture-review-line",
-                                span {
-                                    if unsure == 1 {
-                                        "1 copy count unreadable ("
+                    }
+                }
+            }
+
+            if let Some(p) = *progress.read() {
+                div { class: "field picture-progress",
+                    p { class: "help mt-0 mb-1",
+                        if p.counting_copies {
+                            "Counting stacked copies…"
+                        } else if p.sideways {
+                            "Few cards found, reading the picture sideways…"
+                        } else if p.adjusting_angle {
+                            "Adjusting photo angle…"
+                        } else {
+                            "Reading the picture…"
+                        }
+                    }
+                    progress {
+                        class: "progress is-small is-link",
+                        max: "100",
+                        value: "{(p.done * 100.0).round()}",
+                    }
+                }
+            }
+
+            if !error.read().is_empty() {
+                p { class: "help is-danger mb-2", "{error}" }
+            }
+            if !summary.is_empty() {
+                p { class: "help is-success mb-2", "{summary}" }
+            }
+
+            if unsure > 0 || uncertain > 0 {
+                article { class: "message is-warning is-small picture-review",
+                    div { class: "message-body",
+                        div { class: "picture-review-lines",
+                            if uncertain > 0 {
+                                div { class: "picture-review-line",
+                                    if uncertain == 1 {
+                                        "1 low-confidence match"
                                     } else {
-                                        "{unsure} copy counts unreadable ("
+                                        "{uncertain} low-confidence matches"
                                     }
-                                    span { class: "tag is-warning is-rounded picture-review-q",
-                                        "?"
+                                }
+                            }
+                            if unsure > 0 {
+                                div { class: "picture-review-line",
+                                    span {
+                                        if unsure == 1 {
+                                            "1 copy count unreadable ("
+                                        } else {
+                                            "{unsure} copy counts unreadable ("
+                                        }
+                                        span { class: "tag is-warning is-rounded picture-review-q",
+                                            "?"
+                                        }
+                                        ", set to ×1)"
                                     }
-                                    ", set to ×1)"
                                 }
                             }
                         }
-                    }
-                    if !review_cards.is_empty() {
-                        div { class: "picture-review-cards",
-                            for (i, r) in review_cards.iter().enumerate() {
-                                {
-                                    let card = r.card.clone();
-                                    let card_type = r.card_type;
-                                    let chip_title = review_chip_title(r, &db_ref, preview_lang);
-                                    rsx! {
-                                        button {
-                                            key: "{i}",
-                                            r#type: "button",
-                                            class: "button is-small picture-review-chip",
-                                            class: if r.uncertain { "is-uncertain" },
-                                            class: if r.unsure { "is-unsure" },
-                                            title: "{chip_title}",
-                                            onclick: move |_| {
-                                                let db = db.read();
-                                                let nav_cards = result
-                                                    .read()
-                                                    .as_ref()
-                                                    .map(|shown| {
-                                                        flagged_review_cards(&shown.cards, &db)
-                                                            .into_iter()
-                                                            .map(|rc| (rc.card, rc.card_type))
-                                                            .collect()
-                                                    })
-                                                    .unwrap_or_default();
-                                                show_popup(Popup::CardDetails {
-                                                    card: card.clone(),
-                                                    card_type,
-                                                    is_edit: true,
-                                                    show_price: *SHOW_PRICE.read(),
-                                                    nav_cards,
-                                                });
-                                            },
-                                            span { "{r.card.card_number}" }
-                                            if r.unsure {
-                                                span { class: "tag is-warning is-rounded picture-review-q", "?" }
+                        if !review_cards.is_empty() {
+                            div { class: "picture-review-cards",
+                                for (i, r) in review_cards.iter().enumerate() {
+                                    {
+                                        let card = r.card.clone();
+                                        let card_type = r.card_type;
+                                        let chip_title = review_chip_title(r, &db_ref, preview_lang);
+                                        rsx! {
+                                            button {
+                                                key: "{i}",
+                                                r#type: "button",
+                                                class: "button is-small picture-review-chip",
+                                                class: if r.uncertain { "is-uncertain" },
+                                                class: if r.unsure { "is-unsure" },
+                                                title: "{chip_title}",
+                                                onclick: move |_| {
+                                                    let db = db.read();
+                                                    let nav_cards = result
+                                                        .read()
+                                                        .as_ref()
+                                                        .map(|shown| {
+                                                            flagged_review_cards(&shown.cards, &db)
+                                                                .into_iter()
+                                                                .map(|rc| (rc.card, rc.card_type))
+                                                                .collect()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    show_popup(Popup::CardDetails {
+                                                        card: card.clone(),
+                                                        card_type,
+                                                        is_edit: true,
+                                                        show_price: *SHOW_PRICE.read(),
+                                                        nav_cards,
+                                                    });
+                                                },
+                                                span { "{r.card.card_number}" }
+                                                if r.unsure {
+                                                    span { class: "tag is-warning is-rounded picture-review-q", "?" }
+                                                }
                                             }
                                         }
                                     }
@@ -958,80 +996,82 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     }
                 }
             }
-        }
 
-        if let Some(url) = picture_url.read().as_ref() {
-            div { class: "field",
-                div { class: "picture-preview",
-                    img { src: "{url}", alt: "Imported picture" }
-                    for (i, c) in cards.iter().enumerate() {
-                        {
-                            let card = c.card.clone();
-                            rsx! {
-                                button {
-                                    key: "{i}",
-                                    r#type: "button",
-                                    class: "picture-card",
-                                    class: if c.unsure { "is-unsure" },
-                                    class: if c.uncertain { "is-uncertain" },
-                                    title: if c.uncertain {
-                                        format!("{} (uncertain match)", c.card.card_number)
-                                    } else {
-                                        c.card.card_number.clone()
-                                    },
-                                    "aria-label": if c.uncertain {
-                                        format!("Inspect {} (uncertain match)", c.card.card_number)
-                                    } else {
-                                        format!("Inspect {}", c.card.card_number)
-                                    },
-                                    style: format!(
-                                        "left: {:.2}%; top: {:.2}%; width: {:.2}%; height: {:.2}%; transform: rotate({:.1}deg);",
-                                        c.area[0],
-                                        c.area[1],
-                                        c.area[2],
-                                        c.area[3],
-                                        c.angle,
-                                    ),
-                                    onclick: move |_| {
-                                        let db = db.read();
-                                        let Some(card_type) = card.card_type(&db) else {
-                                            return;
-                                        };
-                                        let nav_cards = result
-                                            .read()
-                                            .as_ref()
-                                            .map(|shown| picture_nav_cards(&shown.cards, &db))
-                                            .unwrap_or_default();
-                                        show_popup(Popup::CardDetails {
-                                            card: card.clone(),
-                                            card_type,
-                                            is_edit: true,
-                                            show_price: *SHOW_PRICE.read(),
-                                            nav_cards,
-                                        });
-                                    },
-                                    span {
-                                        class: "tag is-rounded",
-                                        class: if c.unsure {
-                                            "is-warning"
-                                        } else if c.uncertain {
-                                            "is-uncertain"
+            if let Some(url) = picture_url.read().as_ref() {
+                div { class: "field",
+                    div { class: "picture-preview",
+                        img { src: "{url}", alt: "Imported picture" }
+                        for (i, c) in cards.iter().enumerate() {
+                            {
+                                let card = c.card.clone();
+                                rsx! {
+                                    button {
+                                        key: "{i}",
+                                        r#type: "button",
+                                        class: "picture-card",
+                                        class: if c.unsure { "is-unsure" },
+                                        class: if c.uncertain { "is-uncertain" },
+                                        title: if c.uncertain {
+                                            format!("{} (uncertain match)", c.card.card_number)
                                         } else {
-                                            "is-success"
+                                            c.card.card_number.clone()
                                         },
-                                        if c.unsure {
-                                            "?"
+                                        "aria-label": if c.uncertain {
+                                            format!("Inspect {} (uncertain match)", c.card.card_number)
                                         } else {
-                                            "×{c.card.amount}"
+                                            format!("Inspect {}", c.card.card_number)
+                                        },
+                                        style: format!(
+                                            "left: {:.2}%; top: {:.2}%; width: {:.2}%; height: {:.2}%; transform: rotate({:.1}deg);",
+                                            c.area[0],
+                                            c.area[1],
+                                            c.area[2],
+                                            c.area[3],
+                                            c.angle,
+                                        ),
+                                        onclick: move |_| {
+                                            let db = db.read();
+                                            let Some(card_type) = card.card_type(&db) else {
+                                                return;
+                                            };
+                                            let nav_cards = result
+                                                .read()
+                                                .as_ref()
+                                                .map(|shown| picture_nav_cards(&shown.cards, &db))
+                                                .unwrap_or_default();
+                                            show_popup(Popup::CardDetails {
+                                                card: card.clone(),
+                                                card_type,
+                                                is_edit: true,
+                                                show_price: *SHOW_PRICE.read(),
+                                                nav_cards,
+                                            });
+                                        },
+                                        span {
+                                            class: "tag is-rounded",
+                                            class: if c.unsure {
+                                                "is-warning"
+                                            } else if c.uncertain {
+                                                "is-uncertain"
+                                            } else {
+                                                "is-success"
+                                            },
+                                            if c.unsure {
+                                                "?"
+                                            } else {
+                                                "×{c.card.amount}"
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                if !cards.is_empty() {
-                    p { class: "help mt-1", "Tap any highlighted card to inspect or adjust copies." }
+                    if !cards.is_empty() {
+                        p { class: "help mt-1",
+                            "Tap any highlighted card to inspect or adjust copies."
+                        }
+                    }
                 }
             }
         }

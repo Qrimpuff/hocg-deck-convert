@@ -16,6 +16,7 @@ mod hash;
 mod integral;
 mod keystone;
 mod labels;
+mod live;
 mod matcher;
 mod partial;
 mod rect;
@@ -32,6 +33,8 @@ use rect::Rect;
 use search::Search;
 use stacks::{Card, Stacks};
 use std::sync::Arc;
+
+pub use live::{Guess, Lens};
 
 /// With fewer cards, the picture may be sideways (e.g. a photo taken in portrait of cards in
 /// landscape): it is also read turned a quarter turn each way.
