@@ -808,6 +808,7 @@ impl Shingles {
                 second: ACCEPT,
                 uncertain: c.uncertain,
                 shingled: self.tight,
+                covered: None,
             })
             .collect()
     }
@@ -1151,6 +1152,7 @@ mod tests {
             second: ACCEPT,
             uncertain: false,
             shingled: false,
+            covered: None,
         }
     }
 

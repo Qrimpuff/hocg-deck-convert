@@ -162,6 +162,7 @@ pub(super) fn hidden(
         card: Card {
             number: found.card,
             rect,
+            seen: rect,
             max: found.max_amount,
             is_main: found.is_main,
         },

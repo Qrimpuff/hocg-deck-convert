@@ -171,7 +171,7 @@ impl<'a> View<'a> {
             .iter()
             .enumerate()
             .filter(|&(i, _)| i != card)
-            .map(|(_, o)| OtherCard::from_rect(&o.rect))
+            .map(|(_, o)| OtherCard::from_rect(&o.seen))
             .filter(|o| {
                 let rad = (o.half_w * 1.05).hypot(o.half_h);
                 o.cx + rad >= min_x

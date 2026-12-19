@@ -95,6 +95,8 @@ pub struct Found {
     pub uncertain: bool,
     /// recovered as part of an overlapping shingled grid/row (already laid out copy-by-copy)
     pub(crate) shingled: bool,
+    /// where it can be seen, when it is partly under others (only this part was compared)
+    pub(crate) covered: Option<Rect>,
 }
 
 /// Finds the cards of a picture.
@@ -457,6 +459,7 @@ impl Matcher {
             second,
             uncertain,
             shingled: false,
+            covered: None,
         })
     }
 
@@ -640,6 +643,7 @@ impl Matcher {
             second: card_dist.max(ACCEPT),
             uncertain: color_ambiguous || art_borderline,
             shingled: false,
+            covered: None,
         })
     }
 
@@ -968,6 +972,7 @@ pub(crate) mod tests {
                 second: 250,
                 uncertain: false,
                 shingled: false,
+                covered: None,
             })
             .collect();
         let chosen = m.printings(&integral, &found, &[false; 3]);

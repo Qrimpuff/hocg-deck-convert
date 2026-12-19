@@ -231,6 +231,7 @@ mod tests {
                 second: 200,
                 uncertain: false,
                 shingled: false,
+                covered: None,
             })
             .into();
         assert_eq!(
@@ -247,6 +248,7 @@ mod tests {
             second: 200,
             uncertain: false,
             shingled: false,
+            covered: None,
         }
     }
 

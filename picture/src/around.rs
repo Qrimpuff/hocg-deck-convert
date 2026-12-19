@@ -220,15 +220,32 @@ pub struct Around {
 }
 
 impl Around {
-    /// Around a card of a picture.
-    pub fn new(picture: &RgbImage, cards: impl Iterator<Item = Rect>, card: Rect) -> Self {
+    /// Around a card of a picture, with the other ones. Only a part of the card can be `seen`.
+    pub fn new(
+        picture: &RgbImage,
+        others: impl Iterator<Item = Rect>,
+        card: Rect,
+        seen: Rect,
+    ) -> Self {
         let (across, down) = (card.w / CARD_W as f32, card.h / CARD_H as f32);
         let reach = (COLS as f32 * across).hypot(ROWS as f32 * down) / 2.0;
         let (cx, cy) = (card.x + card.w / 2.0, card.y + card.h / 2.0);
         let (sin, cos) = card.a.to_radians().sin_cos();
 
-        let others: Vec<Neighbor> = cards
-            .filter(|r| *r != card)
+        let inside = |r: &Rect| {
+            let (sin, cos) = r.a.to_radians().sin_cos();
+            Neighbor {
+                cx: r.x + r.w / 2.0,
+                cy: r.y + r.h / 2.0,
+                sin,
+                cos,
+                hw: r.w * 0.5,
+                hh: r.h * 0.5,
+            }
+        };
+        // (the pixels of the others over the card)
+        let under = (seen != card).then(|| (inside(&card), inside(&seen)));
+        let others: Vec<Neighbor> = others
             .filter_map(|r| {
                 let (ocx, ocy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
                 if (ocx - cx).hypot(ocy - cy) >= reach + r.w.hypot(r.h) / 2.0 {
@@ -281,7 +298,9 @@ impl Around {
                 luma[idx] = 0.299 * pixel[0] + 0.587 * pixel[1] + 0.114 * pixel[2];
                 // (black is out of the photo)
                 visible[idx] = pixel[0] + pixel[1] + pixel[2] >= 1.0
-                    && (!has_others || !others.iter().any(|o| o.covers(x, y)));
+                    && (!has_others || !others.iter().any(|o| o.covers(x, y)))
+                    && !(under.as_ref())
+                        .is_some_and(|(card, seen)| card.covers(x, y) && !seen.covers(x, y));
                 x += step_u.0;
                 y += step_u.1;
             }

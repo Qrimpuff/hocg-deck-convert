@@ -6,8 +6,10 @@
 //! with more tolerance (see [`crate::grid`]). Cards on a table are not all straight: their sides
 //! are looked for a bit turned too. Last, the rectangles that were not cards, and windows across
 //! uncovered areas, are tried again by their artwork alone: it changes less than the whole card
-//! in photos.
+//! in photos. The cards partly under others are then looked for by the part of their artwork that
+//! can be seen (see [`crate::shingles`] and [`crate::covered`]).
 
+use crate::covered::{self, Covered};
 use crate::edges::{self, Edges, TURNS};
 use crate::grid::{art_scan_windows, grid_hypotheses, median_size, sizes};
 use crate::integral::Integral;
@@ -70,6 +72,8 @@ const ALONE_SCAN: &[(f32, f32, f32)] = &[
     (0.46, 0.06, 1000.0),
     (0.4, 0.06, 1000.0),
 ];
+/// With this many cards, the ones of a photo are all laid one by one.
+const ALL_FOUND: usize = 40;
 /// The windows are screened this many at a step of the search, and the closest ones are tried,
 /// at most this many.
 const ART_CHUNK: usize = 250;
@@ -89,6 +93,8 @@ pub struct Search {
     maybe_columns: Option<Vec<Found>>,
     /// the rectangles tried that were not cards
     rejected: Vec<Rect>,
+    /// the ones that could be parts of cards under others
+    parts: Vec<Rect>,
     /// the artworks were looked for with windows of large cards (no card was found before)
     alone: bool,
     stage: Stage,
@@ -115,6 +121,8 @@ enum Stage {
     ArtTries(Vec<Rect>, usize),
     /// walking shingled (overlapping) rows detected from periodic card-side edges
     Shingles(Box<Shingles>),
+    /// looking for the cards partly under others
+    Covered(Box<Covered>),
     Done,
 }
 
@@ -203,6 +211,7 @@ impl Search {
             in_columns: false,
             maybe_columns: None,
             rejected: vec![],
+            parts: vec![],
             alone: false,
             stage,
             found: vec![],
@@ -237,7 +246,8 @@ impl Search {
             Stage::Turned(all, next, _) => 0.80 + 0.10 * part(*next, all.len()),
             Stage::ArtScreen(all, next, _) => 0.90 + 0.06 * part(*next, all.len()),
             Stage::ArtTries(all, next) => 0.96 + 0.03 * part(*next, all.len()),
-            Stage::Shingles(_) => 0.99,
+            Stage::Shingles(_) => 0.97,
+            Stage::Covered(covered) => 0.97 + 0.03 * covered.progress(),
             Stage::Done => 1.0,
         }
     }
@@ -266,6 +276,9 @@ impl Search {
             std::mem::take(&mut self.rejected)
         };
         all.retain(|r| r.w >= 48.0);
+        if !self.in_columns {
+            self.parts.extend(&all);
+        }
         if self.found.len() >= 3 {
             let mut near = vec![median_size(&self.found)];
             if self.in_columns {
@@ -524,7 +537,7 @@ impl Search {
                     }
                     // (the fans of a deck list are copies of the card found at their start)
                     if !self.found.is_empty()
-                        && self.found.len() < 40
+                        && self.found.len() < ALL_FOUND
                         && !self.in_columns
                         && let Some(shingles) = Shingles::detect(
                             &self.edges,
@@ -536,8 +549,7 @@ impl Search {
                         self.stage = Stage::Shingles(Box::new(shingles));
                         return false;
                     }
-                    self.finish_found();
-                    return true;
+                    return self.enter_covered(m);
                 };
                 *next = i + 1;
                 // (about the size of the other cards; deck builders can show a larger oshi)
@@ -593,6 +605,22 @@ impl Search {
                             }
                         }
                     }
+                    return self.enter_covered(m);
+                }
+            }
+            Stage::Covered(covered) => {
+                let view = covered::View {
+                    edges: &self.edges,
+                    integral: img,
+                    matcher: m,
+                };
+                let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+                if covered.step(&view, &mut self.found, w, h) {
+                    if let Stage::Covered(covered) = std::mem::replace(&mut self.stage, Stage::Done)
+                    {
+                        let cards = covered.finish(&view, &mut self.found);
+                        self.found.extend(cards);
+                    }
                     self.finish_found();
                     return true;
                 }
@@ -600,6 +628,18 @@ impl Search {
             Stage::Done => {}
         }
         matches!(self.stage, Stage::Done)
+    }
+
+    /// Looks for the cards partly under others, in a photo. Returns `true` when the search is done
+    /// instead.
+    fn enter_covered(&mut self, m: &Matcher) -> bool {
+        if self.in_columns || self.found.len() >= ALL_FOUND {
+            self.finish_found();
+            return true;
+        }
+        let parts = std::mem::take(&mut self.parts);
+        self.stage = Stage::Covered(Box::new(Covered::new(m, parts)));
+        false
     }
 
     fn finish_found(&mut self) {
@@ -623,6 +663,7 @@ mod tests {
             second: 200,
             uncertain: false,
             shingled: false,
+            covered: None,
         }
     }
 

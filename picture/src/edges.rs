@@ -227,8 +227,28 @@ impl Edges {
 
     /// Fraction of a side of a turned rectangle that is on an edge: the side is at `at` from its
     /// center, from `from` to `to` along it.
-    fn turned_side_support(&self, r: &Rect, vertical: bool, at: f32, from: f32, to: f32) -> f32 {
-        let n = (to - from).max(0.0) as usize;
+    pub(crate) fn turned_side_support(
+        &self,
+        r: &Rect,
+        vertical: bool,
+        at: f32,
+        from: f32,
+        to: f32,
+    ) -> f32 {
+        self.support_by(1, r, vertical, at, from, to)
+    }
+
+    /// The same with one out of `step` pixels.
+    fn support_by(
+        &self,
+        step: usize,
+        r: &Rect,
+        vertical: bool,
+        at: f32,
+        from: f32,
+        to: f32,
+    ) -> f32 {
+        let n = (to - from).max(0.0) as usize / step;
         if n == 0 {
             return 0.0;
         }
@@ -236,7 +256,7 @@ impl Edges {
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         let on = (0..n)
             .filter(|&k| {
-                let along = from + k as f32 + 0.5;
+                let along = from + (k * step) as f32 + 0.5;
                 let (u, v) = if vertical { (at, along) } else { (along, at) };
                 let (x, y) = (cx + u * cos - v * sin, cy + u * sin + v * cos);
                 let (x, y) = (x.round() as i64, y.round() as i64);
@@ -283,6 +303,36 @@ impl Edges {
         .iter()
         .sum::<f32>()
             / 4.0
+    }
+
+    /// How much each side of a rectangle (left, top, right, bottom) is on an edge close to it. The
+    /// sides are the ones next to the artwork: a card can be under others lower.
+    pub(crate) fn sides(&self, r: &Rect) -> [f32; 4] {
+        self.sides_by(1, r)
+    }
+
+    /// About the same as [`Self::sides`], faster.
+    pub(crate) fn about_sides(&self, r: &Rect) -> [f32; 4] {
+        self.sides_by(3, r)
+    }
+
+    fn sides_by(&self, step: usize, r: &Rect) -> [f32; 4] {
+        let (hw, hh) = (r.w / 2.0, r.h / 2.0);
+        let (my, mx) = (hh - r.h * 0.08, hw - r.w * 0.08);
+        let reach = (r.w * 0.04).ceil() as i64;
+        let best = |vertical: bool, at: f32, from: f32, to: f32| {
+            // (an edge is a pixel around)
+            (-reach..=reach)
+                .step_by(step)
+                .map(|d| self.support_by(step, r, vertical, at + d as f32, from, to))
+                .fold(0.0, f32::max)
+        };
+        [
+            best(true, -hw, -my, r.h * 0.1),
+            best(false, -hh, -mx, mx),
+            best(true, hw, -my, r.h * 0.1),
+            best(false, hh, -mx, mx),
+        ]
     }
 
     /// Moves each side of a rectangle to the strongest edge near it.

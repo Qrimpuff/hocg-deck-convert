@@ -114,11 +114,36 @@ pub struct Card {
     /// its number, in the [`Artworks`]
     pub number: usize,
     pub rect: Rect,
+    /// what can be seen of it, without its sides under other cards
+    pub seen: Rect,
     /// how many copies a deck can have
     pub max: u32,
     /// the card is in the main deck
     pub is_main: bool,
 }
+
+impl Card {
+    /// Whether a side of the card isn't under other cards.
+    fn is_open(&self, side: Side) -> bool {
+        let (r, seen) = (&self.rect, &self.seen);
+        let (dx, dy) = (
+            seen.x + seen.w / 2.0 - r.x - r.w / 2.0,
+            seen.y + seen.h / 2.0 - r.y - r.h / 2.0,
+        );
+        let (sin, cos) = r.a.to_radians().sin_cos();
+        let (u, v) = (dx * cos + dy * sin, dy * cos - dx * sin);
+        let (half, missing) = match side {
+            Side::Left => (r.w, r.w / 2.0 + u - seen.w / 2.0),
+            Side::Right => (r.w, r.w / 2.0 - u - seen.w / 2.0),
+            Side::Top => (r.h, r.h / 2.0 + v - seen.h / 2.0),
+            Side::Bottom => (r.h, r.h / 2.0 - v - seen.h / 2.0),
+        };
+        missing < 0.05 * half
+    }
+}
+
+/// With two sides this close, the direction a stack is fanned in isn't clear.
+const BOTH: f32 = 0.05;
 
 /// The likely counts of the copies of a card, with how likely each is, compared to no copies.
 #[derive(Debug, Clone, Default)]
@@ -450,8 +475,14 @@ impl Stacks {
                 turn: 0.0,
                 fine: false,
             };
-            let view = View::new(&self.picture, &self.cards, place);
-            self.firsts.push(first_strip(&view, &mut self.scratch));
+            // (nothing can be seen next to a side under other cards)
+            self.firsts
+                .push(if self.cards[place.card].is_open(ALL_SIDES[place.side]) {
+                    let view = View::new(&self.picture, &self.cards, place);
+                    first_strip(&view, &mut self.scratch)
+                } else {
+                    Strip::default()
+                });
             if self.firsts.len() == firsts {
                 self.places = self.places();
             }
@@ -547,8 +578,9 @@ impl Stacks {
             .as_ref()
             .is_none_or(|(cached, _)| *cached != card);
         if needs_build {
-            let rects = self.cards.iter().map(|c| c.rect);
-            let around = Around::new(&self.picture, rects, self.cards[card].rect);
+            let others = (self.cards.iter().enumerate()).filter(|(i, _)| *i != card);
+            let Card { rect, seen, .. } = self.cards[card];
+            let around = Around::new(&self.picture, others.map(|(_, c)| c.seen), rect, seen);
             self.around_cache = Some((card, around));
         }
         let around = &self.around_cache.as_ref().expect("populated above").1;
@@ -592,6 +624,9 @@ impl Stacks {
                 (0..firsts.len()).max_by(|&a, &b| firsts[a].score.total_cmp(&firsts[b].score));
             if let Some(side) = best
                 && firsts[side].is_clear()
+                // (between the stacks of a row, the strips of the next one can look like its own)
+                && !(firsts.iter().enumerate())
+                    .any(|(i, f)| i != side && f.is_clear() && f.score > firsts[side].score - BOTH)
             {
                 clear[side] += 1;
             }
@@ -610,6 +645,9 @@ impl Stacks {
                 continue;
             }
             for (side, direction) in directions.into_iter().enumerate() {
+                if !self.cards[card].is_open(ALL_SIDES[side]) {
+                    continue;
+                }
                 let mut add = |turn, fine| {
                     places.push((
                         Place {
@@ -742,9 +780,29 @@ mod tests {
         Arc::new(Artworks::of_hashes(hashes))
     }
 
+    #[test]
+    fn a_side_under_another_card_is_closed() {
+        let rect = Rect {
+            a: 4.0,
+            ..card((50, 50), 0).rect
+        };
+        let mut covered = card((50, 50), 0);
+        (covered.rect, covered.seen) = (rect, rect);
+        assert!(ALL_SIDES.into_iter().all(|side| covered.is_open(side)));
+        let (w, h) = (rect.w / 2.0, rect.h / 2.0);
+        covered.seen = rect.with_sides(-w, -h, 0.2 * w, h);
+        let open = ALL_SIDES.map(|side| covered.is_open(side));
+        assert_eq!(open, [true, false, true, true]);
+        covered.seen = rect.with_sides(-w, -0.5 * h, w, h);
+        let open = ALL_SIDES.map(|side| covered.is_open(side));
+        assert_eq!(open, [true, true, false, true]);
+    }
+
     fn card((x, y): (i32, i32), number: usize) -> Card {
+        let rect = Rect::upright(x as f32, y as f32, W as f32, H as f32);
         Card {
-            rect: Rect::upright(x as f32, y as f32, W as f32, H as f32),
+            rect,
+            seen: rect,
             number,
             max: 4,
             is_main: true,

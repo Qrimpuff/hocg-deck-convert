@@ -10,6 +10,7 @@
 
 mod around;
 mod art;
+mod covered;
 mod edges;
 mod grid;
 mod hash;
@@ -113,8 +114,15 @@ fn may_have_stacks(cards: &[FoundCard]) -> bool {
     written * 2 < cards.len()
 }
 
-/// A card found, for stack counting: `(entry_idx, rect, shingled)`.
-type StackEntry = (usize, Rect, bool);
+/// A card found, for stack counting.
+#[derive(Debug, Clone, Copy)]
+struct StackEntry {
+    entry: usize,
+    rect: Rect,
+    /// what isn't under other cards
+    seen: Rect,
+    shingled: bool,
+}
 
 /// Input kept for stack counting once the winning search is chosen: searched picture and the
 /// cards found.
@@ -131,6 +139,8 @@ fn in_deck(cards: Vec<FoundCard>, entries: Vec<StackEntry>) -> (Vec<FoundCard>, 
 struct Best {
     /// (where they are in the picture searched)
     cards: Vec<FoundCard>,
+    /// how many aren't partly under others
+    whole: usize,
     searched: Searched,
     stack_input: Option<StackInput>,
 }
@@ -282,8 +292,13 @@ impl Reading {
         let search = std::mem::replace(&mut self.search, Search::new(RgbImage::new(0, 0)));
         let count = search.found().len();
         let sure = search.found().iter().filter(|f| !f.uncertain).count();
+        // (the other copies are easier to see next to a whole card)
+        let whole = (search.found().iter())
+            .filter(|f| f.covered.is_none())
+            .count();
+        let score = (sure, count, whole);
         let best_score = self.best_score();
-        if (self.turn == Turn::Upright || count >= SIDEWAYS_CARDS) && (sure, count) > best_score
+        if (self.turn == Turn::Upright || count >= SIDEWAYS_CARDS) && score > best_score
             || self.best.is_none()
         {
             let size = if self.turn == Turn::Upright {
@@ -294,7 +309,12 @@ impl Reading {
             let (cards, entries) = in_deck(
                 found_cards(&self.matcher, &search, self.turn, self.pre_turn),
                 (search.found().iter())
-                    .map(|f| (f.entry, f.rect, f.shingled))
+                    .map(|f| StackEntry {
+                        entry: f.entry,
+                        rect: f.rect,
+                        seen: f.covered.unwrap_or(f.rect),
+                        shingled: f.shingled,
+                    })
                     .collect(),
             );
             let searched = Searched {
@@ -307,6 +327,7 @@ impl Reading {
             let stack_input = may_have_stacks(&cards).then(|| (search.into_image(), entries));
             self.best = Some(Best {
                 cards,
+                whole,
                 searched,
                 stack_input,
             });
@@ -357,18 +378,19 @@ impl Reading {
                 let index = &self.matcher.index;
                 let shingled_rects: Vec<Rect> = entries
                     .iter()
-                    .filter(|(_, _, s)| *s)
-                    .map(|(_, r, _)| *r)
+                    .filter(|e| e.shingled)
+                    .map(|e| e.rect)
                     .collect();
                 let cards = entries
                     .into_iter()
-                    .map(|(entry_idx, rect, shingled)| {
-                        let entry = &index.entries[entry_idx];
-                        let in_shingled =
-                            shingled || shingled_rects.iter().any(|sr| sr.overlap(&rect) > 0.15);
+                    .map(|found| {
+                        let entry = &index.entries[found.entry];
+                        let on_shingled = |r: &Rect| r.overlap(&found.rect) > 0.15;
+                        let in_shingled = found.shingled || shingled_rects.iter().any(on_shingled);
                         Card {
                             number: artworks.card(&entry.card_number),
-                            rect,
+                            rect: found.rect,
+                            seen: found.seen,
                             max: if in_shingled { 1 } else { entry.max_amount },
                             is_main: entry.is_main,
                         }
@@ -426,10 +448,11 @@ impl Reading {
         self.best.as_ref().map_or(0, |best| best.cards.len())
     }
 
-    fn best_score(&self) -> (usize, usize) {
-        self.best.as_ref().map_or((0, 0), |best| {
+    /// How many cards of the best search are certain, how many it has, and how many of them are whole.
+    fn best_score(&self) -> (usize, usize, usize) {
+        self.best.as_ref().map_or((0, 0, 0), |best| {
             let sure = best.cards.iter().filter(|c| !c.uncertain).count();
-            (sure, best.cards.len())
+            (sure, best.cards.len(), best.whole)
         })
     }
 
@@ -490,8 +513,11 @@ fn found_cards(m: &Matcher, search: &Search, turn: Turn, pre_turn: Turn) -> Vec<
         }
         _ => vec![None; rects.len()],
     };
-    let counted: Vec<bool> = amounts.iter().map(Option::is_some).collect();
-    // (copies of a card in a photo, or tiles of a deck builder, are given a single printing)
+    // (copies of a card in a photo, or tiles of a deck builder, are given a single printing, but
+    // the ones partly under others can't be compared as a whole)
+    let counted: Vec<bool> = (amounts.iter().zip(found))
+        .map(|(amount, f)| amount.is_some() || f.covered.is_some())
+        .collect();
     let printings = m.printings(search.integral(), found, &counted);
     found
         .iter()
@@ -621,12 +647,18 @@ mod tests {
             uncertain: false,
         };
         let amounts = [Some(20), Some(0), None, Some(0), Some(1)];
-        let entries = (0..5).map(|i| (i, Rect::default(), false)).collect();
+        let entry = |entry| StackEntry {
+            entry,
+            rect: Rect::default(),
+            seen: Rect::default(),
+            shingled: false,
+        };
+        let entries = (0..5).map(entry).collect();
         let (cards, entries) = in_deck(amounts.map(card).into(), entries);
         let amounts: Vec<_> = cards.iter().map(|c| c.amount).collect();
         assert_eq!(amounts, [Some(20), None, Some(1)]);
         // (each card with its own entry)
-        let entries: Vec<_> = entries.iter().map(|e| e.0).collect();
+        let entries: Vec<_> = entries.iter().map(|e| e.entry).collect();
         assert_eq!(entries, [0, 2, 4]);
     }
 
