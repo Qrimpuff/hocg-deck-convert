@@ -23,10 +23,12 @@ mod labels;
 mod matcher;
 mod outlines;
 mod partial;
+mod problems;
 mod progress;
 mod quad;
 mod rect;
 mod search;
+mod segments;
 mod shingles;
 mod shrink;
 mod stacks;
@@ -36,15 +38,15 @@ mod whole;
 
 use hocg_fan_sim_assets_model::CardsDatabase;
 pub use image::RgbImage;
-use image::imageops;
+use image::{GrayImage, imageops};
 use matcher::{Found, Matcher};
+pub use problems::Problem;
 use progress::{Progress, Work};
 use rect::Rect;
 use search::Search;
 pub use shrink::Shrink;
 use stacks::{Card, Stacks};
 use std::sync::Arc;
-pub use unread::Reason;
 
 /// With fewer cards, the picture may be sideways (e.g. a photo taken in portrait of cards in
 /// landscape): it is also read turned a quarter turn each way.
@@ -81,17 +83,12 @@ pub struct FoundCard {
     pub stacked: u32,
     /// the card recognition was borderline and should be double-checked
     pub uncertain: bool,
-    /// what made it uncertain, if something is wrong with the picture there
-    pub reason: Option<Reason>,
 }
 
-/// A card that seems to be in a picture, but that could not be recognized.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MissedCard {
-    /// where it is, like a card found
-    pub rect: [f32; 4],
-    pub angle: f32,
-    pub reason: Reason,
+/// A card that seems to be in a picture, but that could not be recognized: where it is, and why.
+struct MissedCard {
+    rect: [f32; 4],
+    reason: Problem,
 }
 
 /// Precomputed card-database hashes and lookup tables, reusable across pictures.
@@ -242,6 +239,8 @@ pub struct Reading {
     matcher: Arc<Matcher>,
     /// the size of the picture
     size: (u32, u32),
+    /// how light the picture is, to tell what is wrong with it
+    light: GrayImage,
     /// the picture, straightened when it is tilted
     picture: RgbImage,
     /// what is done before the search (a step each)
@@ -271,6 +270,10 @@ pub struct Reading {
     stacks: Option<(Stacks, Searched)>,
     cards: Vec<FoundCard>,
     missed: Vec<MissedCard>,
+    /// it is a photo, and what makes its uncertain cards hard to read
+    is_photo: bool,
+    doubts: Vec<Problem>,
+    problems: Vec<Problem>,
     done: bool,
     /// how many searches were started
     searches: u32,
@@ -286,6 +289,7 @@ impl Reading {
         Self {
             matcher: library.matcher,
             size: picture.dimensions(),
+            light: imageops::grayscale(&picture),
             pre_turn: Turn::Upright,
             pre_size: picture.dimensions(),
             picture,
@@ -303,6 +307,9 @@ impl Reading {
             stacks: None,
             cards: vec![],
             missed: vec![],
+            is_photo: false,
+            doubts: vec![],
+            problems: vec![],
             done: false,
             searches: 0,
             progress: Progress::default(),
@@ -369,8 +376,7 @@ impl Reading {
         if let Some((stacks, _)) = &mut self.stacks {
             if stacks.step() {
                 self.add_copies();
-                self.drop_counted();
-                self.done = true;
+                self.finish();
             }
             return self.done;
         }
@@ -396,6 +402,8 @@ impl Reading {
         }
         if is_read {
             let unread = search.unread().to_vec();
+            self.is_photo = search.is_photo();
+            self.doubts = search.doubts().iter().copied().flatten().collect();
             let (mut cards, entries) = in_deck(
                 found_cards(&self.matcher, &search, &searched),
                 (found.iter())
@@ -421,12 +429,11 @@ impl Reading {
             self.cards = cards;
             self.missed = (unread.iter())
                 .map(|unread| {
-                    let (mut rect, mut angle) = (unread.rect.into(), unread.rect.a);
+                    let (mut rect, mut angle) = (unread.rect.into(), 0.0);
                     let place = (&mut rect, &mut angle);
                     place_in_picture(place, &searched, &self.straightened, self.size);
                     MissedCard {
                         rect,
-                        angle,
                         reason: unread.reason,
                     }
                 })
@@ -455,9 +462,8 @@ impl Reading {
             });
         }
         self.empty.clear();
-        self.done = self.stacks.is_none();
-        if self.done {
-            self.drop_counted();
+        if self.stacks.is_none() {
+            self.finish();
         }
         self.done
     }
@@ -610,7 +616,6 @@ impl Reading {
                 amount: None,
                 stacked: copies,
                 uncertain: false,
-                reason: None,
             };
             place_in_picture(
                 (&mut card.rect, &mut card.angle),
@@ -632,6 +637,17 @@ impl Reading {
             .collect();
     }
 
+    /// Tells what is wrong with the picture, the last thing done.
+    fn finish(&mut self) {
+        self.drop_counted();
+        let light = std::mem::take(&mut self.light);
+        if self.is_photo {
+            let missed: Vec<Problem> = self.missed.iter().map(|missed| missed.reason).collect();
+            self.problems = problems::problems(&light, &self.cards, &missed, &self.doubts);
+        }
+        self.done = true;
+    }
+
     /// Forgets the cards missed that are the copies of one found after all.
     fn drop_counted(&mut self) {
         let center = |[x, y, w, h]: [f32; 4]| (x + w / 2.0, y + h / 2.0);
@@ -643,7 +659,7 @@ impl Reading {
                 let far = (x - cx).hypot(y - cy) / card.rect[2].min(card.rect[3]);
                 let fan = match card.stacked {
                     1 => ON_CARD,
-                    copies if missed.reason == Reason::Covered => {
+                    copies if missed.reason == Problem::Overlapping => {
                         ON_COPIES.max(COPY * copies as f32)
                     }
                     copies => ON_CARD.max(COPY * copies as f32),
@@ -703,10 +719,9 @@ impl Reading {
         self.stacks.is_some()
     }
 
-    /// The cards that seem to be in the picture but could not be recognized, with what makes them
-    /// hard to read (when done).
-    pub fn missed(&self) -> &[MissedCard] {
-        &self.missed
+    /// What is wrong with the picture, if some of its cards were likely not recognized (when done).
+    pub fn problems(&self) -> &[Problem] {
+        &self.problems
     }
 
     /// The cards in the picture, row by row (when done).
@@ -784,8 +799,7 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
         .iter()
         .zip(amounts)
         .zip(printings)
-        .zip(search.doubts())
-        .map(|(((f, amount), printing), &reason)| {
+        .map(|((f, amount), printing)| {
             let entry = &m.index.entries[printing];
             let r = f.rect;
             FoundCard {
@@ -796,7 +810,6 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
                 amount,
                 stacked: 1,
                 uncertain: f.uncertain,
-                reason,
             }
         })
         .collect()
@@ -921,7 +934,6 @@ mod tests {
             amount,
             stacked: 1,
             uncertain: false,
-            reason: None,
         };
         let amounts = [Some(20), Some(0), None, Some(0), Some(1)];
         let entry = |entry| StackEntry {

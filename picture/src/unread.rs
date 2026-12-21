@@ -9,28 +9,16 @@
 use crate::grid::median_size;
 use crate::matcher::Found;
 use crate::outlines::Outline;
+use crate::problems::Problem;
 use crate::quad::Quad;
 use crate::rect::Rect;
 use image::RgbImage;
-
-/// Why a card could not be recognized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Reason {
-    /// a light reflects on it, or it shines
-    Glare,
-    /// the picture is not sharp there
-    Blurry,
-    /// other cards are over most of it
-    Covered,
-    /// there are not enough pixels to see it
-    Small,
-}
 
 /// A place where a card seems to be.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Unread {
     pub rect: Rect,
-    pub reason: Reason,
+    pub reason: Problem,
 }
 
 /// How much of the sides of an outline must be on lines (from 0 to 4).
@@ -176,22 +164,22 @@ impl Usual {
 
     /// What makes a place hard to read, if anything does. (A card that is paler than the others
     /// can be under a light, or only have a pale artwork: it is only told of a place not read.)
-    fn reason(&self, looks: &Looks, is_read: bool) -> Option<Reason> {
+    fn reason(&self, looks: &Looks, is_read: bool) -> Option<Problem> {
         let many = looks.lines >= LINES;
         let is_drawing = looks.contrast >= DRAWING || looks.sharp >= DRAWN;
         if looks.contrast < CONTRAST || looks.sharp < PLAIN {
             // (a paper, a box)
             None
         } else if looks.bright >= if many { GLARE_ON_MANY } else { GLARE } && !is_drawing {
-            Some(Reason::Glare)
+            Some(Problem::Glare)
         } else if many {
-            Some(Reason::Covered)
+            Some(Problem::Overlapping)
         } else if !is_read && looks.dark >= WASHED_OUT && looks.dark >= self.dark + LIGHTER {
-            Some(Reason::Glare)
+            Some(Problem::Glare)
         } else if looks.sharp < SHARP && self.sharp.is_none_or(|sharp| sharp < OTHERS_SHARP) {
-            Some(Reason::Blurry)
+            Some(Problem::Blurry)
         } else if self.cw < SMALL {
-            Some(Reason::Small)
+            Some(Problem::Small)
         } else {
             None
         }
@@ -200,7 +188,7 @@ impl Usual {
 
 /// What makes each uncertain card hard to read, if anything wrong with the picture does (not the
 /// other cards over it: a fanned row is fine).
-pub(crate) fn doubts(img: &RgbImage, found: &[Found]) -> Vec<Option<Reason>> {
+pub(crate) fn doubts(img: &RgbImage, found: &[Found]) -> Vec<Option<Problem>> {
     if found.iter().all(|f| !f.uncertain) {
         return vec![None; found.len()];
     }
@@ -276,7 +264,7 @@ mod tests {
     const NEXT: Rect = Rect::upright(170.0, 30.0, 120.0, 168.0);
 
     /// What is told of something next to a card found.
-    fn told(next: &RgbImage, rect: Rect) -> Vec<Reason> {
+    fn told(next: &RgbImage, rect: Rect) -> Vec<Problem> {
         let mut img = RgbImage::from_pixel(320, 440, Rgb([90; 3]));
         imageops::overlay(&mut img, &blocks(120, 168, 1), 20, 30);
         imageops::overlay(&mut img, next, rect.x as i64, rect.y as i64);
@@ -315,7 +303,7 @@ mod tests {
             // (a card that is not too bright elsewhere)
             *pixel = Rgb(pixel.0.map(|v| lit(50 + v / 2)));
         }
-        assert_eq!(told(&card, NEXT), [Reason::Glare]);
+        assert_eq!(told(&card, NEXT), [Problem::Glare]);
     }
 
     #[test]
@@ -327,7 +315,7 @@ mod tests {
                 _ => Rgb(pixel.0.map(|v| 60 + v / 3)),
             };
         }
-        assert_eq!(told(&cards, NEXT), [Reason::Covered]);
+        assert_eq!(told(&cards, NEXT), [Problem::Overlapping]);
     }
 
     #[test]

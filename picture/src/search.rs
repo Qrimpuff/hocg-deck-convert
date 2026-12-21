@@ -21,10 +21,11 @@ use crate::grid::{art_scan_windows, grid_hypotheses, median_size, sizes};
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, ART_NEAR, Found, Matcher};
 use crate::outlines::Outline;
+use crate::problems::Problem;
 use crate::progress::Work;
 use crate::rect::{CARD_RATIO, Rect};
 use crate::shingles::Shingles;
-use crate::unread::{Reason, Unread, doubts, unread};
+use crate::unread::{Unread, doubts, unread};
 use image::RgbImage;
 
 /// Turned rectangles are tried when their sides are on edges this much (the cards turned are
@@ -135,7 +136,7 @@ pub struct Search {
     /// the cards not recognized
     unread: Vec<Unread>,
     /// what makes the uncertain cards found hard to read
-    doubts: Vec<Option<Reason>>,
+    doubts: Vec<Option<Problem>>,
 }
 
 enum Stage {
@@ -361,7 +362,7 @@ impl Search {
     }
 
     /// What makes each card found hard to read, when it is uncertain (when done).
-    pub(crate) fn doubts(&self) -> &[Option<Reason>] {
+    pub(crate) fn doubts(&self) -> &[Option<Problem>] {
         &self.doubts
     }
 
