@@ -5,6 +5,7 @@
 //! `art.bin`, made from the images of the card database (see `examples/art_table.rs`), by the
 //! `img_hash` of the illustrations.
 
+use crate::field::{Areas, Fields};
 use crate::integral::Integral;
 use crate::rect::Rect;
 use hocg_fan_sim_assets_model::ArtHash;
@@ -19,79 +20,109 @@ const CP: usize = 6;
 const ORI: usize = 4;
 const DIMS: usize = CX * CY * ORI;
 
-/// Fast polynomial `atan2` (max error ~1e-5 rad) avoiding libm overhead in tight gradient loops.
+/// The directions of the lines of some samples (as 4 bins over a half turn), by how much the light
+/// changes to the right and down: the first bin of each, how much it is in the next one, and how
+/// much it changes. (Without branches, for several samples at once. The arc tangent is a
+/// polynomial, off by 1e-5 radians at most.)
 #[inline]
-pub(crate) fn atan2_fast(y: f32, x: f32) -> f32 {
-    let (ax, ay) = (x.abs(), y.abs());
-    let (mx, mn) = (ax.max(ay), ax.min(ay));
-    let a = mn / mx.max(1e-30);
-    let s = a * a;
-    let mut r = ((-0.046_496_475 * s + 0.159_314_22) * s - 0.327_622_76) * s * a + a;
-    if ay > ax {
-        r = std::f32::consts::FRAC_PI_2 - r;
+pub(crate) fn directions<const N: usize>(
+    right: &[f32; N],
+    down: &[f32; N],
+) -> ([u32; N], [f32; N], [f32; N]) {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let mut bins = [0u32; N];
+    let mut next = [0.0f32; N];
+    let mut change = [0.0f32; N];
+    for i in 0..N {
+        let (x, y) = (right[i], down[i]);
+        let (ax, ay) = (x.abs(), y.abs());
+        let steep = ay > ax;
+        let (most, least) = if steep { (ay, ax) } else { (ax, ay) };
+        let a = least / (most + 1e-30);
+        let s = a * a;
+        let angle = ((-0.046_496_475 * s + 0.159_314_22) * s - 0.327_622_76) * s * a + a;
+        let angle = if steep { FRAC_PI_2 - angle } else { angle };
+        let angle = if x * y < 0.0 { PI - angle } else { angle };
+        let bin = angle * (ORI as f32 / PI);
+        let first = bin as u32;
+        bins[i] = first;
+        next[i] = bin - first as f32;
+        change[i] = (x * x + y * y).sqrt();
     }
-    if x < 0.0 {
-        r = std::f32::consts::PI - r;
+    (bins, next, change)
+}
+
+/// How much the light changes to the right and down at the samples of a row (not at the ones on
+/// the sides of the picture).
+#[inline]
+pub(crate) fn changes<const N: usize>(light: &[f32], row: usize) -> ([f32; N], [f32; N]) {
+    let (rows, _) = light.as_chunks::<N>();
+    let (mut right, mut down) = ([0.0f32; N], [0.0f32; N]);
+    let at = &rows[row];
+    for i in 1..N - 1 {
+        right[i] = at[i + 1] - at[i - 1];
     }
-    if y < 0.0 {
-        r = -r;
+    if row > 0 && row + 1 < rows.len() {
+        let (above, below) = (&rows[row - 1], &rows[row + 1]);
+        for i in 0..N {
+            down[i] = below[i] - above[i];
+        }
     }
-    r
+    (right, down)
 }
 
 /// Computes orientation histograms and cell gradient sums from `48 x 36` light samples.
 fn histograms(light: &[f32; 48 * 36]) -> ([f32; DIMS], [f32; CX * CY], Activity) {
-    let (cols, rows) = art_hash::SAMPLES;
-    let mut hist = [0f32; DIMS];
+    const W: usize = CX * CP;
+    let mut hist = [[0f32; ORI]; CX * CY];
     let mut cell_gradient = [0f32; CX * CY];
-    let bins_per_radian = ORI as f32 / std::f32::consts::PI;
-    for y in 0..rows {
-        let row = y * cols;
-        for x in 0..cols {
-            let gx = if x > 0 && x + 1 < cols {
-                light[row + x + 1] - light[row + x - 1]
-            } else {
-                0.0
-            };
-            let gy = if y > 0 && y + 1 < rows {
-                light[row + cols + x] - light[row - cols + x]
-            } else {
-                0.0
-            };
-            let sq = gx * gx + gy * gy;
-            if sq == 0.0 {
-                continue;
+    for (cy, (hist, cell_gradient)) in (hist.as_chunks_mut::<CX>().0.iter_mut())
+        .zip(cell_gradient.as_chunks_mut::<CX>().0)
+        .enumerate()
+    {
+        // (the columns of the cells of a row first, all at once)
+        let mut columns = [[0f32; W]; ORI];
+        for y in cy * CP..(cy + 1) * CP {
+            let (right, down) = changes::<W>(light, y);
+            let (bins, next, change) = directions(&right, &down);
+            for (ori, column) in columns.iter_mut().enumerate() {
+                let (first, second) = (ori as u32, (ori + ORI - 1) as u32 % ORI as u32);
+                for x in 0..W {
+                    let bin = bins[x] % ORI as u32;
+                    let is_first = if bin == first { 1.0 - next[x] } else { 0.0 };
+                    let is_next = if bin == second { next[x] } else { 0.0 };
+                    column[x] += (is_first + is_next) * change[x];
+                }
             }
-            let gradient = sq.sqrt();
-            let cell = y / CP * CX + x / CP;
-            cell_gradient[cell] += gradient;
-            let mut angle = atan2_fast(gy, gx);
-            if angle < 0.0 {
-                angle += std::f32::consts::PI;
+        }
+        for cx in 0..CX {
+            for ori in 0..ORI {
+                hist[cx][ori] = columns[ori][cx * CP..(cx + 1) * CP].iter().sum();
             }
-            let bin = angle * bins_per_radian;
-            let b0 = (bin as usize) & (ORI - 1);
-            let b1 = (b0 + 1) & (ORI - 1);
-            let w1 = bin - bin.floor();
-            hist[cell * ORI + b0] += (1.0 - w1) * gradient;
-            hist[cell * ORI + b1] += w1 * gradient;
+            cell_gradient[cx] = hist[cx].iter().sum();
         }
     }
+    let hist: [f32; DIMS] = std::array::from_fn(|i| hist[i / ORI][i % ORI]);
+    let activity = activity(&cell_gradient);
+    (hist, cell_gradient, activity)
+}
+
+/// How much detail there is, by how much the light changes in each cell.
+fn activity(cell_gradient: &[f32; CX * CY]) -> Activity {
     let inv_cell = 1.0 / (CP * CP) as f32;
     let mut active_cells = 0usize;
     let mut grad_sum = 0.0f32;
-    for &g in &cell_gradient {
+    for &g in cell_gradient {
         let m = g * inv_cell;
         if m >= 4.0 {
             active_cells += 1;
         }
         grad_sum += m;
     }
-    let activity = Activity {
+    Activity {
         active_cells,
         mean_gradient: grad_sum / (CX * CY) as f32,
-    };
-    (hist, cell_gradient, activity)
+    }
 }
 
 /// Normalizes and quartile-quantizes `8 * 6 * 4` orientation histograms into an [`ArtHash`].
@@ -156,6 +187,69 @@ pub(crate) fn hash_if_active(
         .then(|| quantize(hist))
 }
 
+/// Like [`hash_if_active`], for one of many windows of a size, moved a bit: with where it is.
+pub(crate) fn hash_window(
+    fields: &mut Fields,
+    img: &Integral,
+    window: &Rect,
+    min_active: usize,
+    min_grad: f32,
+) -> Option<(ArtHash, Rect)> {
+    const FIELD: Areas<CX, CY> = Areas {
+        cell: CP,
+        part: art_hash::WINDOW,
+        inside: false,
+        light: |light| light,
+        precision: 256.0,
+    };
+    let Some((window, changes)) = fields.changes(img, window, &FIELD) else {
+        return Some((hash_if_active(img, window, min_active, min_grad)?, *window));
+    };
+    let cells = changes.as_flattened();
+    let activity = activity(&std::array::from_fn(|i| cells[i].iter().sum()));
+    (activity.active_cells >= min_active && activity.mean_gradient >= min_grad).then(|| {
+        let hist = std::array::from_fn(|i| cells[i / ORI][i % ORI]);
+        (quantize(hist), window)
+    })
+}
+
+/// Some artworks, to find how far the closest one is faster: their hashes as words.
+pub(crate) struct Screen(Vec<([u64; 3], [u64; 3])>);
+
+/// Artworks with more different first bits than this (out of 192, about half are by chance) are
+/// never close.
+const FAR_BITS: u32 = 84;
+
+impl Screen {
+    pub(crate) fn new(arts: &[ArtHash]) -> Self {
+        Self(arts.iter().map(Self::words).collect())
+    }
+
+    fn words(art: &ArtHash) -> ([u64; 3], [u64; 3]) {
+        let bytes = art.to_bytes();
+        let word = |i: usize| u64::from_le_bytes(bytes.as_chunks::<8>().0[i]);
+        ([0, 1, 2].map(word), [3, 4, 5].map(word))
+    }
+
+    /// The distance to the closest one (see [`ArtHash::dist`]), if one is close.
+    pub(crate) fn closest(&self, art: &ArtHash) -> Option<u32> {
+        let (a, b) = Self::words(art);
+        let count = |a: &[u64; 3], b: &[u64; 3]| {
+            (a[0] ^ b[0]).count_ones() + (a[1] ^ b[1]).count_ones() + (a[2] ^ b[2]).count_ones()
+        };
+        let mut closest = u32::MAX;
+        for (other_a, other_b) in &self.0 {
+            let first = count(&a, other_a);
+            if first > FAR_BITS {
+                continue;
+            }
+            let others = 2 * (count(&a, other_b) + count(&b, other_a)) + count(&b, other_b);
+            closest = closest.min(4 * first + others);
+        }
+        (closest < u32::MAX).then(|| closest.saturating_sub(2 * DIMS as u32))
+    }
+}
+
 /// The key of an `img_hash` in `art.bin` (FNV-1a).
 pub fn key(img_hash: &str) -> u64 {
     img_hash.bytes().fold(0xcbf29ce484222325, |h, b| {
@@ -206,7 +300,24 @@ mod tests {
             &Integral::new(&card),
             &Rect::upright(0.0, 0.0, 630.0, 880.0),
         );
-        assert_eq!(here, ArtHash::of_image(630, 880, card.as_raw()));
+        // (the light is rounded a bit differently: some of the values near a limit are over it)
+        let there = ArtHash::of_image(630, 880, card.as_raw());
+        assert!(here.dist(&there) <= 12, "{}", here.dist(&there));
+    }
+
+    #[test]
+    fn the_closest_artwork_is_as_far_as_by_its_hash() {
+        let arts: Vec<ArtHash> = (ArtTable::bundled().0.as_chunks::<RECORD>().0.iter())
+            .take(41)
+            .filter_map(|record| ArtHash::from_bytes(&record[8..]))
+            .collect();
+        let screen = Screen::new(&arts[..40]);
+        for art in &arts {
+            let closest = (arts[..40].iter()).map(|other| art.dist(other)).min();
+            let found = screen.closest(art);
+            assert!(found == closest || closest > Some(300) && found > closest || found.is_none());
+            assert!(found.is_some() || closest > Some(300));
+        }
     }
 
     #[test]

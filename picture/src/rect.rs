@@ -68,6 +68,26 @@ impl Rect {
         self.intersection(o) / self.area().min(o.area())
     }
 
+    /// The same for rectangles turned very differently (about).
+    pub fn overlap_turned(&self, o: &Rect) -> f32 {
+        const POINTS: usize = 8;
+        let (small, large) = if self.area() <= o.area() {
+            (self, o)
+        } else {
+            (o, self)
+        };
+        let (sin, cos) = large.a.to_radians().sin_cos();
+        let (cx, cy) = large.at(0.0, 0.0);
+        let at = |i: usize| (i as f32 + 0.5) / POINTS as f32 - 0.5;
+        let is_on = |i: &usize| {
+            let (x, y) = small.at(at(i % POINTS) * small.w, at(i / POINTS) * small.h);
+            let (dx, dy) = (x - cx, y - cy);
+            (dx * cos + dy * sin).abs() <= large.w / 2.0
+                && (dy * cos - dx * sin).abs() <= large.h / 2.0
+        };
+        (0..POINTS * POINTS).filter(is_on).count() as f32 / (POINTS * POINTS) as f32
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
     }

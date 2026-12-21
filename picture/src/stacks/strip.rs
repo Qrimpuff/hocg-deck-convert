@@ -1,6 +1,6 @@
 //! Strip correlation, feature extraction, and logistic-regression odds for stacked copies.
 
-use super::view::View;
+use super::view::{FIXED, View};
 use super::{
     ARTWORK_BLOCKS, BLOCKS, CLEAR, COVERED, DISTINCT, ENOUGH_BLOCKS, FEW_BLOCKS_PENALTY,
     FINE_SIDES, MAX_SHIFT, MAX_STRIP, MIN_BLOCKS, MIN_STRIP, NOISE, OTHER_ARTWORK,
@@ -29,107 +29,121 @@ impl Match {
     }
 }
 
-/// Precomputed per-row statistics for one side of a block comparison.
-#[derive(Clone, Copy, Default)]
-struct RowStat {
-    sum: [f32; 3],
-    sq: f32,
-    row_sq: f32,
-}
-
-impl RowStat {
-    #[inline]
-    fn of_row(pixels: &[[f32; 3]], inv_n: f32) -> Self {
-        let mut sum = [0.0f32; 3];
-        let mut sq = 0.0f32;
-        for p in pixels {
-            sum[0] += p[0];
-            sum[1] += p[1];
-            sum[2] += p[2];
-            sq += p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
-        }
-        let row_sq = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]) * inv_n;
-        Self { sum, sq, row_sq }
-    }
-}
-
-/// Sums of the pixels of a block, of the card on top (a) and of a copy (b).
+/// Sums of the pixels of some rows of a block: of their colors, of their squares, and of the
+/// squares of the averages of the rows.
 #[derive(Clone, Copy, Default)]
 struct Sums {
-    aa: f32,
-    bb: f32,
-    ab: f32,
-    /// the same for the averages of the rows
-    rows: [f32; 3],
-    a: [f32; 3],
-    b: [f32; 3],
+    colors: [f64; 3],
+    squares: f64,
+    rows: f64,
 }
 
 impl Sums {
     #[inline]
-    fn add_row_with_stats(
-        &mut self,
-        top: &[[f32; 3]],
-        copy: &[[f32; 3]],
-        ts: &RowStat,
-        cs: &RowStat,
-        inv_n: f32,
-    ) {
-        let mut acc = [0.0f32; 4];
-        let (a_chunks, a_rem) = top.as_flattened().as_chunks::<4>();
-        let (b_chunks, b_rem) = copy.as_flattened().as_chunks::<4>();
-        for (a, b) in a_chunks.iter().zip(b_chunks) {
-            acc[0] += a[0] * b[0];
-            acc[1] += a[1] * b[1];
-            acc[2] += a[2] * b[2];
-            acc[3] += a[3] * b[3];
+    fn since(&self, before: &Self) -> ([f32; 3], f32, f32) {
+        (
+            std::array::from_fn(|c| (self.colors[c] - before.colors[c]) as f32),
+            (self.squares - before.squares) as f32,
+            (self.rows - before.rows) as f32,
+        )
+    }
+}
+
+/// The rows of a block of the card on top, or of its copies.
+#[derive(Default)]
+struct Rows {
+    /// the first one
+    base: i32,
+    /// the sums of the ones before each
+    sums: Vec<Sums>,
+    /// the colors of each
+    colors: Vec<[f32; 3]>,
+    /// how many can be seen from each one
+    seen: Vec<usize>,
+}
+
+impl Rows {
+    /// The rows from `base` to `end`, and the columns from `c0` to `c1` of a view.
+    fn read(&mut self, view: &View, (base, end): (i32, i32), (c0, c1): (usize, usize)) {
+        self.base = base;
+        self.sums.clear();
+        self.colors.clear();
+        self.seen.clear();
+        let mut sums = Sums::default();
+        for row in base..end {
+            self.sums.push(sums);
+            let pixels = view.fixed_row(row, c0, c1);
+            self.seen.push(pixels.is_some().into());
+            let (mut colors, mut squares) = ([0i32; 3], 0i32);
+            for p in pixels.unwrap_or_default() {
+                for c in 0..3 {
+                    colors[c] += i32::from(p[c]);
+                    squares += i32::from(p[c]) * i32::from(p[c]);
+                }
+            }
+            let colors = colors.map(|c| c as f32 / FIXED);
+            self.colors.push(colors);
+            let row = colors.iter().map(|c| c * c).sum::<f32>() / (c1 - c0) as f32;
+            for c in 0..3 {
+                sums.colors[c] += f64::from(colors[c]);
+            }
+            sums.squares += f64::from(squares) / f64::from(FIXED * FIXED);
+            sums.rows += f64::from(row);
         }
-        let mut ab = (acc[0] + acc[1]) + (acc[2] + acc[3]);
-        for (&a, &b) in a_rem.iter().zip(b_rem) {
-            ab += a * b;
-        }
-        self.aa += ts.sq;
-        self.bb += cs.sq;
-        self.ab += ab;
-        self.rows[0] += ts.row_sq;
-        self.rows[1] += cs.row_sq;
-        self.rows[2] +=
-            (ts.sum[0] * cs.sum[0] + ts.sum[1] * cs.sum[1] + ts.sum[2] * cs.sum[2]) * inv_n;
-        for k in 0..3 {
-            self.a[k] += ts.sum[k];
-            self.b[k] += cs.sum[k];
+        self.sums.push(sums);
+        for i in (0..self.seen.len().saturating_sub(1)).rev() {
+            if self.seen[i] > 0 {
+                self.seen[i] += self.seen[i + 1];
+            }
         }
     }
 
-    /// The match of the rows added since `before` (`n` pixels).
+    /// The index of a row, and how many can be seen from it.
     #[inline]
-    fn since(&self, before: &Sums, n: f32) -> Match {
+    fn from(&self, row: i32) -> (usize, usize) {
+        let i = usize::try_from(row - self.base).unwrap_or(usize::MAX);
+        (i, self.seen.get(i).copied().unwrap_or(0))
+    }
+}
+
+/// What two rows have in common, and their averages.
+#[inline]
+fn in_common(a: &[[i16; 3]], b: &[[i16; 3]]) -> i32 {
+    (a.as_flattened().iter().zip(b.as_flattened()))
+        .map(|(&a, &b)| i32::from(a) * i32::from(b))
+        .sum()
+}
+
+impl Match {
+    /// Of the sums of the rows of a block (`n` pixels) of the card on top and of a copy, and of
+    /// what their pixels and the averages of their rows have in common.
+    #[inline]
+    fn new(
+        (a, aa, rows_a): ([f32; 3], f32, f32),
+        (b, bb, rows_b): ([f32; 3], f32, f32),
+        ab: f32,
+        rows_ab: f32,
+        n: f32,
+    ) -> Self {
         let inv_n = 1.0 / n;
-        let (aa, bb, ab) = (
-            self.aa - before.aa,
-            self.bb - before.bb,
-            self.ab - before.ab,
-        );
-        let rows: [f32; 3] = std::array::from_fn(|k| self.rows[k] - before.rows[k]);
         let (mut va, mut vb, mut cov) = (aa, bb, ab);
         let mut mean = [0.0f32; 3];
         let mut color_sum = 0.0f32;
         for k in 0..3 {
-            let (a, b) = (self.a[k] - before.a[k], self.b[k] - before.b[k]);
-            va -= a * a * inv_n;
-            vb -= b * b * inv_n;
-            cov -= a * b * inv_n;
-            let diff = a - b;
+            va -= a[k] * a[k] * inv_n;
+            vb -= b[k] * b[k] * inv_n;
+            cov -= a[k] * b[k] * inv_n;
+            let diff = a[k] - b[k];
             mean[k] = diff * inv_n;
             color_sum += diff.abs();
         }
         let gray = (mean[0] + mean[1] + mean[2]) / 3.0;
         let tint =
             ((mean[0] - gray).powi(2) + (mean[1] - gray).powi(2) + (mean[2] - gray).powi(2)).sqrt();
-        Match {
+        Self {
             art: (
-                2.0 * (ab - rows[2]) * inv_n,
-                (aa - rows[0] + bb - rows[1]) * inv_n,
+                2.0 * (ab - rows_ab) * inv_n,
+                (aa - rows_a + bb - rows_b) * inv_n,
             ),
             all: (2.0 * cov * inv_n, (va + vb) * inv_n),
             color: color_sum * inv_n / 3.0,
@@ -142,12 +156,59 @@ impl Sums {
 /// Reusable scratch buffers for `next_strip` to avoid large per-call heap allocations.
 #[derive(Default)]
 pub(super) struct Scratch {
-    matches: Vec<[Option<(f32, Match)>; BLOCKS]>,
-    shift_max: Vec<[Option<(f32, Match)>; BLOCKS]>,
-    close: Vec<[Option<(f32, Match)>; BLOCKS]>,
-    sums: Vec<Sums>,
-    card_stats: Vec<Option<RowStat>>,
-    copy_stats: Vec<Option<RowStat>>,
+    matches: Vec<[Match; BLOCKS]>,
+    /// the scores of the matches
+    scores: Vec<[f32; BLOCKS]>,
+    shift_max: Vec<Best>,
+    close: Vec<Best>,
+    card: Rows,
+    copy: Rows,
+    /// what the rows before each have in common, and the averages of the rows
+    common: Vec<(i64, f32)>,
+}
+
+/// The best scores of some matches by block, and which matches they are.
+#[derive(Clone, Copy)]
+struct Best {
+    /// (the lowest one when the block can't be seen)
+    scores: [f32; BLOCKS],
+    of: [u32; BLOCKS],
+}
+
+impl Best {
+    const NONE: Self = Self {
+        scores: [f32::NEG_INFINITY; BLOCKS],
+        of: [0; BLOCKS],
+    };
+
+    /// The ones of a match.
+    #[inline]
+    fn of(scores: &[[f32; BLOCKS]], i: usize) -> Self {
+        Self {
+            scores: scores[i],
+            of: [i as u32; BLOCKS],
+        }
+    }
+
+    #[inline]
+    fn or(&mut self, other: &Self) {
+        for b in 0..BLOCKS {
+            let better = other.scores[b] > self.scores[b];
+            self.scores[b] = if better {
+                other.scores[b]
+            } else {
+                self.scores[b]
+            };
+            self.of[b] = if better { other.of[b] } else { self.of[b] };
+        }
+    }
+
+    /// The score and the match of a block, if it can be seen.
+    #[inline]
+    fn get(&self, matches: &[[Match; BLOCKS]], b: usize) -> Option<(f32, Match)> {
+        let score = self.scores[b];
+        (score > f32::NEG_INFINITY).then(|| (score, matches[self.of[b] as usize][b]))
+    }
 }
 
 /// A strip of a copy, compared with the card on top.
@@ -379,15 +440,6 @@ fn slanted(slant: i32, b: usize) -> i32 {
 }
 
 #[inline]
-fn max_scored(a: Option<(f32, Match)>, b: Option<(f32, Match)>) -> Option<(f32, Match)> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(if y.0 > x.0 { y } else { x }),
-        (a, None) => a,
-        (None, b) => b,
-    }
-}
-
-#[inline]
 fn worst_score(scores: &[f32], n: usize) -> f32 {
     let mut a = f32::INFINITY;
     let mut b = f32::INFINITY;
@@ -442,8 +494,11 @@ pub(super) fn next_strip(
     let (first, last) = (sides[0], sides[n_sides - 1]);
 
     let total_entries = n_widths * SHIFTS * n_sides;
-    scratch.matches.clear();
-    scratch.matches.resize(total_entries, [None; BLOCKS]);
+    scratch
+        .matches
+        .resize(total_entries, [Match::default(); BLOCKS]);
+    scratch.scores.clear();
+    (scratch.scores).resize(total_entries, [f32::NEG_INFINITY; BLOCKS]);
 
     // Process one block at a time so card/copy per-row stats are computed once and stay in L1.
     for b in 0..BLOCKS {
@@ -466,15 +521,7 @@ pub(super) fn next_strip(
                 view.side + top + last,
             )
         };
-        let card_base = card_min.min(card_max);
-        let card_len = (card_max - card_base).max(0) as usize;
-        scratch.card_stats.clear();
-        scratch.card_stats.resize(card_len, None);
-        for (i, slot) in scratch.card_stats.iter_mut().enumerate() {
-            if let Some(px) = view.row(card_base + i as i32, c0, c1) {
-                *slot = Some(RowStat::of_row(px, inv_block_len));
-            }
-        }
+        (scratch.card).read(view, (card_min, card_max), (c0, c1));
 
         // Copy rows used by this block across all widths:
         let (copy_base, copy_end) = if self_pair {
@@ -488,7 +535,6 @@ pub(super) fn next_strip(
                 edge_row + last + max_width,
             )
         };
-        let copy_len = (copy_end - copy_base).max(0) as usize;
 
         for s in 0..SHIFTS {
             let sh = shift + s as i32 - MAX_SHIFT;
@@ -496,13 +542,7 @@ pub(super) fn next_strip(
                 continue;
             }
             let (mc0, mc1) = ((c0 as i32 + sh) as usize, (c1 as i32 + sh) as usize);
-            scratch.copy_stats.clear();
-            scratch.copy_stats.resize(copy_len, None);
-            for (i, slot) in scratch.copy_stats.iter_mut().enumerate() {
-                if let Some(px) = view.row(copy_base + i as i32, mc0, mc1) {
-                    *slot = Some(RowStat::of_row(px, inv_block_len));
-                }
-            }
+            (scratch.copy).read(view, (copy_base, copy_end), (mc0, mc1));
 
             for w in 0..n_widths {
                 let width = MIN_STRIP + w as i32;
@@ -521,29 +561,22 @@ pub(super) fn next_strip(
                 } else {
                     (edge_row + first + covered, edge_row + last + width)
                 };
-                scratch.sums.clear();
-                scratch.sums.push(Sums::default());
-                let mut sum = Sums::default();
-                for row in from..end_row {
-                    let card_row = row - lag;
-                    let ci = (card_row - card_base) as usize;
-                    let di = (row - copy_base) as usize;
-                    let (Some(ts), Some(cs)) = (
-                        scratch.card_stats.get(ci).copied().flatten(),
-                        scratch.copy_stats.get(di).copied().flatten(),
-                    ) else {
-                        break;
-                    };
-                    let card_start = card_row as usize * view.cols;
-                    let copy_start = row as usize * view.cols;
-                    sum.add_row_with_stats(
-                        &view.pixels[card_start + c0..card_start + c1],
-                        &view.pixels[copy_start + mc0..copy_start + mc1],
-                        &ts,
-                        &cs,
-                        inv_block_len,
-                    );
-                    scratch.sums.push(sum);
+                let (card, copy) = (&scratch.card, &scratch.copy);
+                let ((first_card, seen_card), (first_copy, seen_copy)) =
+                    (card.from(from - lag), copy.from(from));
+                let seen = seen_card
+                    .min(seen_copy)
+                    .min((end_row - from).max(0) as usize);
+                scratch.common.clear();
+                scratch.common.push((0, 0.0));
+                let (mut common, mut averages) = (0, 0.0);
+                let card_rows = view.fixed_rows(from - lag, c0, c1);
+                let copy_rows = view.fixed_rows(from, mc0, mc1);
+                for (i, (a, b)) in card_rows.zip(copy_rows).take(seen).enumerate() {
+                    common += i64::from(in_common(a, b));
+                    let (a, b) = (card.colors[first_card + i], copy.colors[first_copy + i]);
+                    averages += (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) * inv_block_len;
+                    scratch.common.push((common, averages));
                 }
                 let rows = (width - covered) as usize;
                 let n = (rows * block_len) as f32;
@@ -556,14 +589,26 @@ pub(super) fn next_strip(
                         continue;
                     }
                     let start = (side - first) as usize;
-                    if let Some(end) = scratch.sums.get(start + rows) {
-                        let m = end.since(&scratch.sums[start], n);
+                    if let Some(end) = scratch.common.get(start + rows) {
+                        let before = scratch.common[start];
+                        let since = |rows_of: &Rows, first: usize| {
+                            let first = first + start;
+                            rows_of.sums[first + rows].since(&rows_of.sums[first])
+                        };
+                        let m = Match::new(
+                            since(card, first_card),
+                            since(copy, first_copy),
+                            (end.0 - before.0) as f32 / (FIXED * FIXED),
+                            end.1 - before.1,
+                            n,
+                        );
                         let sc = m.score();
                         // (under another card that isn't masked)
                         if sc < COVERED && view.maybe_covered(edge_row + side + width / 2, b) {
                             continue;
                         }
-                        scratch.matches[at(w, s, e)][b] = Some((sc, m));
+                        scratch.matches[at(w, s, e)][b] = m;
+                        scratch.scores[at(w, s, e)][b] = sc;
                     }
                 }
             }
@@ -576,21 +621,18 @@ pub(super) fn next_strip(
     let mut by_width = [f32::NEG_INFINITY; WIDTHS];
     let ws_len = n_widths * n_sides;
     scratch.shift_max.clear();
-    scratch.shift_max.resize(ws_len, [None; BLOCKS]);
+    scratch.shift_max.resize(ws_len, Best::NONE);
     scratch.close.clear();
-    scratch.close.resize(ws_len, [None; BLOCKS]);
+    scratch.close.resize(ws_len, Best::NONE);
     let offsets = slant_offsets();
 
     for s in 2..SHIFTS - 2 {
         for w in 0..n_widths {
             for e in 0..n_sides {
                 let dst = &mut scratch.shift_max[w * n_sides + e];
-                *dst = scratch.matches[at(w, s - 2, e)];
+                *dst = Best::of(&scratch.scores, at(w, s - 2, e));
                 for s2 in s - 1..=s + 2 {
-                    let src = &scratch.matches[at(w, s2, e)];
-                    for b in 0..BLOCKS {
-                        dst[b] = max_scored(dst[b], src[b]);
-                    }
+                    dst.or(&Best::of(&scratch.scores, at(w, s2, e)));
                 }
             }
         }
@@ -601,10 +643,7 @@ pub(super) fn next_strip(
                 let dst = &mut scratch.close[w * n_sides + e];
                 *dst = scratch.shift_max[w_lo * n_sides + e];
                 for w2 in w_lo + 1..=w_hi {
-                    let src = &scratch.shift_max[w2 * n_sides + e];
-                    for b in 0..BLOCKS {
-                        dst[b] = max_scored(dst[b], src[b]);
-                    }
+                    dst.or(&scratch.shift_max[w2 * n_sides + e]);
                 }
             }
         }
@@ -624,7 +663,9 @@ pub(super) fn next_strip(
                         if wb < 0 || wb as usize >= n_widths {
                             continue;
                         }
-                        if let Some((score, m)) = scratch.close[wb as usize * n_sides + e][b] {
+                        if let Some((score, m)) =
+                            scratch.close[wb as usize * n_sides + e].get(&scratch.matches, b)
+                        {
                             art0 += m.art.0;
                             art1 += m.art.1 + NOISE;
                             all0 += m.all.0;
@@ -664,7 +705,9 @@ pub(super) fn next_strip(
                             if wb < 0 || wb as usize >= n_widths {
                                 continue;
                             }
-                            if let Some((sc, m)) = scratch.close[wb as usize * n_sides + e][b] {
+                            if let Some((sc, m)) =
+                                scratch.close[wb as usize * n_sides + e].get(&scratch.matches, b)
+                            {
                                 block_scores[b] = sc;
                                 block_tints[b] = m.tint;
                                 color_sum += m.color;

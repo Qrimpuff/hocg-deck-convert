@@ -8,7 +8,9 @@ use dioxus::logger::tracing::debug;
 use dioxus::prelude::*;
 use futures::StreamExt;
 use gloo::events::{EventListener, EventListenerOptions};
-use hocg_deck_convert_picture::{FoundCard, Library, Reading, RgbImage};
+use hocg_deck_convert_picture::{
+    FoundCard, Library, MissedCard, Reading, Reason, RgbImage, Shrink,
+};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -206,6 +208,9 @@ pub fn DropOverlay() -> Element {
 /// recognized, and reading them stays fast.
 const MAX_SIZE: u32 = 1600;
 
+const NO_CARDS: &str = "No cards found in this picture. The front of the cards must be visible, \
+     sharp, and without light reflecting on them.";
+
 /// A card found in a picture.
 #[derive(Debug, Clone, PartialEq)]
 struct PictureCard {
@@ -219,12 +224,23 @@ struct PictureCard {
     unsure: bool,
     /// the card match itself was borderline and should be double-checked
     uncertain: bool,
+    /// what is wrong with the picture there, when it is
+    reason: Option<Reason>,
+}
+
+/// A place of a picture where a card seems to be, but could not be read.
+#[derive(Debug, Clone, PartialEq)]
+struct MissedPlace {
+    area: [f32; 4],
+    angle: f32,
+    reason: Reason,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct PictureImport {
     deck: DeckOrPile,
     cards: Vec<PictureCard>,
+    missed: Vec<MissedPlace>,
 }
 
 /// How an imported picture is applied to the current deck or card list.
@@ -237,6 +253,7 @@ enum ImportMode {
 /// The cards found in the last picture, and what was done with them.
 struct Shown {
     cards: Vec<PictureCard>,
+    missed: Vec<MissedPlace>,
     summary: String,
 }
 
@@ -256,6 +273,90 @@ struct ReviewCard {
     card_type: CardType,
     uncertain: bool,
     unsure: bool,
+}
+
+/// What to do about what makes some cards of a picture hard to read.
+#[derive(Debug, PartialEq)]
+struct PictureTip {
+    icon: &'static str,
+    problem: String,
+    advice: &'static str,
+}
+
+fn reason_icon(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Glare => "fa-solid fa-sun",
+        Reason::Blurry => "fa-solid fa-droplet",
+        Reason::Covered => "fa-solid fa-layer-group",
+        Reason::Small => "fa-solid fa-magnifying-glass-plus",
+    }
+}
+
+fn missed_title(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Glare => "Card not read: light reflects on it",
+        Reason::Blurry => "Card not read: it is blurry",
+        Reason::Covered => "Card not read: other cards are over it",
+        Reason::Small => "Card not read: it is too small",
+    }
+}
+
+/// Places something over a part of the picture.
+fn area_style([left, top, width, height]: [f32; 4], angle: f32) -> String {
+    format!(
+        "left: {left:.2}%; top: {top:.2}%; width: {width:.2}%; height: {height:.2}%; transform: rotate({angle:.1}deg);"
+    )
+}
+
+/// The tips for a picture, for the cards that were not read and the uncertain ones: the most
+/// common problem first, nothing when the picture is fine.
+fn picture_tips(cards: &[PictureCard], missed: &[MissedPlace]) -> Vec<PictureTip> {
+    let reasons = || (missed.iter().map(|m| m.reason)).chain(cards.iter().filter_map(|c| c.reason));
+    let mut tips: Vec<(usize, PictureTip)> = vec![];
+    for reason in [
+        Reason::Glare,
+        Reason::Covered,
+        Reason::Blurry,
+        Reason::Small,
+    ] {
+        let count = reasons().filter(|r| *r == reason).count();
+        if count == 0 {
+            continue;
+        }
+        let (on, is) = match count {
+            1 => ("1 card".to_string(), "is"),
+            _ => (format!("{count} cards"), "are"),
+        };
+        let (problem, advice) = match reason {
+            Reason::Glare => (
+                format!("Light reflects on {on}."),
+                "Move the light, or take the picture from another side.",
+            ),
+            Reason::Covered => (
+                format!("{on} {is} mostly under others."),
+                "Spread them out to show more of each.",
+            ),
+            Reason::Blurry => (
+                format!("{on} {is} blurry."),
+                "Hold still, and tap the cards on the screen to focus.",
+            ),
+            Reason::Small => (
+                format!("{on} {is} too small to read."),
+                "Get closer, or take a few pictures and use Add.",
+            ),
+        };
+        let icon = reason_icon(reason);
+        tips.push((
+            count,
+            PictureTip {
+                icon,
+                problem,
+                advice,
+            },
+        ));
+    }
+    tips.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
+    tips.into_iter().map(|(_, tip)| tip).collect()
 }
 
 /// Deduplicated flagged cards (`uncertain || unsure`) in photo order, merging flags across
@@ -331,7 +432,12 @@ fn picture_nav_cards(cards: &[PictureCard], db: &CardsDatabase) -> Vec<(CommonCa
 
 /// The cards found in a `w` x `h` picture. It is a deck if it has one oshi, otherwise a card
 /// list.
-fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> PictureImport {
+fn to_import(
+    found: &[FoundCard],
+    missed: &[MissedCard],
+    (w, h): (u32, u32),
+    db: &CardsDatabase,
+) -> PictureImport {
     let cards: Vec<_> = found
         .iter()
         .map(|f| {
@@ -364,6 +470,8 @@ fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> Picture
     let cheer_has_labels =
         has_labels || (all_upright && cheer_total > 0 && cheer_labelled * 2 >= cheer_total);
     let (w, h) = (w as f32, h as f32);
+    let in_percent =
+        |[x, y, rw, rh]: [f32; 4]| [x / w * 100.0, y / h * 100.0, rw / w * 100.0, rh / h * 100.0];
     let cards: Vec<PictureCard> = found
         .iter()
         .zip(cards)
@@ -388,13 +496,13 @@ fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> Picture
                 });
                 card.amount = f.stacked.clamp(1, allowed.max(4));
             }
-            let [x, y, rw, rh] = f.rect;
             PictureCard {
-                area: [x / w * 100.0, y / h * 100.0, rw / w * 100.0, rh / h * 100.0],
+                area: in_percent(f.rect),
                 angle: f.angle,
                 card,
                 unsure: section_labelled && f.amount.is_none() && !is_oshi,
                 uncertain: f.uncertain,
+                reason: f.reason,
             }
         })
         .collect();
@@ -404,7 +512,16 @@ fn to_import(found: &[FoundCard], w: u32, h: u32, db: &CardsDatabase) -> Picture
         false,
         db,
     );
-    PictureImport { deck, cards }
+    let missed = missed.iter().map(|m| MissedPlace {
+        area: in_percent(m.rect),
+        angle: m.angle,
+        reason: m.reason,
+    });
+    PictureImport {
+        deck,
+        cards,
+        missed: missed.collect(),
+    }
 }
 
 /// Packs cards into a deck (when there is one oshi, or zero oshis while keeping an existing deck)
@@ -493,56 +610,73 @@ async fn pause() {
     let _ = paused.await;
 }
 
-/// Decodes a picture with the browser, reduced to [`MAX_SIZE`].
+/// How many rows of a picture are taken from the browser at a time: all of a photo is too much
+/// memory for some phones.
+const ROWS: u32 = 256;
+
+/// Decodes a picture with the browser, reduced to [`MAX_SIZE`] (not by the browser: they don't all
+/// do it alike, and the cards read would depend on it).
 async fn decode(blob: &web_sys::Blob) -> Result<RgbImage, String> {
     fn error<T>(_: T) -> String {
         "This file can't be read as a picture.".into()
     }
     let window = web_sys::window().ok_or("No window")?;
-    let promise = window.create_image_bitmap_with_blob(blob).map_err(error)?;
+    // (without the colors of the screen, also not alike)
+    let options = web_sys::ImageBitmapOptions::new();
+    options.set_color_space_conversion(web_sys::ColorSpaceConversion::None);
+    let promise = window
+        .create_image_bitmap_with_blob_and_image_bitmap_options(blob, &options)
+        .map_err(error)?;
     let bitmap: web_sys::ImageBitmap = JsFuture::from(promise)
         .await
         .map_err(error)?
         .dyn_into()
         .map_err(error)?;
-    let (w, h) = (bitmap.width(), bitmap.height());
-    let scale = (MAX_SIZE as f64 / w.max(h).max(1) as f64).min(1.0);
-    let w = ((w as f64 * scale).round() as u32).max(1);
-    let h = ((h as f64 * scale).round() as u32).max(1);
-    let draw = || -> Result<_, String> {
-        let canvas: web_sys::HtmlCanvasElement = (window.document().ok_or("No document")?)
-            .create_element("canvas")
-            .map_err(error)?
-            .dyn_into()
-            .map_err(error)?;
-        canvas.set_width(w);
-        canvas.set_height(h);
-        let context: web_sys::CanvasRenderingContext2d =
-            (canvas.get_context("2d").map_err(error)?)
-                .ok_or("No canvas")?
-                .dyn_into()
-                .map_err(error)?;
-        // (not in web-sys)
-        let _ = js_sys::Reflect::set(&context, &"imageSmoothingQuality".into(), &"high".into());
-        context
-            .draw_image_with_image_bitmap_and_dw_and_dh(&bitmap, 0.0, 0.0, w as f64, h as f64)
-            .map_err(error)?;
-        let image = context.get_image_data(0.0, 0.0, w as f64, h as f64);
-        Ok(image.map_err(error)?.data())
-    };
-    let empty = bitmap.width() == 0 || bitmap.height() == 0;
-    let rgba = if empty {
-        Err("This picture is empty.".into())
-    } else {
-        draw()
-    };
+    let shrunk = shrink(&bitmap).await;
     bitmap.close();
-    let rgba = rgba?;
-    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for p in rgba.0.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&p[..3]);
+    shrunk
+}
+
+async fn shrink(bitmap: &web_sys::ImageBitmap) -> Result<RgbImage, String> {
+    fn error<T>(_: T) -> String {
+        "This picture is too big.".into()
     }
-    RgbImage::from_raw(w, h, rgb).ok_or_else(|| "This picture is too big.".into())
+    let (w, h) = (bitmap.width(), bitmap.height());
+    if w == 0 || h == 0 {
+        return Err("This picture is empty.".into());
+    }
+    let canvas: web_sys::HtmlCanvasElement = (web_sys::window().and_then(|w| w.document()))
+        .ok_or("No document")?
+        .create_element("canvas")
+        .map_err(error)?
+        .dyn_into()
+        .map_err(error)?;
+    canvas.set_width(w);
+    canvas.set_height(ROWS.min(h));
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"willReadFrequently".into(), &true.into());
+    // (black where the picture is transparent)
+    let _ = js_sys::Reflect::set(&options, &"alpha".into(), &false.into());
+    let context: web_sys::CanvasRenderingContext2d = (canvas
+        .get_context_with_context_options("2d", &options))
+    .map_err(error)?
+    .ok_or("No canvas")?
+    .dyn_into()
+    .map_err(error)?;
+    let mut shrink = Shrink::new(w, h, MAX_SIZE);
+    for top in (0..h).step_by(ROWS as usize) {
+        let rows = ROWS.min(h - top);
+        context.clear_rect(0.0, 0.0, w as f64, rows as f64);
+        context
+            .draw_image_with_image_bitmap(bitmap, 0.0, -(top as f64))
+            .map_err(error)?;
+        let pixels = context.get_image_data(0.0, 0.0, w as f64, rows as f64);
+        shrink.add(&pixels.map_err(error)?.data());
+        pause().await;
+    }
+    // (gives its memory back now on iPhones)
+    canvas.set_width(0);
+    shrink.finish().ok_or_else(|| error(()))
 }
 
 #[component]
@@ -601,7 +735,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 };
                 let imported = match picture {
                     Ok(picture) => {
-                        let (w, h) = picture.dimensions();
+                        let size = picture.dimensions();
                         let library = cached_library(&db.read());
                         let mut reading = Reading::with_library(picture, library);
                         // a little at a time, so the page stays responsive
@@ -627,7 +761,12 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                 continue 'pictures;
                             }
                         }
-                        Ok(to_import(reading.cards(), w, h, &db.read()))
+                        Ok(to_import(
+                            reading.cards(),
+                            reading.missed(),
+                            size,
+                            &db.read(),
+                        ))
                     }
                     Err(e) => Err(e),
                 };
@@ -645,7 +784,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 );
                 match imported {
                     Ok(imported) if imported.cards.is_empty() => {
-                        *error.write() = "No cards found in this picture.".into();
+                        *error.write() = NO_CARDS.into();
                     }
                     Ok(imported) => {
                         let current = common_deck.read().clone();
@@ -666,6 +805,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                         AUTO_SAVE_DECK.write().replace(common_deck.read().clone());
                         *result.write() = Some(Shown {
                             cards: imported.cards,
+                            missed: imported.missed,
                             summary,
                         });
                     }
@@ -743,9 +883,10 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
     };
 
     let shown = result.read();
-    let (cards, summary) = shown
-        .as_ref()
-        .map_or((&[][..], ""), |r| (&r.cards[..], &r.summary));
+    let (cards, missed, summary) = shown.as_ref().map_or((&[][..], &[][..], ""), |r| {
+        (&r.cards[..], &r.missed[..], &r.summary)
+    });
+    let tips = picture_tips(cards, missed);
     let unsure = cards.iter().filter(|c| c.unsure).count();
     let uncertain = cards.iter().filter(|c| c.uncertain).count();
     let db_ref = db.read();
@@ -870,7 +1011,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 progress {
                     class: "progress is-small is-link",
                     max: "100",
-                    value: "{(p.done * 100.0).round()}",
+                    value: "{p.done * 100.0:.1}",
                 }
             }
         }
@@ -880,6 +1021,33 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         }
         if !summary.is_empty() {
             p { class: "help is-success mb-2", "{summary}" }
+        }
+
+        if !tips.is_empty() {
+            article { class: "message is-info is-small picture-review picture-tips",
+                div { class: "message-body",
+                    p { class: "picture-tips-title",
+                        if missed.is_empty() {
+                            "Some cards are hard to read in this picture"
+                        } else {
+                            "Some cards may be missing"
+                        }
+                    }
+                    ul { class: "picture-review-lines",
+                        for (i, tip) in tips.iter().enumerate() {
+                            li { key: "{i}", class: "picture-tip",
+                                span { class: "icon is-small",
+                                    i { class: tip.icon }
+                                }
+                                span {
+                                    strong { "{tip.problem}" }
+                                    " {tip.advice}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if unsure > 0 || uncertain > 0 {
@@ -964,6 +1132,19 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
             div { class: "field",
                 div { class: "picture-preview",
                     img { src: "{url}", alt: "Imported picture" }
+                    for (i, m) in missed.iter().enumerate() {
+                        span {
+                            key: "missed-{i}",
+                            class: "picture-missed",
+                            role: "img",
+                            title: missed_title(m.reason),
+                            "aria-label": missed_title(m.reason),
+                            style: area_style(m.area, m.angle),
+                            span { class: "icon is-small",
+                                i { class: reason_icon(m.reason) }
+                            }
+                        }
+                    }
                     for (i, c) in cards.iter().enumerate() {
                         {
                             let card = c.card.clone();
@@ -984,14 +1165,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                     } else {
                                         format!("Inspect {}", c.card.card_number)
                                     },
-                                    style: format!(
-                                        "left: {:.2}%; top: {:.2}%; width: {:.2}%; height: {:.2}%; transform: rotate({:.1}deg);",
-                                        c.area[0],
-                                        c.area[1],
-                                        c.area[2],
-                                        c.area[3],
-                                        c.angle,
-                                    ),
+                                    style: area_style(c.area, c.angle),
                                     onclick: move |_| {
                                         let db = db.read();
                                         let Some(card_type) = card.card_type(&db) else {
@@ -1042,6 +1216,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
 mod tests {
     use super::*;
     use crate::sources::DeckLike;
+    use image::ImageDecoder;
 
     fn fixture_db() -> CardsDatabase {
         serde_json::from_str(include_str!("../testdata/csv_cards.json")).unwrap()
@@ -1056,6 +1231,7 @@ mod tests {
             amount,
             stacked: 1,
             uncertain: false,
+            reason: None,
         }
     }
 
@@ -1084,7 +1260,7 @@ mod tests {
             main_deck: vec![CommonCard::from_card_number("hBP01-021".into(), 3, &db)],
             cheer_deck: vec![],
         });
-        let imported = to_import(&[found("hBP01-032", 0, None)], 100, 100, &db);
+        let imported = to_import(&[found("hBP01-032", 0, None)], &[], (100, 100), &db);
 
         let result = apply_import(&existing, &imported, ImportMode::Replace, &db);
         assert_eq!(result, imported.deck);
@@ -1105,8 +1281,8 @@ mod tests {
                 found("hBP01-032", 0, None),
                 found("hY01-001", 0, None),
             ],
-            100,
-            100,
+            &[],
+            (100, 100),
             &db,
         );
 
@@ -1143,8 +1319,8 @@ mod tests {
         });
         let imported = to_import(
             &[found("hYS01-001", 0, None), found("hBP01-021", 0, None)],
-            100,
-            100,
+            &[],
+            (100, 100),
             &db,
         );
 
@@ -1161,13 +1337,13 @@ mod tests {
     #[test]
     fn add_mode_onto_pile_promotes_to_deck_when_one_oshi() {
         let db = fixture_db();
-        let first = to_import(&[found("hBP01-021", 0, None)], 100, 100, &db);
+        let first = to_import(&[found("hBP01-021", 0, None)], &[], (100, 100), &db);
         assert!(matches!(first.deck, DeckOrPile::Pile(_)));
 
         let second = to_import(
             &[found("hBP01-007", 0, None), found("hY01-001", 0, None)],
-            100,
-            100,
+            &[],
+            (100, 100),
             &db,
         );
         let result = apply_import(&first.deck, &second, ImportMode::Add, &db);
@@ -1189,7 +1365,7 @@ mod tests {
             name: Some("Draft".into()),
             ..Default::default()
         });
-        let imported = to_import(&[found("hBP01-021", 0, None)], 100, 100, &db);
+        let imported = to_import(&[found("hBP01-021", 0, None)], &[], (100, 100), &db);
 
         let result = apply_import(&existing, &imported, ImportMode::Add, &db);
         assert!(matches!(result, DeckOrPile::Pile(_)));
@@ -1207,8 +1383,8 @@ mod tests {
                 found("hBP01-032", 0, None),
                 found("hY01-001", 0, Some(20)),
             ],
-            100,
-            100,
+            &[],
+            (100, 100),
             &db,
         );
         let DeckOrPile::Deck(deck) = imported.deck else {
@@ -1228,8 +1404,8 @@ mod tests {
                 found("hBP01-032", 0, None),
                 tilted_cheer,
             ],
-            100,
-            100,
+            &[],
+            (100, 100),
             &db,
         );
         let DeckOrPile::Deck(photo_deck) = photo.deck else {
@@ -1246,7 +1422,7 @@ mod tests {
             ..found(card_number, 0, amount)
         };
         let amounts = |cards: &[FoundCard]| -> Vec<u32> {
-            let imported = to_import(cards, 100, 100, &db);
+            let imported = to_import(cards, &[], (100, 100), &db);
             imported.cards.iter().map(|c| c.card.amount).collect()
         };
         // a photo (the oshi is alone, and a miscount is at most what a deck can have)
@@ -1280,8 +1456,8 @@ mod tests {
                 found("hBP01-021", 0, None),
                 found("hY01-001", 0, None),
             ],
-            100,
-            100,
+            &[],
+            (100, 100),
             &db,
         );
         let nav = picture_nav_cards(&imported.cards, &db);
@@ -1308,7 +1484,7 @@ mod tests {
         let mut c3 = found("hBP01-021", 0, None);
         c3.uncertain = false;
         let c4 = found("hY01-001", 0, Some(4));
-        let mut imported = to_import(&[c1, c2, c3, c4], 100, 100, &db);
+        let mut imported = to_import(&[c1, c2, c3, c4], &[], (100, 100), &db);
         // Simulate mixed unsure/uncertain flags across duplicate copies.
         imported.cards[0].uncertain = true;
         imported.cards[0].unsure = false;
@@ -1336,6 +1512,25 @@ mod tests {
         let mut modified = db.clone();
         modified.remove("hBP01-021");
         assert_ne!(fp1, db_fingerprint(&modified));
+    }
+
+    /// A picture like the app gets it: turned as its file says, black where it is transparent, and
+    /// reduced.
+    fn open(path: &std::path::Path) -> Option<RgbImage> {
+        let reader = image::ImageReader::open(path).ok()?;
+        let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
+        let orientation = decoder.orientation().ok()?;
+        let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+        picture.apply_orientation(orientation);
+        let mut picture = picture.into_rgba8();
+        for image::Rgba([r, g, b, a]) in picture.pixels_mut() {
+            for v in [r, g, b] {
+                *v = ((u16::from(*v) * u16::from(*a) + 127) / 255) as u8;
+            }
+        }
+        let mut shrink = Shrink::new(picture.width(), picture.height(), MAX_SIZE);
+        shrink.add(&picture);
+        shrink.finish()
     }
 
     /// Reads the pictures of a folder, and prints what is found in each:
@@ -1368,25 +1563,14 @@ mod tests {
         paths.sort();
         let mut wrong = vec![];
         for path in paths {
-            let Ok(picture) = image::ImageReader::open(&path)
-                .and_then(|r| r.with_guessed_format())
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.decode().map_err(|e| e.to_string()))
-            else {
+            let Some(picture) = open(&path) else {
                 continue;
             };
-            // reduced like the browser does
-            let picture = picture.into_rgb8();
-            let scale = (MAX_SIZE as f32 / picture.width().max(picture.height()) as f32).min(1.0);
-            let picture = image::imageops::resize(
-                &picture,
-                (picture.width() as f32 * scale) as u32,
-                (picture.height() as f32 * scale) as u32,
-                image::imageops::FilterType::Triangle,
-            );
             let start = std::time::Instant::now();
-            let found = hocg_deck_convert_picture::read(&picture, &db);
-            let imported = to_import(&found, picture.width(), picture.height(), &db);
+            let size = picture.dimensions();
+            let mut reading = Reading::new(picture, &db);
+            while !reading.step() {}
+            let imported = to_import(reading.cards(), reading.missed(), size, &db);
             let elapsed = start.elapsed();
             let kind = match imported.deck {
                 DeckOrPile::Deck(_) => "deck",
@@ -1406,6 +1590,9 @@ mod tests {
                 "== {name} {} cards ({kind}, {total} copies{check}) in {elapsed:?}",
                 imported.cards.len(),
             );
+            for tip in picture_tips(&imported.cards, &imported.missed) {
+                println!("  ! {}", tip.problem);
+            }
             for c in &imported.cards {
                 let amount = if c.unsure {
                     "?".into()
@@ -1423,5 +1610,50 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn tips_for_what_is_wrong_with_a_picture() {
+        let db = fixture_db();
+        let missed = |reason| MissedCard {
+            rect: [50.0, 20.0, 10.0, 20.0],
+            angle: 5.0,
+            reason,
+        };
+        let read = |cards: &[FoundCard], missed: &[MissedCard]| {
+            let import = to_import(cards, missed, (200, 100), &db);
+            let tips = picture_tips(&import.cards, &import.missed);
+            let problems: Vec<_> = tips.into_iter().map(|tip| tip.problem).collect();
+            (import, problems)
+        };
+
+        // nothing to tell about a good picture, also when a card is uncertain
+        let good = found("hBP01-021", 0, None);
+        let uncertain = FoundCard {
+            uncertain: true,
+            ..good.clone()
+        };
+        assert!(read(&[good.clone(), uncertain.clone()], &[]).1.is_empty());
+
+        // the most common problem first, with the uncertain cards
+        let blurry = FoundCard {
+            reason: Some(Reason::Blurry),
+            ..uncertain
+        };
+        let places = [
+            missed(Reason::Glare),
+            missed(Reason::Blurry),
+            missed(Reason::Covered),
+        ];
+        let (import, problems) = read(&[good, blurry], &places);
+        assert_eq!(import.missed[0].area, [25.0, 20.0, 5.0, 20.0]);
+        assert_eq!(
+            problems,
+            [
+                "2 cards are blurry.",
+                "Light reflects on 1 card.",
+                "1 card is mostly under others.",
+            ]
+        );
     }
 }

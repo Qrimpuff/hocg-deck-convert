@@ -7,15 +7,24 @@
 //! are looked for a bit turned too. Last, the rectangles that were not cards, and windows across
 //! uncovered areas, are tried again by their artwork alone: it changes less than the whole card
 //! in photos. The cards partly under others are then looked for by the part of their artwork that
-//! can be seen (see [`crate::shingles`] and [`crate::covered`]).
+//! can be seen (see [`crate::shingles`] and [`crate::covered`]), and the ones turned any way, seen
+//! from an angle, or that shine too much by a finer fingerprint of the whole card (see
+//! [`crate::askew`] and [`crate::foil`]). What still looks like a card tells why a photo is hard to
+//! read (see [`crate::unread`]).
 
+use crate::askew::{self, Askew};
 use crate::covered::{self, Covered};
 use crate::edges::{self, Edges, TURNS};
+use crate::field::Fields;
+use crate::foil::Foils;
 use crate::grid::{art_scan_windows, grid_hypotheses, median_size, sizes};
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, ART_NEAR, Found, Matcher};
+use crate::outlines::Outline;
+use crate::progress::Work;
 use crate::rect::{CARD_RATIO, Rect};
 use crate::shingles::Shingles;
+use crate::unread::{Reason, Unread, doubts, unread};
 use image::RgbImage;
 
 /// Turned rectangles are tried when their sides are on edges this much (the cards turned are
@@ -23,6 +32,10 @@ use image::RgbImage;
 const TURNED_SUPPORT: f32 = 0.75;
 /// until this many in a row are not cards.
 const TURNED_MISSES: usize = 200;
+/// In a photo, the straight rectangles whose sides are less on edges than this are almost never
+/// cards: they aren't tried after this many misses in a row.
+const STRAIGHT_SUPPORT: f32 = 0.7;
+const STRAIGHT_MISSES: usize = 300;
 /// Two cards found overlap this much at most (more in photos: cards partially stacked on a
 /// table).
 const MAX_OVERLAP: f32 = 0.3;
@@ -38,6 +51,8 @@ const ART_SCAN: &[(f32, f32, f32, f32)] = &[
     (1.0, -10.0, 0.08, 6000.0),
     (1.0, 10.0, 0.08, 6000.0),
 ];
+/// In a photo, a window must have this much of its sides on edges (from 0 to 4).
+const ART_ON_LINES: f32 = 0.5;
 /// Photos shot at an angle make far rows smaller than near rows: when the cards found show that
 /// size spread, or are too few to tell, uncovered areas are also swept smaller.
 const ART_SCAN_SMALLER: &[(f32, f32, f32, f32)] = &[
@@ -79,6 +94,18 @@ const ALL_FOUND: usize = 40;
 const ART_CHUNK: usize = 250;
 const ART_TRIES: usize = 300;
 
+/// How long the stages of the search are, in order (see [`Work`]), and the first one that is only
+/// for photos.
+const LENGTHS: [f32; 14] = [
+    0.05, 1.2, 0.05, 0.45, 0.15, 0.7, 0.7, 0.0, 0.0, 2.0, 2.2, 2.2, 0.6, 0.1,
+];
+const FOR_PHOTOS: usize = 8;
+/// The widths of the cards looked for at any angle when only a few were found, in shortest sides of
+/// the picture (the last one first: about a quarter less each time).
+const ASKEW_SIZES: [f32; 7] = [0.17, 0.22, 0.28, 0.36, 0.46, 0.585, 0.75];
+/// A card this much as wide as the picture is likely the only one.
+pub(crate) const CLOSE_UP: f32 = 0.35;
+
 /// The search of the cards in a picture, a step at a time: each step is short, so a page can
 /// stay responsive between steps.
 pub struct Search {
@@ -97,15 +124,25 @@ pub struct Search {
     parts: Vec<Rect>,
     /// the artworks were looked for with windows of large cards (no card was found before)
     alone: bool,
+    /// a large card alone that shines was looked for
+    looked_alone: bool,
+    /// cards turned any way were looked for in the picture before, turned sideways
+    looked_askew: bool,
     stage: Stage,
     found: Vec<Found>,
+    /// the outlines of what could be a card
+    outlines: Vec<Outline>,
+    /// the cards not recognized
+    unread: Vec<Unread>,
+    /// what makes the uncertain cards found hard to read
+    doubts: Vec<Option<Reason>>,
 }
 
 enum Stage {
     /// the rectangles that could be cards
     Hypotheses,
-    /// trying them, from the next one
-    Cards(Vec<(f32, Rect)>, usize),
+    /// trying them, from the next one, with the number of misses in a row
+    Cards(Vec<(f32, Rect)>, usize, usize),
     /// trying the places of a grid of cards without a card, from the next one, and if the grid is
     /// larger than it was (a card was found out of it)
     Grid(Vec<(Rect, bool)>, usize, bool),
@@ -116,13 +153,21 @@ enum Stage {
     Turned(Vec<(f32, Rect)>, usize, usize),
     /// the rectangles that were not cards and windows, by the hash of their artwork, from the
     /// next one, with the ones that could be cards
-    ArtScreen(Vec<Rect>, usize, Vec<(u32, Rect)>),
+    ArtScreen(Vec<Rect>, usize, Vec<(u32, Rect)>, Fields),
     /// trying them, from the next one
     ArtTries(Vec<Rect>, usize),
+    /// looking for a large card that shines too much, when there is no other card
+    Alone(Box<Foils>),
+    /// waiting before the next ones, that take much longer (see [`Search::is_waiting`])
+    Waiting,
     /// walking shingled (overlapping) rows detected from periodic card-side edges
     Shingles(Box<Shingles>),
     /// looking for the cards partly under others
     Covered(Box<Covered>),
+    /// looking for the cards turned any way, or seen from an angle
+    Askew(Box<Askew>),
+    /// looking for the cards that shine
+    Foils(Box<Foils>),
     Done,
 }
 
@@ -164,6 +209,70 @@ fn drop_photo_clutter(found: &mut Vec<Found>, img_w: f32) {
         if tiny_count < 4 {
             found.retain(|f| f.rect.w >= max_sure_w * 0.45);
         }
+    }
+}
+
+/// How much an artwork found can be over a corner of another card, and how far from its center
+/// that is, in card sizes.
+const ACROSS_OVERLAP: f32 = 0.25;
+const ACROSS: f32 = 0.25;
+/// (unless its whole card is about the one found)
+const ACROSS_DIST: u32 = 240;
+
+/// Whether a card is over a corner of another one (not beside or above it).
+fn is_across(card: &Rect, other: &Rect) -> bool {
+    let (dx, dy) = (
+        other.x + other.w / 2.0 - card.x - card.w / 2.0,
+        other.y + other.h / 2.0 - card.y - card.h / 2.0,
+    );
+    let (sin, cos) = card.a.to_radians().sin_cos();
+    let (u, v) = (dx * cos + dy * sin, dy * cos - dx * sin);
+    u.abs() > ACROSS * card.w && v.abs() > ACROSS * card.h
+}
+
+/// How far apart the centers of a card and of a part of the copies fanned out from under it can
+/// be, in card widths, and how much further than the copies are.
+const FANNED: (f32, f32) = (0.5, 1.1);
+/// (further along copies fanned out already: a part of them can be between)
+const FANNED_ON: f32 = 1.4;
+const FANNED_HEIGHT: f32 = 0.1;
+
+/// Marks as under the cards next to them the uncertain cards that are parts of the copies fanned
+/// out from under one (a few of their sides can look like a card): the same card about over a
+/// sure one, in its row. (they are counted with it)
+fn mark_fanned(found: &mut [Found]) {
+    let center = |r: &Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let mut fanned = vec![false; found.len()];
+    loop {
+        let next = (0..found.len()).find(|&i| {
+            let f = &found[i];
+            let (fx, fy) = center(&f.rect);
+            f.uncertain
+                && !fanned[i]
+                && !f.under
+                && !f.shingled
+                && f.covered.is_none()
+                && (0..found.len()).any(|j| {
+                    let o = &found[j];
+                    let (ox, oy) = center(&o.rect);
+                    let step = (fx - ox).abs() / o.rect.w;
+                    o.entry == f.entry
+                        && !o.under
+                        && (!o.uncertain || fanned[j])
+                        && (o.rect.a - f.rect.a).abs() < 5.0
+                        && (fy - oy).abs() < FANNED_HEIGHT * o.rect.h
+                        && (0.9..1.12).contains(&(f.rect.w / o.rect.w))
+                        && step > FANNED.0
+                        && step < if fanned[j] { FANNED_ON } else { FANNED.1 }
+                })
+        });
+        let Some(i) = next else {
+            break;
+        };
+        fanned[i] = true;
+    }
+    for (f, fanned) in found.iter_mut().zip(fanned) {
+        f.under |= fanned;
     }
 }
 
@@ -213,8 +322,13 @@ impl Search {
             rejected: vec![],
             parts: vec![],
             alone: false,
+            looked_alone: false,
+            looked_askew: false,
             stage,
             found: vec![],
+            outlines: vec![],
+            unread: vec![],
+            doubts: vec![],
         }
     }
 
@@ -226,8 +340,29 @@ impl Search {
         &self.img
     }
 
+    /// The cards are on a table, not in a deck list.
+    pub fn is_photo(&self) -> bool {
+        !self.in_columns && self.edges.flatness() < SCREENSHOT_FLATNESS
+    }
+
     pub fn integral(&self) -> &Integral {
         &self.integral
+    }
+
+    /// Cards turned any way were already looked for in this picture, turned sideways: there is none
+    /// (unless some are found first).
+    pub(crate) fn without_askew(&mut self) {
+        self.looked_askew = true;
+    }
+
+    /// The cards not recognized, and why (when done).
+    pub(crate) fn unread(&self) -> &[Unread] {
+        &self.unread
+    }
+
+    /// What makes each card found hard to read, when it is uncertain (when done).
+    pub(crate) fn doubts(&self) -> &[Option<Reason>] {
+        &self.doubts
     }
 
     /// The cards found, row by row (when done).
@@ -235,21 +370,74 @@ impl Search {
         &self.found
     }
 
-    /// From 0 to 1.
-    pub fn progress(&self) -> f32 {
+    /// What is being done, and what comes next if this is the picture that is searched for all the
+    /// cards.
+    pub(crate) fn work(&self) -> Work {
         let part = |next: usize, len: usize| next as f32 / len.max(1) as f32;
-        match &self.stage {
-            Stage::Hypotheses => 0.0,
-            Stage::Cards(all, next) => 0.05 + 0.55 * part(*next, all.len()),
-            Stage::Grid(all, next, _) => 0.60 + 0.12 * part(*next, all.len()),
-            Stage::TurnedHypotheses(next, _) => 0.72 + 0.08 * part(*next, TURNS.len()),
-            Stage::Turned(all, next, _) => 0.80 + 0.10 * part(*next, all.len()),
-            Stage::ArtScreen(all, next, _) => 0.90 + 0.06 * part(*next, all.len()),
-            Stage::ArtTries(all, next) => 0.96 + 0.03 * part(*next, all.len()),
-            Stage::Shingles(_) => 0.97,
-            Stage::Covered(covered) => 0.97 + 0.03 * covered.progress(),
-            Stage::Done => 1.0,
+        let (stage, done) = match &self.stage {
+            Stage::Hypotheses => (0, 0.0),
+            Stage::Cards(all, next, _) => (1, part(*next, all.len())),
+            Stage::Grid(all, next, _) => (2, part(*next, all.len())),
+            Stage::TurnedHypotheses(next, _) => (3, part(*next, TURNS.len())),
+            Stage::Turned(all, next, _) => (4, part(*next, all.len())),
+            Stage::ArtScreen(all, next, ..) => (5, part(*next, all.len())),
+            Stage::ArtTries(all, next) => (6, part(*next, all.len())),
+            Stage::Alone(foils) => (7, foils.progress()),
+            Stage::Waiting => (8, 0.0),
+            Stage::Shingles(shingles) => (9, shingles.progress()),
+            Stage::Covered(covered) => (10, covered.progress()),
+            Stage::Askew(askew) => (11, askew.progress()),
+            Stage::Foils(foils) => (12, foils.progress()),
+            Stage::Done => (13, 1.0),
+        };
+        let later = &LENGTHS[stage + 1..];
+        let next = if stage < FOR_PHOTOS {
+            let quick: f32 = later[..FOR_PHOTOS - stage - 1].iter().sum();
+            quick + self.likely_photo() * self.photo_work()
+        } else {
+            later.iter().sum()
+        };
+        Work {
+            part: stage as u32,
+            done,
+            length: LENGTHS[stage],
+            next,
         }
+    }
+
+    /// How likely the cards are on a table, as far as is known.
+    pub(crate) fn likely_photo(&self) -> f32 {
+        let is_flat = self.edges.flatness() >= SCREENSHOT_FLATNESS;
+        let is_early = matches!(self.stage, Stage::Hypotheses | Stage::Cards(..));
+        if self.maybe_columns.is_some() {
+            0.5
+        } else if self.in_columns {
+            // (the cards of a photo can be in columns too, with their copies to count)
+            if is_flat { 0.0 } else { 0.5 }
+        } else if is_early && is_flat {
+            0.25
+        } else {
+            1.0
+        }
+    }
+
+    /// How long it takes to look for the cards of a photo that can't be seen well.
+    fn photo_work(&self) -> f32 {
+        let last = &LENGTHS[FOR_PHOTOS..];
+        if self.found.len() >= ALL_FOUND {
+            // (they can't be under others)
+            LENGTHS[11]
+        } else if self.is_lone() {
+            last.iter().sum::<f32>() * 0.2
+        } else {
+            last.iter().sum()
+        }
+    }
+
+    /// A single large card was found.
+    pub(crate) fn is_lone(&self) -> bool {
+        let close = CLOSE_UP * self.img.width() as f32;
+        matches!(&self.found[..], [f] if !f.uncertain && f.rect.w >= close)
     }
 
     /// Two cards found overlap this much at most.
@@ -292,20 +480,41 @@ impl Search {
         }
         self.alone = self.found.is_empty();
         all.extend(self.art_scan_windows());
-        self.stage = Stage::ArtScreen(all, 0, vec![]);
+        self.stage = Stage::ArtScreen(all, 0, vec![], Fields::default());
+    }
+
+    /// The height of the largest card the picture can show.
+    fn largest(&self) -> f32 {
+        let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+        h.min(w / CARD_RATIO)
+    }
+
+    /// Windows of the sizes of a card alone.
+    fn alone_windows(&self) -> Vec<Rect> {
+        let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+        (ALONE_SCAN.iter())
+            .flat_map(|&(scale, step, max)| {
+                let ch = self.largest() * scale;
+                art_scan_windows((ch * CARD_RATIO, ch), w, h, 0.0, step, max)
+            })
+            .collect()
+    }
+
+    /// Looks for a large card alone that shines (the others are only guesses, if any): its fingerprint tells it apart much better than
+    /// its artwork, on the rectangles that were not cards too.
+    fn enter_alone(&mut self, m: &Matcher) {
+        let large = self.largest() * ALONE_SCAN[ALONE_SCAN.len() - 1].0;
+        let mut windows = self.alone_windows();
+        windows.extend(self.parts.iter().filter(|r| r.h >= large));
+        self.looked_alone = true;
+        self.stage = Stage::Alone(Box::new(Foils::alone(m, windows)));
     }
 
     /// Windows of the size of the cards found across the uncovered areas.
     fn art_scan_windows(&self) -> Vec<Rect> {
         let (w, h) = (self.img.width() as f32, self.img.height() as f32);
         if self.found.is_empty() {
-            let largest = h.min(w / CARD_RATIO);
-            return (ALONE_SCAN.iter())
-                .flat_map(|&(scale, step, max)| {
-                    let ch = largest * scale;
-                    art_scan_windows((ch * CARD_RATIO, ch), w, h, 0.0, step, max)
-                })
-                .collect();
+            return self.alone_windows();
         }
         let scans = if self.in_columns {
             GRID_ART_SCAN.to_vec()
@@ -331,19 +540,42 @@ impl Search {
         windows
     }
 
-    /// Does a step of the search. Returns `true` when it is done.
+    /// The cards that can be seen well were found, the others would take much longer to look for:
+    /// it isn't worth it when the picture can be searched better another way.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.stage, Stage::Waiting)
+    }
+
+    /// Drops what takes much memory, until [`Self::resume`].
+    pub fn pause(&mut self) {
+        let empty = RgbImage::new(0, 0);
+        (self.edges, self.integral) = (Edges::new(&empty), Integral::new(&empty));
+    }
+
+    pub fn resume(&mut self) {
+        (self.edges, self.integral) = (Edges::new(&self.img), Integral::new(&self.img));
+    }
+
+    /// Does a step of the search. Returns `true` when it is done, or [waiting](Self::is_waiting).
     pub fn step(&mut self, m: &Matcher) -> bool {
         if m.index.entries.is_empty() {
             self.stage = Stage::Done;
         }
         let img = &self.integral;
         let max_overlap = self.max_overlap();
+        let in_screenshot = self.in_columns || self.maybe_columns.is_some();
         match &mut self.stage {
             Stage::Hypotheses => {
                 let all = edges::hypotheses(&self.img, &self.edges, &[0.0], &[]);
-                self.stage = Stage::Cards(all, 0);
+                self.stage = Stage::Cards(all, 0, 0);
             }
-            Stage::Cards(all, next) => {
+            Stage::Cards(all, next, misses) => {
+                if *misses == STRAIGHT_MISSES && self.edges.flatness() < SCREENSHOT_FLATNESS {
+                    let first = all.partition_point(|(support, _)| *support >= STRAIGHT_SUPPORT);
+                    let others = all.drain(first.max(*next)..).map(|(_, r)| r);
+                    self.rejected
+                        .extend(others.filter(|r| !on_card(&self.found, r, 0.3)));
+                }
                 // the next rectangle that is not on a card already
                 let free = (*next..all.len()).find(|&i| !on_card(&self.found, &all[i].1, 0.3));
                 let Some(i) = free else {
@@ -356,8 +588,14 @@ impl Search {
                 *next = i + 1;
                 let (_, r) = all[i];
                 match m.try_rect(img, r, false) {
-                    Some(f) if !on_card(&self.found, &f.rect, 0.3) => self.found.push(f),
-                    _ => self.rejected.push(r),
+                    Some(f) if !on_card(&self.found, &f.rect, 0.3) => {
+                        self.found.push(f);
+                        *misses = 0;
+                    }
+                    _ => {
+                        self.rejected.push(r);
+                        *misses += 1;
+                    }
                 }
             }
             // cards of deck lists are in a grid: try the places of the grid without a card
@@ -473,15 +711,20 @@ impl Search {
                     }
                 }
             }
-            Stage::ArtScreen(all, next, near) => {
+            Stage::ArtScreen(all, next, near, fields) => {
                 let end = (*next + ART_CHUNK).min(all.len());
+                let on_lines = |r: &Rect| {
+                    let sides = self.edges.about_sides(r);
+                    in_screenshot || sides.iter().sum::<f32>() >= ART_ON_LINES
+                };
                 for r in &all[*next..end] {
                     if !on_card(&self.found, r, max_overlap)
-                        && let Some(art) = m.art_hash(img, r)
+                        && on_lines(r)
+                        && let Some((art, r)) = m.art_hash_of_window(fields, img, r)
                         && let Some(d) = m.closest_art(&art)
                         && d <= ART_NEAR
                     {
-                        near.push((d, *r));
+                        near.push((d, r));
                     }
                 }
                 *next = end;
@@ -510,8 +753,8 @@ impl Search {
                 let free =
                     (*next..all.len()).find(|&i| !on_card(&self.found, &all[i], max_overlap));
                 let Some(i) = free else {
-                    // the cards found by large windows show the size of the others
                     if self.alone && !self.found.is_empty() {
+                        // the cards found by large windows show the size of the others
                         self.enter_art_screen();
                         return false;
                     }
@@ -536,20 +779,15 @@ impl Search {
                         return false;
                     }
                     // (the fans of a deck list are copies of the card found at their start)
-                    if !self.found.is_empty()
-                        && self.found.len() < ALL_FOUND
-                        && !self.in_columns
-                        && let Some(shingles) = Shingles::detect(
-                            &self.edges,
-                            &self.found,
-                            self.img.width() as usize,
-                            self.img.height() as usize,
-                        )
-                    {
-                        self.stage = Stage::Shingles(Box::new(shingles));
+                    if self.in_columns {
+                        self.finish_found();
+                    } else if !self.looked_alone && self.found.iter().all(|f| f.uncertain) {
+                        self.enter_alone(m);
                         return false;
+                    } else {
+                        self.stage = Stage::Waiting;
                     }
-                    return self.enter_covered(m);
+                    return true;
                 };
                 *next = i + 1;
                 // (about the size of the other cards; deck builders can show a larger oshi)
@@ -564,8 +802,13 @@ impl Search {
                             if self.in_columns || &m.index.entries[o.entry].card_number == cn {
                                 overlap > 0.3
                             } else {
-                                // different cards of a photo can overlap a bit, when sure
-                                overlap > PHOTO_OVERLAP || (overlap > 0.3 && f.uncertain)
+                                // different cards of a photo can overlap a bit, when sure (but
+                                // not much across a corner: that is the sides of other cards)
+                                overlap > PHOTO_OVERLAP
+                                    || (overlap > 0.3 && f.uncertain)
+                                    || (overlap > ACROSS_OVERLAP
+                                        && f.dist > ACROSS_DIST
+                                        && is_across(&o.rect, &f.rect))
                             }
                         })
                 };
@@ -578,6 +821,36 @@ impl Search {
                     && !conflicts(&f)
                 {
                     self.found.push(f);
+                }
+            }
+            Stage::Alone(foils) => {
+                let view = covered::View {
+                    edges: &self.edges,
+                    integral: img,
+                    matcher: m,
+                };
+                if foils.step(&view, &mut self.found) {
+                    if self.found.iter().all(|f| f.uncertain) {
+                        self.stage = Stage::Waiting;
+                        return true;
+                    }
+                    // (the cards found by large windows show the size of the others)
+                    self.enter_art_screen();
+                }
+            }
+            Stage::Waiting => {
+                if !self.found.is_empty()
+                    && self.found.len() < ALL_FOUND
+                    && let Some(shingles) = Shingles::detect(
+                        &self.edges,
+                        &self.found,
+                        self.img.width() as usize,
+                        self.img.height() as usize,
+                    )
+                {
+                    self.stage = Stage::Shingles(Box::new(shingles));
+                } else {
+                    self.enter_covered(m);
                 }
             }
             Stage::Shingles(shingles) => {
@@ -593,19 +866,9 @@ impl Search {
                     if let Stage::Shingles(shingles) =
                         std::mem::replace(&mut self.stage, Stage::Done)
                     {
-                        for f in shingles.finish() {
-                            let (cx, cy) = (f.rect.x + f.rect.w / 2.0, f.rect.y + f.rect.h / 2.0);
-                            let dup = self.found.iter().any(|o| {
-                                let (ox, oy) =
-                                    (o.rect.x + o.rect.w / 2.0, o.rect.y + o.rect.h / 2.0);
-                                (ox - cx).hypot(oy - cy) < f.rect.w * 0.25
-                            });
-                            if !dup {
-                                self.found.push(f);
-                            }
-                        }
+                        shingles.finish(img, m, &mut self.found);
                     }
-                    return self.enter_covered(m);
+                    self.enter_covered(m);
                 }
             }
             Stage::Covered(covered) => {
@@ -621,8 +884,24 @@ impl Search {
                         let cards = covered.finish(&view, &mut self.found);
                         self.found.extend(cards);
                     }
+                    self.enter_askew(m);
+                }
+            }
+            Stage::Foils(foils) => {
+                let view = covered::View {
+                    edges: &self.edges,
+                    integral: img,
+                    matcher: m,
+                };
+                if foils.step(&view, &mut self.found) {
                     self.finish_found();
                     return true;
+                }
+            }
+            Stage::Askew(askew) => {
+                if askew.step(&self.img, m, &mut self.found) {
+                    self.outlines = askew.outlines();
+                    self.enter_foils(m);
                 }
             }
             Stage::Done => {}
@@ -630,23 +909,57 @@ impl Search {
         matches!(self.stage, Stage::Done)
     }
 
-    /// Looks for the cards partly under others, in a photo. Returns `true` when the search is done
-    /// instead.
-    fn enter_covered(&mut self, m: &Matcher) -> bool {
-        if self.in_columns || self.found.len() >= ALL_FOUND {
-            self.finish_found();
-            return true;
+    /// Looks for the cards partly under others, then for the ones hard to see, in a photo.
+    fn enter_covered(&mut self, m: &Matcher) {
+        if self.found.len() >= ALL_FOUND {
+            self.enter_askew(m);
+        } else {
+            let covered = Covered::new(m, self.parts.clone());
+            self.stage = Stage::Covered(Box::new(covered));
         }
+    }
+
+    /// Looks for the cards that shine too much, in a photo.
+    fn enter_foils(&mut self, m: &Matcher) {
+        let size = (self.img.width() as f32, self.img.height() as f32);
         let parts = std::mem::take(&mut self.parts);
-        self.stage = Stage::Covered(Box::new(Covered::new(m, parts)));
-        false
+        self.stage = Stage::Foils(Box::new(Foils::new(m, &self.found, parts, size)));
+    }
+
+    /// Looks for the cards turned any way, or seen from an angle, in a photo.
+    fn enter_askew(&mut self, m: &Matcher) {
+        // (the size of the cards found first, then from the largest one)
+        let mut sizes = vec![];
+        if self.found.len() < askew::ENOUGH && !self.looked_askew {
+            let side = self.img.width().min(self.img.height()) as f32;
+            sizes.extend(ASKEW_SIZES.map(|size| size * side));
+        }
+        if !self.found.is_empty() {
+            sizes.push(median_size(&self.found).0);
+        }
+        self.stage = Stage::Askew(Box::new(Askew::new(m, sizes)));
     }
 
     fn finish_found(&mut self) {
+        let outlines = std::mem::take(&mut self.outlines);
+        // (nothing is wrong with a screenshot, but a photo can be of cards in columns)
+        let is_photo = self.edges.flatness() < SCREENSHOT_FLATNESS;
+        if is_photo {
+            self.unread = unread(&self.img, &outlines, &self.found);
+        }
+        if is_photo && !self.in_columns {
+            mark_fanned(&mut self.found);
+        }
+        // (the copies under a card are counted with it)
+        self.found.retain(|f| !f.under);
         self.found.sort_by(|a, b| {
             let row = |f: &Found| (f.rect.y / (f.rect.h * 0.5)) as i32;
             row(a).cmp(&row(b)).then(a.rect.x.total_cmp(&b.rect.x))
         });
+        self.doubts = match is_photo {
+            true => doubts(&self.img, &self.found),
+            false => vec![None; self.found.len()],
+        };
         self.stage = Stage::Done;
     }
 }
@@ -664,6 +977,9 @@ mod tests {
             uncertain: false,
             shingled: false,
             covered: None,
+            copies: 0,
+            under: false,
+            beside: None,
         }
     }
 
@@ -704,6 +1020,31 @@ mod tests {
     }
 
     #[test]
+    fn a_guess_does_not_hide_a_large_card_that_shines() {
+        use crate::foil::tests::{CARD, shining};
+        use crate::matcher::tests::{blocks, hash_from_bits, make_entry, matcher_of};
+        use hocg_fan_sim_assets_model::CardRarity;
+
+        let cards: Vec<RgbImage> = (1..6).map(|seed| blocks(120, 168, seed)).collect();
+        let entries = (1..=cards.len()).map(|i| {
+            let hash = hash_from_bits(i);
+            make_entry(&format!("hBP01-00{i}"), 0, CardRarity::Common, hash)
+        });
+        let matcher = matcher_of(entries.collect(), &cards);
+        let mut search = Search::new(shining(&cards[2]));
+        // a part of it that looks a bit like another card
+        search.found = vec![Found {
+            uncertain: true,
+            ..found(120.0, 100.0, 30.0)
+        }];
+        search.stage = Stage::ArtTries(vec![], 0);
+        while !search.step(&matcher) && !search.is_waiting() {}
+        assert_eq!(search.found().len(), 1);
+        assert_eq!(search.found()[0].entry, 2);
+        assert!(search.found()[0].rect.iou(&CARD) > 0.9);
+    }
+
+    #[test]
     fn small_cards_in_line_are_a_section() {
         let mut cards: Vec<Found> = (0..5)
             .map(|i| found(i as f32 * 120.0, 200.0, 100.0))
@@ -734,5 +1075,41 @@ mod tests {
         drop_photo_clutter(&mut photo, 1200.0);
         assert_eq!(photo.len(), 1);
         assert_eq!(photo[0].rect.w, 220.0);
+    }
+
+    #[test]
+    fn parts_of_fanned_copies_are_counted_with_the_card() {
+        let doubtful = |x: f32, entry: usize| Found {
+            uncertain: true,
+            entry,
+            ..found(x, 0.0, 100.0)
+        };
+        let mut row = vec![
+            found(0.0, 0.0, 100.0),
+            // a part of the copies fanned out from under it, then another one further along
+            doubtful(105.0, 0),
+            doubtful(230.0, 0),
+            // another card, and the same one apart from them
+            doubtful(335.0, 1),
+            doubtful(600.0, 0),
+        ];
+        mark_fanned(&mut row);
+        let under: Vec<bool> = row.iter().map(|f| f.under).collect();
+        assert_eq!(under, [false, true, true, false, false]);
+
+        // (an uncertain card is not a part of the copies under another uncertain one)
+        let mut alone = vec![doubtful(0.0, 0), doubtful(105.0, 0)];
+        mark_fanned(&mut alone);
+        assert!(alone.iter().all(|f| !f.under));
+    }
+
+    #[test]
+    fn a_card_over_a_corner_of_another_one_is_across_it() {
+        let card = Rect::upright(0.0, 0.0, 100.0, 140.0);
+        assert!(is_across(&card, &Rect::upright(35.0, 60.0, 100.0, 140.0)));
+        assert!(is_across(&card, &Rect::upright(-35.0, -60.0, 100.0, 140.0)));
+        // beside it, or above it
+        assert!(!is_across(&card, &Rect::upright(35.0, 5.0, 100.0, 140.0)));
+        assert!(!is_across(&card, &Rect::upright(10.0, 70.0, 100.0, 140.0)));
     }
 }

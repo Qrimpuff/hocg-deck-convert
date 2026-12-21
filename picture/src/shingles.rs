@@ -20,9 +20,16 @@ use crate::edges::Edges;
 use crate::grid::median_size;
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, Found, Matcher};
-use crate::partial::{Artworks, Partial, Ranked};
+use crate::partial::{Artworks, Partial, Ranked, Seen};
 use crate::rect::{CARD_RATIO, Rect};
+use crate::whole::{Illustration, Part};
 use hocg_fan_sim_assets_model::art_hash::{SAMPLES, WINDOW};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// About how many steps it takes to walk the rows of a picture (for its progress).
+const USUAL_STEPS: f32 = 85.0;
 
 /// The sleeve around a card, in card widths: it hides a bit more of the card under it.
 const SLEEVE: f32 = 0.045;
@@ -36,8 +43,25 @@ const SURE_CELLS: usize = 10;
 /// How certain a card is when it can be told alone, and how much more than any other one.
 const SURE: f32 = 8.0;
 const SURE_MARGIN: f32 = 2.0;
+/// The same with all that can be seen of it, not only its artwork (both are added).
+const SURE_WITH_ALL: f32 = 12.5;
+const ALL_MARGIN: f32 = 2.5;
+/// How certain its artwork must be then, and the one of the other cards it could be.
+const LEAST: f32 = 4.0;
+const COULD_BE: f32 = 3.0;
+/// The cards compared at all the places.
+const CLOSEST: usize = 8;
+/// How certain all that can be seen of a card must be, and how much less than any other card.
+/// (the second one when its artwork is only like the main direction of the lines)
+const ALL_OF_LINES: f32 = 5.9;
+const ALL: f32 = 5.0;
+const ALMOST: f32 = 0.5;
+/// How much less certain it can be than its artwork: what hides one doesn't hide only the other.
+const LESS_THAN_ARTWORK: f32 = 2.2;
 /// How certain a card must be with the ones next to it.
 const LIKELY: f32 = 4.5;
+/// How certain it must be then not to be marked as uncertain.
+const CERTAIN: f32 = 6.5;
 /// How likely it must be, among the other cards.
 const LIKELIHOOD: f32 = 0.9;
 /// How much more certain the copies of a card must be than any other card, on average.
@@ -46,11 +70,26 @@ const RUN_MARGIN: f32 = 0.8;
 const NEAR: f32 = 0.12;
 /// The different cards of a row that overlap, and all of them, to show the cards are shingled.
 const MIN_DIFFERENT: usize = 3;
-const MIN_ROW: usize = 5;
+const MIN_ROW: usize = 3;
+/// A card alone after this many unknown ones of a row is not one.
+const FAR: usize = 8;
+/// How much of a card next to the one over it tells there is nothing between them, in card widths,
+/// and how certain it must be of it.
+const NEXT_TO: f32 = 0.16;
+const SEEN_NEXT_TO: f32 = 3.5;
+/// The most that can be between its artwork and the other card.
+const FRAME: f32 = 0.1;
+/// A step this much longer than the short ones of a row can be over some cards.
+const LONGER: f32 = 1.4;
+/// A step between two different cards (in card widths) that isn't over any copy.
+const TIGHT: f32 = 0.4;
 /// How much of the side of a card its line must be on, at least.
 const MIN_LINE: f32 = 0.7;
 /// The smallest cards looked for, in pixels.
 const MIN_WIDTH: f32 = 40.0;
+/// How much what can be seen of an uncertain copy at the end of a stack must look like the same
+/// part of the card on top (from -1 to 1): the table between two stacks looks like any card.
+const LIKE_TOP: f32 = 0.4;
 
 /// Where a card looks like some artwork.
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +118,8 @@ struct Cell {
     /// it is known, and it is without the cards next to it
     sure: bool,
     alone: bool,
+    /// all that can be seen of it looks like it
+    all: bool,
     /// it looks a bit like a card
     like: bool,
     /// its side is on a line
@@ -91,6 +132,7 @@ struct View<'a> {
     edges: &'a Edges,
     integral: &'a Integral,
     artworks: &'a Artworks,
+    wholes: &'a [Illustration],
     w: f32,
     h: f32,
     /// the size of the cards, and how much larger or smaller one can be
@@ -103,6 +145,31 @@ struct View<'a> {
     cheers: bool,
 }
 
+/// What can be seen of the artworks at some places under the same rectangles: several cards are
+/// moved over the same ones.
+struct Parts<'a> {
+    over: &'a [Rect],
+    parts: RefCell<HashMap<[u32; 3], Option<Rc<Partial>>>>,
+}
+
+impl<'a> Parts<'a> {
+    fn new(over: &'a [Rect]) -> Self {
+        Self {
+            over,
+            parts: RefCell::default(),
+        }
+    }
+
+    fn get(&self, view: &View, r: &Rect) -> Option<Rc<Partial>> {
+        // (they are all upright, with the same shape)
+        let place = [r.x, r.y, r.w].map(f32::to_bits);
+        let mut parts = self.parts.borrow_mut();
+        let part = parts.entry(place);
+        part.or_insert_with(|| view.part(r, self.over).map(Rc::new))
+            .clone()
+    }
+}
+
 /// Stepwise recovery of the shingled cards: a card per step.
 pub(crate) struct Shingles {
     /// the width of the cards found
@@ -113,6 +180,8 @@ pub(crate) struct Shingles {
     starts: Vec<Vec<usize>>,
     /// the next row to start from
     next: usize,
+    /// the steps done
+    steps: usize,
     /// the row being walked, and the width of its cards (the rows of a photo are not all as
     /// large)
     row: Vec<Cell>,
@@ -120,10 +189,10 @@ pub(crate) struct Shingles {
     cheers: bool,
     /// the rows walked, the lowest one first
     rows: Vec<Vec<Cell>>,
-    /// a row over the last one was looked for
-    scanned: bool,
-    /// the cards are laid one by one (not stacked)
-    tight: bool,
+    /// the rows over which another one was looked for (the height of their first card)
+    scanned: Vec<f32>,
+    /// the same without any card of it that can be told alone, when the others are known
+    guessed: Vec<f32>,
 }
 
 impl View<'_> {
@@ -140,21 +209,36 @@ impl View<'_> {
 
     /// What can be seen of the artwork of a card, under some rectangles.
     fn part(&self, r: &Rect, over: &[Rect]) -> Option<Partial> {
-        const N: usize = SAMPLES.0 * SAMPLES.1;
         let px: [f32; SAMPLES.0] = std::array::from_fn(|i| {
             r.x + r.w * (WINDOW[0] + WINDOW[2] * (i as f32 + 0.5) / SAMPLES.0 as f32)
         });
         let py: [f32; SAMPLES.1] = std::array::from_fn(|i| {
             r.y + r.h * (WINDOW[1] + WINDOW[3] * (i as f32 + 0.5) / SAMPLES.1 as f32)
         });
-        let over: Vec<&Rect> = over.iter().filter(|o| o.overlap(r) > 0.0).collect();
-        let light = (self.integral).light(r, WINDOW, SAMPLES.0, SAMPLES.1);
-        let seen: [Option<f32>; N] = std::array::from_fn(|k| {
-            let (x, y) = (px[k % SAMPLES.0], py[k / SAMPLES.0]);
-            let inside = x >= 0.0 && y >= 0.0 && x < self.w && y < self.h;
-            (inside && !over.iter().any(|o| covers(o, x, y))).then_some(light[k])
-        });
-        Partial::new_min(&seen, MIN_CELLS)
+        let columns = |is_in: &dyn Fn(f32) -> bool| {
+            let bits = px.iter().enumerate();
+            bits.fold(0u64, |bits, (i, x)| bits | u64::from(is_in(*x)) << i)
+        };
+        let inside = columns(&|x| x >= 0.0 && x < self.w);
+        let mut seen = py.map(|y| if y >= 0.0 && y < self.h { inside } else { 0 });
+        for o in over.iter().filter(|o| o.overlap(r) > 0.0) {
+            if o.a == 0.0 {
+                let (cx, cy) = (o.x + o.w / 2.0, o.y + o.h / 2.0);
+                let hidden = columns(&|x| (x - cx).abs() < o.w / 2.0);
+                for (seen, y) in seen.iter_mut().zip(py) {
+                    if (y - cy).abs() < o.h / 2.0 {
+                        *seen &= !hidden;
+                    }
+                }
+            } else {
+                for (seen, y) in seen.iter_mut().zip(py).filter(|(seen, _)| **seen != 0) {
+                    *seen &= !columns(&|x| covers(o, x, y));
+                }
+            }
+        }
+        Partial::of_seen(&seen, MIN_CELLS, |light| {
+            self.integral.light_art_into(r, WINDOW, light);
+        })
     }
 
     /// The lines next to a card of a row, in what can be seen of the row.
@@ -221,7 +305,7 @@ impl View<'_> {
         &self,
         card: usize,
         from: Rect,
-        over: &[Rect],
+        parts: &Parts,
         steps: &[f32],
         bonus: &dyn Fn(&Rect) -> f32,
     ) -> Option<Look> {
@@ -230,7 +314,7 @@ impl View<'_> {
             if !(0.0..self.w).contains(&self.side(r)) {
                 return None;
             }
-            let part = self.part(r, over)?;
+            let part = parts.get(self, r)?;
             let (certainty, entry) = self.artworks.certainty_of(&part, card)?;
             Some(Look {
                 card,
@@ -278,23 +362,24 @@ impl View<'_> {
         over: &[Rect],
         bonus: &dyn Fn(&Rect) -> f32,
     ) -> Option<(Vec<Look>, f32)> {
-        let seen: Vec<(Rect, f32, Partial)> = places
+        let all = Parts::new(over);
+        let seen: Vec<(Rect, f32, Rc<Partial>)> = places
             .iter()
-            .filter_map(|&(r, bonus)| Some((r, bonus, self.part(&r, over)?)))
+            .filter_map(|&(r, bonus)| Some((r, bonus, all.get(self, &r)?)))
             .collect();
-        let parts: Vec<&Partial> = seen.iter().map(|s| &s.2).collect();
+        let parts: Vec<&Partial> = seen.iter().map(|s| &*s.2).collect();
         let bonuses: Vec<f32> = seen.iter().map(|s| s.1).collect();
         let ranked = (self.artworks).rank(&parts, &bonuses, 3.0, self.cheers);
         let mut looks: Vec<Look> = ranked
             .iter()
             .take(8)
             .take_while(|r| r.certainty > ranked[0].certainty - 3.0)
-            .filter_map(|r| self.fit(r.card, seen[r.part].0, over, &[0.018, 0.009], bonus))
+            .filter_map(|r| self.fit(r.card, seen[r.part].0, &all, &[0.018, 0.009], bonus))
             .collect();
         looks.sort_by(|a, b| b.score.total_cmp(&a.score));
         let best = *looks.first()?;
         // what else looks like it there
-        let part = self.part(&best.rect, over)?;
+        let part = all.get(self, &best.rect)?;
         let bonus = best.score - best.certainty;
         let there = (self.artworks).rank(&[&part], &[bonus], bonus, self.cheers);
         looks.extend(there.iter().take(4).map(|r: &Ranked| Look {
@@ -309,9 +394,24 @@ impl View<'_> {
         Some((looks, best.score - second))
     }
 
-    /// Looks for the card under the last one of a row, at all the places it can be. It is more
-    /// likely as far as the others (with a weight).
+    /// Looks for the card under the last one of a row. It is more likely as far as the others
+    /// (with a weight).
     fn locate(&self, last: &Rect, over: &[Rect], usual: Option<(f32, f32)>) -> Option<Cell> {
+        // (the lines can be so close that not enough of it would be seen: a certain card can be
+        // farther)
+        let farther = || self.locate_from(last, over, usual, true);
+        self.locate_from(last, over, usual, false)
+            .or_else(|| farther().filter(|cell| cell.sure && !cell.all))
+    }
+
+    /// The same at all the places it can be, or only where enough of it can be seen.
+    fn locate_from(
+        &self,
+        last: &Rect,
+        over: &[Rect],
+        usual: Option<(f32, f32)>,
+        farther: bool,
+    ) -> Option<Cell> {
         let (cw, ch) = (self.cw, self.ch);
         let lines = self.lines(last, over);
         let side = self.side(last);
@@ -326,6 +426,10 @@ impl View<'_> {
             .map(|i| (STEPS.0 + 0.03 * i as f32) * cw)
             .take_while(|&step| step < STEPS.1 * cw)
             .filter(|step| (0.0..self.w).contains(&(side + self.dir * step)))
+            .filter(|step| {
+                let r = self.card_at(side + self.dir * step, last.y, last.w);
+                !farther || self.part(&r, over).is_some()
+            })
             .map(|step| (step, bonus(step)))
             .collect();
         let most = steps.iter().map(|s| s.1).fold(f32::MIN, f32::max);
@@ -339,11 +443,11 @@ impl View<'_> {
                 })
             })
             .collect();
-        let (looks, margin) = self.recognize(&places, over, &|r| bonus(step_of(r)))?;
+        let (mut looks, margin) = self.recognize(&places, over, &|r| bonus(step_of(r)))?;
         let best = looks[0];
-        let sure = is_sure(&best, margin);
+        let mut sure = is_sure(&best, margin);
         let like = best.certainty >= 7.0 && margin >= 1.0;
-        let (mut rect, mut placed) = (best.rect, true);
+        let (mut rect, mut placed, mut all) = (best.rect, true, false);
         if !sure {
             // (it can look like an artwork at a wrong place, the lines can tell better)
             let support = |step: f32| lines.support(step) - unusual(step, 4.0, 4.0);
@@ -356,6 +460,10 @@ impl View<'_> {
                 placed = lines.support(step) > 0.2;
                 rect = self.card_at(side + self.dir * step, last.y, cw);
             }
+            if let Some(look) = self.recognize_all(&rect, over) {
+                (rect, sure, placed, all) = (look.rect, true, true, true);
+                looks = vec![look];
+            }
         }
         Some(Cell {
             rect,
@@ -364,10 +472,132 @@ impl View<'_> {
             found: false,
             sure,
             alone: sure,
+            all,
             like,
             placed,
             uncertain: false,
         })
+    }
+
+    /// How surely a place, or one very close, looks like the closest of some illustrations, with
+    /// all that can be seen of it, and where (by card).
+    fn look_at_all(
+        &self,
+        r: &Rect,
+        over: &[Rect],
+        illustrations: &[&Illustration],
+        bonus: impl Fn(usize) -> f32,
+    ) -> HashMap<usize, (f32, Rect)> {
+        let is_seen = |area: &Rect| {
+            // (about)
+            let (w, h) = (0.1 * area.w, 0.1 * area.h);
+            let (x, y) = (area.x + w, area.y + h);
+            let (to_x, to_y) = (area.x + area.w - w, area.y + area.h - h);
+            let corners = [(x, y), (to_x, y), (x, to_y), (to_x, to_y)];
+            let hidden = |o: &Rect| corners.iter().any(|(x, y)| covers(o, *x, *y));
+            x >= 0.0 && y >= 0.0 && to_x < self.w && to_y < self.h && !over.iter().any(hidden)
+        };
+        type Closest = HashMap<usize, (f32, Rect)>;
+        let s = 0.015 * self.cw;
+        let look = |closest: &mut Closest, (x, y): (i32, i32), illustrations: &[&Illustration]| {
+            let r = Rect::upright(r.x + x as f32 * s, r.y + y as f32 * s, r.w, r.h);
+            let Some(part) = Part::new(self.integral, &r, is_seen) else {
+                return;
+            };
+            for other in illustrations {
+                let certainty = part.certainty(&other.bits);
+                let best = closest.entry(other.card).or_insert((certainty, r));
+                if certainty > best.0 {
+                    *best = (certainty, r);
+                }
+            }
+        };
+        // (about where it is, then only the closest ones there)
+        let places = || (-2..=2).flat_map(|x| (-2..=2).map(move |y| (x, y)));
+        let is_about = |(x, y): &(i32, i32)| x.abs() == y.abs() && x % 2 == 0;
+        let mut closest = Closest::new();
+        (places().filter(is_about)).for_each(|at| look(&mut closest, at, illustrations));
+        let mut best: Vec<(usize, f32)> = (closest.iter())
+            .map(|(card, (certainty, _))| (*card, certainty + bonus(*card)))
+            .collect();
+        best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        best.truncate(CLOSEST);
+        let near: Vec<&Illustration> = (illustrations.iter().copied())
+            .filter(|other| best.iter().any(|(card, _)| *card == other.card))
+            .collect();
+        (places().filter(|at| !is_about(at))).for_each(|at| look(&mut closest, at, &near));
+        closest
+    }
+
+    /// Whether a place still looks like a card with all that can be seen of it: some artworks have
+    /// so few details that their parts look like many other things.
+    fn is_like_all(&self, look: &Look, r: &Rect, over: &[Rect], at_least: f32) -> bool {
+        let known = self.wholes.iter().find(|o| o.card == look.card);
+        let Some(Illustration { is_cheer, .. }) = known else {
+            return true;
+        };
+        let others: Vec<&Illustration> = (self.wholes.iter())
+            .filter(|o| o.is_cheer == *is_cheer)
+            .collect();
+        // (its own is always one of the closest)
+        let own = |card: usize| if card == look.card { 100.0 } else { 0.0 };
+        let closest = self.look_at_all(r, over, &others, own);
+        let Some((own, _)) = closest.get(&look.card) else {
+            // (not enough of it can be seen)
+            return true;
+        };
+        let others = closest.iter().filter(|(card, _)| **card != look.card);
+        let other = others.map(|(_, (certainty, _))| *certainty);
+        *own >= at_least && *own >= other.fold(0.0, f32::max) - ALMOST
+    }
+
+    /// What a place looks like with all that can be seen of it, when its artwork alone can't tell:
+    /// the text and the frame of a strip are as different.
+    fn recognize_all(&self, r: &Rect, over: &[Rect]) -> Option<Look> {
+        // by its artwork first
+        let places = self.around(r, over);
+        let parts: Vec<&Partial> = places.iter().map(|(_, part)| part).collect();
+        let ranked = (self.artworks).rank(&parts, &vec![0.0; parts.len()], COULD_BE, self.cheers);
+        if ranked.first()?.certainty < LEAST {
+            return None;
+        }
+        let ranked: HashMap<usize, Ranked> = ranked.into_iter().map(|r| (r.card, r)).collect();
+        let others: Vec<&Illustration> = (self.wholes.iter())
+            .filter(|o| ranked.contains_key(&o.card))
+            .collect();
+        // then with the rest
+        let certainty = |card: usize| ranked[&card].certainty;
+        let closest = self.look_at_all(r, over, &others, certainty);
+        let mut best: Option<(f32, f32, Look)> = None;
+        let mut second = 0.0f32;
+        for (card, (all, rect)) in closest {
+            let Ranked {
+                entry,
+                certainty,
+                part,
+                ..
+            } = ranked[&card];
+            let score = all + certainty;
+            match &best {
+                Some((most, ..)) if *most >= score => second = second.max(score),
+                _ => {
+                    second = best.map_or(0.0, |(score, ..)| score);
+                    let look = Look {
+                        card,
+                        entry,
+                        certainty,
+                        score: certainty,
+                        rect,
+                        cells: parts[part].cells(),
+                    };
+                    best = Some((score, all, look));
+                }
+            }
+        }
+        let (score, all, look) = best?;
+        let sure = score >= SURE_WITH_ALL && score - second >= ALL_MARGIN;
+        let is_like = all >= ALL && all >= look.certainty - LESS_THAN_ARTWORK;
+        (sure && look.certainty >= LEAST && is_like).then_some(look)
     }
 
     /// Some places around one, with what can be seen of a card there.
@@ -391,8 +621,9 @@ impl View<'_> {
         over: &[Rect],
     ) -> Vec<Option<Look>> {
         let cell = &row[i];
+        let parts = Parts::new(over);
         if i == 0 || cell.sure {
-            let there = |&card: &usize| self.fit(card, cell.rect, over, &[], &|_| 0.0);
+            let there = |&card: &usize| self.fit(card, cell.rect, &parts, &[], &|_| 0.0);
             return cards.iter().map(there).collect();
         }
         let last = row[i - 1].rect;
@@ -422,7 +653,7 @@ impl View<'_> {
                 });
                 let before = before.iter().filter(|l| l.card == card);
                 places
-                    .chain(before.filter_map(|l| self.fit(card, l.rect, over, &[], &bonus)))
+                    .chain(before.filter_map(|l| self.fit(card, l.rect, &parts, &[], &bonus)))
                     .max_by(|a, b| a.score.total_cmp(&b.score))
             })
             .collect();
@@ -438,7 +669,7 @@ impl View<'_> {
             if let Some(l) = *look
                 && (l.score >= least || next_to(l.card))
             {
-                *look = self.fit(l.card, l.rect, over, &[0.018, 0.009], &bonus);
+                *look = self.fit(l.card, l.rect, &parts, &[0.018, 0.009], &bonus);
             }
         }
         looks
@@ -533,13 +764,24 @@ impl Shingles {
             dir,
             starts,
             next: 0,
+            steps: 0,
             row: vec![],
             row_cw: cw,
             cheers: false,
             rows: vec![],
-            scanned: true,
-            tight: false,
+            scanned: vec![],
+            guessed: vec![],
         })
+    }
+
+    /// From 0 to 1, as far as can be told: the length of the rows is only known once walked.
+    pub(crate) fn progress(&self) -> f32 {
+        let done = self.steps as f32 / USUAL_STEPS;
+        if done <= 1.0 {
+            0.75 * done
+        } else {
+            1.0 - 0.25 / done
+        }
     }
 
     /// Does a step. Returns `true` when all the rows are walked.
@@ -552,11 +794,13 @@ impl Shingles {
         w: usize,
         h: usize,
     ) -> bool {
-        let artworks = matcher.artworks();
+        self.steps += 1;
+        let (artworks, wholes) = (matcher.artworks(), matcher.wholes());
         let view = |cw: f32, slack: f32, cheers: bool| View {
             edges,
             integral,
             artworks: &artworks,
+            wholes: &wholes,
             w: w as f32,
             h: h as f32,
             cw,
@@ -568,42 +812,59 @@ impl Shingles {
         if self.row.is_empty() {
             let view = view(self.cw, 0.15, false);
             let Some(start) = self.next_start(&view, matcher, found) else {
-                if !self.scanned || self.next < self.starts.len() {
+                if !self.is_walked() {
                     return false;
                 }
                 // (the cards on top can be at the left)
                 if self.rows.is_empty() && self.dir < 0.0 {
                     let right = Self::toward(edges, found, (w, h), self.cw, 1.0);
-                    return right.map(|right| *self = right).is_none();
+                    let steps = self.steps;
+                    return right.map(|right| *self = Self { steps, ..right }).is_none();
                 }
                 return true;
             };
             self.row_cw = start.rect.w;
-            self.cheers = start.looks.first().is_some_and(|look| {
-                let entry = &matcher.index.entries[look.entry];
-                !entry.is_main && entry.max_amount > 1
-            });
+            self.cheers = is_cheer(matcher, &start);
             self.row.push(start);
             return false;
         }
+        let others = view(self.row_cw, 0.08, !self.cheers);
         let view = view(self.row_cw, 0.08, self.cheers);
         let below = self.below(self.row[0].rect.y, found);
-        if let Some(cell) = self.next_cell(&view, &below) {
+        let mut next = self.next_cell(&view, &below, found);
+        // (the cheers can be in the same row as other cards)
+        if !next.as_ref().is_some_and(|cell| cell.sure)
+            && let Some(other) = self.next_cell(&others, &below, found)
+            && (next.is_some() && other.sure || next.is_none() && self.cheers)
+        {
+            self.cheers ^= other.sure;
+            next = Some(other);
+        }
+        if let Some(cell) = next {
             self.row.push(cell);
             return false;
         }
         // the row is walked
         let mut row = std::mem::take(&mut self.row);
-        let shingled = overlapping(&view, &row, false);
-        let tight = overlapping(&view, &row, true);
+        if let Some(next) = self.next_in_row(&row) {
+            row.extend(self.rows.remove(next));
+        }
+        let shingled = overlapping(&view, &row);
         if !shingled && self.rows.is_empty() {
             return false;
         }
+        drop_far(&mut row);
         settle(&view, &mut row, &below);
+        drop_unlike(&view, &mut row, &below);
+        drop_lone_cheers(&mut row, |cell| is_cheer(matcher, cell));
         while row.last().is_some_and(|c| !c.sure) {
             row.pop();
         }
-        if row.iter().filter(|c| c.sure).count() < MIN_DIFFERENT {
+        // (around cards that are just close to each other, not much is recovered)
+        let (sure, unknown): (Vec<_>, Vec<_>) = row.iter().partition(|c| c.sure);
+        let new = sure.iter().filter(|c| !c.found).count();
+        let is_first = self.rows.is_empty();
+        if sure.len() < MIN_DIFFERENT || is_first && new < unknown.len().max(1) {
             return false;
         }
         for cell in row.iter_mut().filter(|c| c.sure && !c.found) {
@@ -617,10 +878,28 @@ impl Shingles {
             // the rows skipped before can also be shingled
             self.next = 0;
         }
-        self.tight |= tight;
-        self.rows.push(row);
-        self.scanned = false;
+        let y = row[0].rect.y;
+        let place = self.rows.partition_point(|row| row[0].rect.y > y);
+        self.rows.insert(place, row);
         false
+    }
+
+    /// All the rows are walked.
+    fn is_walked(&self) -> bool {
+        let is_in = |all: &[f32], row: &[Cell]| all.contains(&row[0].rect.y);
+        self.next >= self.starts.len()
+            && (self.rows.iter()).all(|row| is_in(&self.scanned, row) && is_in(&self.guessed, row))
+    }
+
+    /// The row walked before that starts with the next card of this one: the card on top of it was
+    /// not the first one found.
+    fn next_in_row(&self, row: &[Cell]) -> Option<usize> {
+        let last = &row.iter().rfind(|c| c.sure)?.rect;
+        self.rows.iter().position(|next| {
+            let next = &next[0].rect;
+            let step = (next.x - last.x) * self.dir / self.cw;
+            (next.y - last.y).abs() < 0.2 * self.ch && step > 0.8 * STEPS.0 && step < 1.2
+        })
     }
 
     /// The cards that can be over the ones of a row, with their sleeves.
@@ -637,11 +916,24 @@ impl Shingles {
 
     /// The first card of the next row, if there is one in the next place to look at.
     fn next_start(&mut self, view: &View, matcher: &Matcher, found: &[Found]) -> Option<Cell> {
-        if !self.scanned {
-            self.scanned = true;
-            if let Some(start) = self.row_above(view, found) {
-                return Some(start);
-            }
+        let near = 0.25 * self.ch;
+        let next = self.starts.get(self.next).and_then(|group| group.first());
+        let next = next.map_or(f32::MIN, |&i| found[i].rect.y);
+        // (the rows are walked up: the ones below hide a part of them)
+        let y = |row: &Vec<Cell>| row[0].rect.y;
+        let not_in = |all: &[f32]| {
+            let mut rows = self.rows.iter().map(y);
+            rows.find(|y| *y > next + near && !all.contains(y))
+        };
+        if let Some(y) = not_in(&self.scanned) {
+            self.scanned.push(y);
+            return self.row_above(view, y, false, found);
+        }
+        if self.next >= self.starts.len()
+            && let Some(y) = not_in(&self.guessed)
+        {
+            self.guessed.push(y);
+            return self.row_above(view, y, true, found);
         }
         let (cw, dir) = (self.cw, self.dir);
         let rows = &self.rows;
@@ -681,17 +973,25 @@ impl Shingles {
         let card = (view.artworks).card(&matcher.index.entries[found[i].entry].card_number);
         let below = self.below(r.y, found);
         let from = Rect::upright(r.x, r.y, cw, self.ch);
-        let look = view.fit(card, from, &below, &[0.036, 0.018, 0.009], &|_| 0.0)?;
+        let look = view.fit(
+            card,
+            from,
+            &Parts::new(&below),
+            &[0.036, 0.018, 0.009],
+            &|_| 0.0,
+        )?;
         Some(Cell {
             found: true,
             ..start(view, vec![look], &below)
         })
     }
 
-    /// The first card of a row without any card found, above the last one.
-    fn row_above(&self, view: &View, found: &[Found]) -> Option<Cell> {
+    /// The first card of a row without any card found, above the one at this height: one that can
+    /// be told alone, or where it would be (with a reflection on the card on top, the others can
+    /// still be recognized).
+    fn row_above(&self, view: &View, y: f32, guess: bool, found: &[Found]) -> Option<Cell> {
         let (cw, ch) = (self.cw, self.ch);
-        let end = self.rows.last()?[0].rect;
+        let end = self.rows.iter().find(|row| row[0].rect.y == y)?[0].rect;
         let walked = self.rows.iter().map(|row| row[0].rect.y);
         let others = self.starts.iter().flatten().map(|&i| found[i].rect.y);
         let next = walked.chain(others).filter(|&y| y < end.y - 0.25 * ch);
@@ -701,12 +1001,18 @@ impl Shingles {
         if top >= bottom {
             return None;
         }
-        if let Some(start) = self.scan(view, (top, bottom), end.x, found) {
-            return Some(start);
+        if !guess {
+            return self.scan(view, (top, bottom), end.x, found);
         }
-        // (with a reflection on the card on top, the others can still be recognized)
         let spacings = (self.rows.windows(2)).map(|r| r[0][0].rect.y - r[1][0].rect.y);
-        let y = end.y - median(spacings.collect())?;
+        let spacing = spacings.fold(f32::MAX, f32::min);
+        // (a row can be missing between all the others)
+        let spacing = if spacing > 1.1 * ch {
+            spacing / 2.0
+        } else {
+            spacing
+        };
+        let y = end.y - spacing;
         if y <= top || y >= bottom {
             return None;
         }
@@ -723,6 +1029,7 @@ impl Shingles {
             found: false,
             sure: false,
             alone: false,
+            all: false,
             like: false,
             placed: false,
             uncertain: false,
@@ -743,25 +1050,35 @@ impl Shingles {
             })
             .collect();
         let (looks, margin) = view.recognize(&places, &below, &|_| 0.0)?;
-        is_sure(&looks[0], margin).then(|| start(view, looks, &below))
+        // (one of a row walked can be at about the same height)
+        let is_walked = self.is_on_walked(&looks[0].rect);
+        (is_sure(&looks[0], margin) && !is_walked).then(|| start(view, looks, &below))
+    }
+
+    /// Whether a card is one of the rows walked.
+    fn is_on_walked(&self, r: &Rect) -> bool {
+        let mut cells = self.rows.iter().flatten();
+        cells.any(|c| center_dist(&c.rect, r) < 0.35 * self.cw)
     }
 
     /// The next card of the row, if there can be one.
-    fn next_cell(&self, view: &View, below: &[Rect]) -> Option<Cell> {
+    fn next_cell(&self, view: &View, below: &[Rect], found: &[Found]) -> Option<Cell> {
         let last = self.row.last()?;
         let side = view.side(&last.rect);
         let room = if self.dir < 0.0 { side } else { view.w - side };
         let since =
             |known: fn(&Cell) -> bool| (self.row.iter().rev()).take_while(|c| !known(c)).count();
         let missed = since(|c| c.sure);
+        let is_before = |r: &Rect| (view.side(r) - side) * self.dir > 0.1 * self.cw;
         // (the other rows show how long this one can be)
         let within = self.rows.iter().any(|row| {
             let end = row.iter().rfind(|c| c.sure);
-            end.is_some_and(|c| (view.side(&c.rect) - side) * self.dir > 0.1 * self.cw)
+            end.is_some_and(|c| is_before(&c.rect))
         });
+        let likely = within || missed < 6 && found.iter().any(|f| is_before(&f.rect));
         let ended = room < 0.5 * STEPS.0 * self.cw
             || self.row.len() > 30
-            || (since(|c| c.sure || c.like) >= 3 && !within)
+            || (since(|c| c.sure || c.like) >= 4 && !likely)
             || (since(|c| c.sure || c.placed) >= 4 && missed >= 8)
             || missed >= 12;
         if ended {
@@ -769,8 +1086,7 @@ impl Shingles {
         }
         let over: Vec<Rect> = below.iter().copied().chain([last.hides]).collect();
         let cell = view.locate(&last.rect, &over, self.usual_step(view))?;
-        let met = |c: &Cell| center_dist(&c.rect, &cell.rect) < 0.35 * self.cw;
-        (!self.rows.iter().flatten().any(met)).then_some(cell)
+        (!self.is_on_walked(&cell.rect)).then_some(cell)
     }
 
     /// How far the cards of the row are from the ones over them, and how much it can be relied
@@ -796,22 +1112,212 @@ impl Shingles {
         median(placed).map(|step| (step, 0.3))
     }
 
-    /// The cards recovered.
-    pub(crate) fn finish(self) -> Vec<Found> {
-        let cells = self.rows.into_iter().flatten();
-        cells
-            .filter(|c| c.sure && !c.found)
-            .map(|c| Found {
-                rect: c.rect,
-                dist: ACCEPT,
-                entry: c.looks[0].entry,
-                second: ACCEPT,
-                uncertain: c.uncertain,
-                shingled: self.tight,
-                covered: None,
-            })
-            .collect()
+    /// Adds the cards recovered to the ones found before. The copies of a card next to each other
+    /// are a stack: the one on top is the card found, with how many are under it.
+    pub(crate) fn finish(self, integral: &Integral, matcher: &Matcher, found: &mut Vec<Found>) {
+        let artworks = matcher.artworks();
+        for row in &self.rows {
+            // (the parts of several cards can look a bit like another one)
+            let known = || row.iter().filter(|c| c.sure).map(|c| &c.rect);
+            found.retain(|f| {
+                !f.uncertain
+                    || known().any(|r| center_dist(r, &f.rect) < 0.25 * f.rect.w)
+                    || known().all(|r| r.overlap(&f.rect) < 0.4)
+            });
+        }
+        for mut row in self.rows {
+            for Stack { cells, .. } in stacks(&row, self.cw) {
+                let (top, last) = (&row[cells.start], &row[cells.end - 1]);
+                if cells.len() > 1
+                    && last.uncertain
+                    && !last.found
+                    && strip_likeness(integral, &top.rect, &last.rect, &row[cells.end - 2].hides)
+                        .is_some_and(|like| like < LIKE_TOP)
+                {
+                    row[cells.end - 1].sure = false;
+                }
+            }
+            // (the closest card of the row to each one found)
+            let mut on: Vec<Option<usize>> = vec![None; row.len()];
+            for (i, f) in found.iter_mut().enumerate() {
+                let far = |cell: usize| center_dist(&f.rect, &row[cell].rect);
+                let closest = (0..row.len()).min_by(|a, b| far(*a).total_cmp(&far(*b)));
+                if let Some(cell) = closest.filter(|cell| far(*cell) < 0.25 * f.rect.w) {
+                    f.under = on[cell].is_some();
+                    on[cell] = on[cell].or(Some(i));
+                }
+            }
+            for Stack { cells, is_whole } in stacks(&row, self.cw) {
+                let (top, copies) = (cells.start, cells.len() as u32 - 1);
+                let is_whole = is_whole
+                    || row.get(cells.end).is_some_and(|next| {
+                        is_seen_next_to(integral, &artworks, next, &row[cells.end - 1])
+                    });
+                for i in cells {
+                    let known = if row[i].sure { &row[i] } else { &row[top] };
+                    let entry = known.looks[0].entry;
+                    let place = on[i].unwrap_or_else(|| {
+                        found.push(Found {
+                            rect: row[i].rect,
+                            dist: ACCEPT,
+                            entry,
+                            second: ACCEPT,
+                            uncertain: known.uncertain,
+                            shingled: false,
+                            covered: None,
+                            copies: 0,
+                            under: false,
+                            beside: None,
+                        });
+                        found.len() - 1
+                    });
+                    let f = &mut found[place];
+                    (f.under, f.shingled) = (i > top, i > top || is_whole);
+                    if i == top {
+                        f.copies = copies;
+                        f.beside = i.checked_sub(1).and_then(|i| beside(&f.rect, &row[i]));
+                    }
+                }
+            }
+        }
     }
+}
+
+/// How much what can be seen of a card next to the one over it looks like the same part of
+/// another card, as a correlation.
+fn strip_likeness(integral: &Integral, other: &Rect, r: &Rect, over: &Rect) -> Option<f32> {
+    let (from, to) = if over.x > r.x {
+        (0.0, (over.x - r.x) / r.w)
+    } else {
+        ((over.x + over.w - r.x) / r.w, 1.0)
+    };
+    let width = to - from;
+    if width < 0.08 {
+        return None;
+    }
+    // (without the sides)
+    let part = [from + 0.15 * width, 0.05, 0.7 * width, 0.9];
+    let (mut a, mut b) = ([0.0f32; 4 * 28], [0.0f32; 4 * 28]);
+    integral.light_into::<4>(other, 0.0, part, 28, &mut a);
+    integral.light_into::<4>(&Rect { a: other.a, ..*r }, 0.0, part, 28, &mut b);
+    let n = a.len() as f32;
+    let (mean_a, mean_b) = (a.iter().sum::<f32>() / n, b.iter().sum::<f32>() / n);
+    let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+    for (a, b) in a.iter().zip(&b) {
+        ab += (a - mean_a) * (b - mean_b);
+        aa += (a - mean_a) * (a - mean_a);
+        bb += (b - mean_b) * (b - mean_b);
+    }
+    Some(ab / (aa * bb).sqrt().max(1e-3))
+}
+
+/// The copies of a card next to each other in a row, the one on top first.
+struct Stack {
+    cells: std::ops::Range<usize>,
+    /// the last one is over another card: there are no more
+    is_whole: bool,
+}
+
+/// Whether a card of a row looks like itself right next to the one over it: no copy of that one is
+/// between them.
+fn is_seen_next_to(integral: &Integral, artworks: &Artworks, cell: &Cell, over: &Cell) -> bool {
+    let (r, o) = (&cell.rect, &over.hides);
+    let Some(look) = cell.looks.first().filter(|_| cell.sure) else {
+        return false;
+    };
+    // (the last cells of its artwork that can be seen)
+    let (first, last) = (r.x + r.w * WINDOW[0], r.x + r.w * (WINDOW[0] + WINDOW[2]));
+    let (side, (left, right)) = if over.rect.x > r.x {
+        let right = o.x.min(last);
+        (o.x - right, (right - NEXT_TO * r.w, right))
+    } else {
+        let left = (o.x + o.w).max(first);
+        (left - o.x - o.w, (left, left + NEXT_TO * r.w))
+    };
+    if side > FRAME * r.w {
+        return false;
+    }
+    let seen = visible(r, |x, y| {
+        x >= left && x < right && (y - o.y - o.h / 2.0).abs() < o.h / 2.0
+    });
+    let part = Partial::of_seen(&seen, MIN_CELLS, |light| {
+        integral.light_art_into(r, WINDOW, light);
+    });
+    part.and_then(|part| artworks.certainty_of(&part, look.card))
+        .is_some_and(|(certainty, _)| certainty >= SEEN_NEXT_TO)
+}
+
+/// The samples of the artwork of a card that can be seen.
+fn visible(r: &Rect, is_seen: impl Fn(f32, f32) -> bool) -> Seen {
+    std::array::from_fn(|row| {
+        let y = r.y + r.h * (WINDOW[1] + WINDOW[3] * (row as f32 + 0.5) / SAMPLES.1 as f32);
+        (0..SAMPLES.0).fold(0, |bits, col| {
+            let x = r.x + r.w * (WINDOW[0] + WINDOW[2] * (col as f32 + 0.5) / SAMPLES.0 as f32);
+            bits | u64::from(is_seen(x, y)) << col
+        })
+    })
+}
+
+/// What can be seen of a card of a row next to the one over it.
+fn beside(r: &Rect, over: &Cell) -> Option<Rect> {
+    let o = &over.hides;
+    let (left, right) = if over.rect.x > r.x {
+        (r.x, o.x.min(r.x + r.w))
+    } else {
+        ((o.x + o.w).max(r.x), r.x + r.w)
+    };
+    (right > left).then(|| Rect::upright(left, r.y, right - left, r.h))
+}
+
+/// The stacks of a row (of one card too).
+fn stacks(row: &[Cell], cw: f32) -> Vec<Stack> {
+    let step = |i: usize| center_dist(&row[i].rect, &row[i + 1].rect);
+    let near = |i: usize| step(i) < OVERLAP * cw;
+    let card = |i: usize| {
+        let cell = row.get(i).filter(|c| c.sure)?;
+        cell.looks.first().map(|look| look.card)
+    };
+    // (a longer step than the others can be over copies that were missed, or between cards that
+    // don't overlap)
+    let mut steps: Vec<f32> = (1..row.len())
+        .filter(|&i| row[i - 1].sure && row[i].sure && near(i - 1))
+        .map(|i| step(i - 1))
+        .collect();
+    steps.sort_by(f32::total_cmp);
+    let short = LONGER * steps.get(steps.len() / 4).copied().unwrap_or(0.0);
+    let mut stacks = vec![];
+    let mut i = 0;
+    while i < row.len() {
+        let start = i;
+        i += 1;
+        if card(start).is_none() {
+            continue;
+        }
+        // (one that can't be told between two copies is another one)
+        while let Some(next) = (i..i + 2).find(|&next| card(next).is_some())
+            && card(next) == card(start)
+            && (i - 1..next).all(near)
+            && (next == i || (i - 1..next).all(|i| step(i) <= short))
+        {
+            i = next + 1;
+        }
+        // (the steps between its own copies tell more)
+        let own = (start + 1..i).map(|i| step(i - 1)).reduce(f32::max);
+        let short = own.map_or(short.min(TIGHT * cw), |own| LONGER * own);
+        stacks.push(Stack {
+            cells: start..i,
+            is_whole: card(i).is_some() && near(i - 1) && step(i - 1) <= short,
+        });
+    }
+    stacks
+}
+
+/// Whether a card of a row looks the most like a cheer.
+fn is_cheer(matcher: &Matcher, cell: &Cell) -> bool {
+    cell.looks.first().is_some_and(|look| {
+        let entry = &matcher.index.entries[look.entry];
+        !entry.is_main && entry.max_amount > 1
+    })
 }
 
 /// The first card of a row.
@@ -824,6 +1330,7 @@ fn start(view: &View, looks: Vec<Look>, below: &[Rect]) -> Cell {
         found: false,
         sure: true,
         alone: true,
+        all: false,
         like: true,
         placed: true,
         uncertain: false,
@@ -875,13 +1382,10 @@ fn is_sure(look: &Look, margin: f32) -> bool {
 }
 
 /// The different cards of a row that overlap, when there are enough of them: the stacked copies
-/// of a card also overlap. When a card can't be told between two others, they are apart if the
-/// cards must be `tight`.
-fn overlapping(view: &View, row: &[Cell], tight: bool) -> bool {
-    let next = |a: &Cell, b: &Cell| {
-        let step = (view.side(&a.rect) - view.side(&b.rect)).abs();
-        step < OVERLAP * view.cw && (!tight || (a.alone && b.alone))
-    };
+/// of a card also overlap.
+fn overlapping(view: &View, row: &[Cell]) -> bool {
+    let next =
+        |a: &Cell, b: &Cell| (view.side(&a.rect) - view.side(&b.rect)).abs() < OVERLAP * view.cw;
     row.chunk_by(next).any(|run| {
         let known = run.iter().filter(|c| c.alone);
         let mut cards: Vec<usize> = known.map(|c| c.looks[0].card).collect();
@@ -966,7 +1470,63 @@ fn settle(view: &View, row: &mut [Cell], below: &[Rect]) {
             cell.looks = vec![look];
             cell.sure = known && look.certainty >= LIKELY;
             cell.alone = false;
-            cell.uncertain = look.certainty < 6.5 || likelihood < 0.995;
+            cell.uncertain = look.certainty < CERTAIN || likelihood < 0.995;
+        }
+    }
+}
+
+/// Drops the cards that only their artwork looks like, when none of the copies next to each other
+/// looks like it with all that can be seen, and not just by the direction of its lines.
+fn drop_unlike(view: &View, row: &mut [Cell], below: &[Rect]) {
+    let mut from = 0;
+    while from < row.len() {
+        let stack = row[from..]
+            .iter()
+            .take_while(|c| c.sure && row[from].sure && c.looks[0].card == row[from].looks[0].card);
+        let at = from..from + stack.count().max(1);
+        from = at.end;
+        let is_like = |i: usize| {
+            let cell = &row[i];
+            let last = i.checked_sub(1).map(|i| row[i].hides);
+            let over: Vec<Rect> = below.iter().copied().chain(last).collect();
+            let has_lines_only = || {
+                let part = view.part(&cell.rect, &over);
+                let card = cell.looks[0].card;
+                part.is_some_and(|part| view.artworks.has_same_lines_only(&part, card))
+            };
+            let is_like = |least| view.is_like_all(&cell.looks[0], &cell.rect, &over, least);
+            cell.found || (cell.all || is_like(ALL)) && (!has_lines_only() || is_like(ALL_OF_LINES))
+        };
+        if row[at.start].sure && !at.clone().any(is_like) {
+            for cell in &mut row[at] {
+                (cell.sure, cell.alone) = (false, false);
+            }
+        }
+    }
+}
+
+/// Ends a row before a card alone far after the others: it is likely not one.
+fn drop_far(row: &mut Vec<Cell>) {
+    let Some(last) = row.iter().rposition(|c| c.sure) else {
+        return;
+    };
+    let unknown = row[..last].iter().rev().take_while(|c| !c.sure).count();
+    if unknown >= FAR && !row[last].found {
+        row.truncate(last - unknown);
+    }
+}
+
+/// Drops the cheers without another one next to them in a row of other cards.
+fn drop_lone_cheers(row: &mut [Cell], is_cheer: impl Fn(&Cell) -> bool) {
+    let cheers: Vec<bool> = row.iter().map(|c| c.sure && is_cheer(c)).collect();
+    if row.iter().zip(&cheers).all(|(c, cheer)| *cheer || !c.sure) {
+        return;
+    }
+    for i in 0..row.len() {
+        let is_next = |j: Option<usize>| j.and_then(|j| cheers.get(j)) == Some(&true);
+        let is_alone = !is_next(i.checked_sub(1)) && !is_next(Some(i + 1));
+        if cheers[i] && !row[i].found && is_alone {
+            (row[i].sure, row[i].alone) = (false, false);
         }
     }
 }
@@ -1060,7 +1620,7 @@ fn in_sleeve(r: &Rect) -> Rect {
     }
 }
 
-fn center_dist(a: &Rect, b: &Rect) -> f32 {
+pub(crate) fn center_dist(a: &Rect, b: &Rect) -> f32 {
     (a.x + a.w / 2.0 - b.x - b.w / 2.0).hypot(a.y + a.h / 2.0 - b.y - b.h / 2.0)
 }
 
@@ -1133,6 +1693,7 @@ mod tests {
                 hash: hasher.hash(&Integral::new(&card).crop(&rect(0, 0))),
                 color: None,
                 art: Some(ArtHash::of_image(W as usize, H as usize, card.as_raw())),
+                whole: None,
                 max_amount: 4,
                 is_main: true,
             }
@@ -1153,6 +1714,9 @@ mod tests {
             uncertain: false,
             shingled: false,
             covered: None,
+            copies: 0,
+            under: false,
+            beside: None,
         }
     }
 
@@ -1167,7 +1731,9 @@ mod tests {
             steps += 1;
             assert!(steps < 500);
         }
-        let mut recovered = shingles.finish();
+        let mut all = cards.to_vec();
+        shingles.finish(&integral, &matcher, &mut all);
+        let mut recovered = all.split_off(cards.len());
         recovered.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
         Some(recovered)
     }
@@ -1198,7 +1764,10 @@ mod tests {
     fn a_row_is_recovered() {
         let recovered = recover(&picture(640, 250, &ROW), &[found(ROW[6])]).unwrap();
         assert_cards(&recovered, &ROW[..6]);
-        assert!(recovered.iter().all(|f| f.shingled));
+        // (the copies under a card are counted with it)
+        let copies: Vec<_> = recovered.iter().map(|f| (f.under, f.copies)).collect();
+        let (under, alone, top) = ((true, 0), (false, 0), (false, 1));
+        assert_eq!(copies, [under, top, alone, under, top, alone]);
     }
 
     #[test]
@@ -1250,6 +1819,17 @@ mod tests {
     }
 
     #[test]
+    fn the_copies_fanned_the_other_way_are_not_a_row() {
+        // (the ones under each card are at its right, nearly up to the next one)
+        let stacks = [(20, 3), (190, 8), (360, 21), (530, 35)];
+        let copies = |(x, art): (i32, u32)| [(x + 20, 40, art), (x + 10, 40, art), (x, 40, art)];
+        let cards: Vec<_> = stacks.into_iter().flat_map(copies).collect();
+        let tops: Vec<_> = stacks.iter().map(|&(x, art)| found((x, 40, art))).collect();
+        let recovered = recover(&picture(700, 250, &cards), &tops);
+        assert!(recovered.is_none_or(|recovered| recovered.is_empty()));
+    }
+
+    #[test]
     fn cards_next_to_each_other_are_not_shingled() {
         let grid: Vec<_> = (0..8)
             .map(|i| (20 + i % 4 * 135, 20 + i / 4 * 185, i as u32))
@@ -1286,5 +1866,18 @@ mod tests {
             &noise[..3],
         );
         assert!(other[1][1] > 0.99, "{other:?}");
+    }
+
+    #[test]
+    fn the_table_next_to_a_stack_is_not_a_copy() {
+        // a card, and a copy under it at its left, then the table
+        let picture = picture(500, 300, &[(100, 50, 1), (130, 50, 1)]);
+        let integral = Integral::new(&picture);
+        let (top, copy) = (rect(130, 50), rect(100, 50));
+        let like = strip_likeness(&integral, &top, &copy, &in_sleeve(&top));
+        assert!(like.is_some_and(|like| like > 0.8), "{like:?}");
+        let table = rect(70, 50);
+        let like = strip_likeness(&integral, &top, &table, &in_sleeve(&copy));
+        assert!(like.is_some_and(|like| like < LIKE_TOP), "{like:?}");
     }
 }

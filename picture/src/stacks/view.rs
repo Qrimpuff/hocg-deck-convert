@@ -3,6 +3,7 @@
 use super::{BLOCKS, CARD_W, Card, FINE_SIDES, MAX_STRIP, PAD, REACH, SIDES};
 use crate::rect::Rect;
 use image::RgbImage;
+use std::ops::Range;
 
 /// The side of the card its copies stick out of.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,6 +73,9 @@ impl OtherCard {
     }
 }
 
+/// The unit of the pixels in whole numbers.
+pub(super) const FIXED: f32 = 16.0;
+
 /// The picture around a side of a card: a row is parallel to the side, the next one is further
 /// from the card. Rows are sampled lazily as the search steps outward.
 pub(super) struct View<'a> {
@@ -81,7 +85,9 @@ pub(super) struct View<'a> {
     /// the rows are half a pixel
     pub fine: bool,
     picture: &'a RgbImage,
-    pub pixels: Vec<[f32; 3]>,
+    pixels: Vec<[f32; 3]>,
+    /// the pixels in 1 / [`FIXED`], much faster to compare
+    fixed: Vec<[i16; 3]>,
     luma: Vec<f32>,
     /// the pixels in the picture, and not on another card
     visible: Vec<bool>,
@@ -193,6 +199,7 @@ impl<'a> View<'a> {
             fine,
             picture,
             pixels: Vec::with_capacity(cols * initial),
+            fixed: Vec::with_capacity(cols * initial),
             luma: Vec::with_capacity(cols * initial),
             visible: Vec::with_capacity(cols * initial),
             cols,
@@ -222,6 +229,7 @@ impl<'a> View<'a> {
         let stride = pw as usize * 3;
 
         self.pixels.resize(cols * target, [0.0; 3]);
+        self.fixed.resize(cols * target, [0; 3]);
         self.luma.resize(cols * target, 0.0);
         self.visible.resize(cols * target, false);
 
@@ -236,6 +244,7 @@ impl<'a> View<'a> {
                         sample_fast(raw, stride, max_x, max_y, x, y, &self.sub_offsets)
                 {
                     self.pixels[row_off + col] = pixel;
+                    self.fixed[row_off + col] = pixel.map(|v| (v * FIXED + 0.5) as i16);
                     self.luma[row_off + col] =
                         0.299 * pixel[0] + 0.587 * pixel[1] + 0.114 * pixel[2];
                     self.visible[row_off + col] = true;
@@ -326,16 +335,38 @@ impl<'a> View<'a> {
     /// The pixels of a row, if they are all visible.
     #[inline]
     pub fn row(&self, row: i32, from: usize, to: usize) -> Option<&[[f32; 3]]> {
+        self.visible_part(row, from, to)
+            .map(|part| &self.pixels[part])
+    }
+
+    /// The same in 1 / [`FIXED`].
+    #[inline]
+    pub fn fixed_row(&self, row: i32, from: usize, to: usize) -> Option<&[[i16; 3]]> {
+        self.visible_part(row, from, to)
+            .map(|part| &self.fixed[part])
+    }
+
+    /// The rows from one, visible or not.
+    #[inline]
+    pub fn fixed_rows(
+        &self,
+        row: i32,
+        from: usize,
+        to: usize,
+    ) -> impl Iterator<Item = &[[i16; 3]]> {
+        let start = (row.max(0) as usize * self.cols).min(self.fixed.len());
+        (self.fixed[start..].chunks_exact(self.cols)).map(move |row| &row[from..to])
+    }
+
+    #[inline]
+    fn visible_part(&self, row: i32, from: usize, to: usize) -> Option<Range<usize>> {
         let row = usize::try_from(row).ok()?;
         if row >= self.rows {
             return None;
         }
         let start = row * self.cols;
         let visible = self.visible.get(start + from..start + to)?;
-        visible
-            .iter()
-            .all(|&v| v)
-            .then(|| &self.pixels[start + from..start + to])
+        (visible.iter().all(|&v| v)).then_some(start + from..start + to)
     }
 }
 

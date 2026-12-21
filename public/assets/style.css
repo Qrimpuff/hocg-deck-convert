@@ -638,6 +638,14 @@
     margin-bottom: 0;
 }
 
+.picture-progress .progress::-webkit-progress-value {
+    transition: width 0.4s ease-out;
+}
+
+.picture-progress .progress::-moz-progress-bar {
+    transition: width 0.4s ease-out;
+}
+
 .picture-review .message-body {
     padding: 0.65rem 0.85rem;
 }
@@ -696,6 +704,23 @@
     border-color: var(--bulma-link);
 }
 
+.picture-tips-title {
+    font-weight: 600;
+    margin-bottom: 0.35rem;
+}
+
+.picture-tip {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.45rem;
+    line-height: 1.35;
+}
+
+.picture-tip .icon {
+    flex-shrink: 0;
+    height: 1.35em;
+}
+
 .picture-preview {
     position: relative;
     display: inline-block;
@@ -707,6 +732,27 @@
     max-width: 100%;
     max-height: 70vh;
     border-radius: 4px;
+}
+
+/* a card that could not be read: not a button, there is nothing to open */
+.picture-missed {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px dashed #3abff8;
+    border-radius: 6%;
+    background-color: rgba(10, 10, 10, 0.3);
+}
+
+.picture-missed .icon {
+    width: 1.5rem;
+    height: 1.5rem;
+    max-width: 100%;
+    border-radius: 50%;
+    font-size: 0.8rem;
+    color: #fff;
+    background-color: #0b6f9c;
 }
 
 .picture-card {

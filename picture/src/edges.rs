@@ -18,7 +18,14 @@ pub struct Edges {
     h: usize,
     gx: Vec<u8>,
     gy: Vec<u8>,
+    /// where a strong edge is at most a pixel across (1: a vertical one, 2: a horizontal one),
+    /// with a pixel more around the picture
+    near: Vec<u8>,
+    flatness: f32,
 }
+
+const NEAR_VERTICAL: u8 = 1;
+const NEAR_HORIZONTAL: u8 = 2;
 
 fn diff(a: &[u8], b: &[u8]) -> u8 {
     a[0].abs_diff(b[0])
@@ -43,18 +50,39 @@ impl Edges {
                 }
             }
         }
-        Self { w, h, gx, gy }
+        let stride = w + 2;
+        let mut near = vec![0u8; stride * (h + 2)];
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y + 1) * stride + x + 1;
+                if gx[y * w + x] >= EDGE_THRESHOLD {
+                    near[at - 1] |= NEAR_VERTICAL;
+                    near[at] |= NEAR_VERTICAL;
+                    near[at + 1] |= NEAR_VERTICAL;
+                }
+                if gy[y * w + x] >= EDGE_THRESHOLD {
+                    near[at - stride] |= NEAR_HORIZONTAL;
+                    near[at] |= NEAR_HORIZONTAL;
+                    near[at + stride] |= NEAR_HORIZONTAL;
+                }
+            }
+        }
+        let flat = (gx.iter().zip(&gy)).filter(|&(&gx, &gy)| gx == 0 && gy == 0);
+        let flatness = flat.count() as f32 / gx.len().max(1) as f32;
+        Self {
+            w,
+            h,
+            gx,
+            gy,
+            near,
+            flatness,
+        }
     }
 
     /// The fraction of the picture that is perfectly flat: the background of a screenshot is,
     /// and the noise of a camera never is.
     pub(crate) fn flatness(&self) -> f32 {
-        let flat = self
-            .gx
-            .iter()
-            .zip(&self.gy)
-            .filter(|&(&gx, &gy)| gx == 0 && gy == 0);
-        flat.count() as f32 / self.gx.len().max(1) as f32
+        self.flatness
     }
 
     /// How much of a vertical line through each column of `at` is on an edge, between two rows
@@ -254,24 +282,31 @@ impl Edges {
         }
         let (sin, cos) = r.a.to_radians().sin_cos();
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        // the closest pixels to some points of the side, and if they are on an edge
+        // (`round` is slow in WebAssembly)
+        let edge = if vertical {
+            NEAR_VERTICAL
+        } else {
+            NEAR_HORIZONTAL
+        };
+        let (cx, cy) = (cx + 1.5, cy + 1.5);
+        let (across_x, across_y, along_x, along_y) = if vertical {
+            (at * cos, at * sin, -sin, cos)
+        } else {
+            (-at * sin, at * cos, cos, sin)
+        };
+        let stride = self.w + 2;
         let on = (0..n)
             .filter(|&k| {
                 let along = from + (k * step) as f32 + 0.5;
-                let (u, v) = if vertical { (at, along) } else { (along, at) };
-                let (x, y) = (cx + u * cos - v * sin, cy + u * sin + v * cos);
-                let (x, y) = (x.round() as i64, y.round() as i64);
-                (-1..=1).any(|d| {
-                    let (x, y) = if vertical { (x + d, y) } else { (x, y + d) };
-                    x >= 0
-                        && y >= 0
-                        && (x as usize) < self.w
-                        && (y as usize) < self.h
-                        && if vertical {
-                            self.gx[y as usize * self.w + x as usize]
-                        } else {
-                            self.gy[y as usize * self.w + x as usize]
-                        } >= EDGE_THRESHOLD
-                })
+                let (x, y) = (
+                    cx + across_x + along * along_x,
+                    cy + across_y + along * along_y,
+                );
+                // (out of the picture: after its last row, or on the pixels around it)
+                let (x, y) = (x.max(0.0) as usize, y.max(0.0) as usize);
+                let near = self.near.get(y * stride + x.min(stride - 1));
+                near.is_some_and(|near| near & edge != 0)
             })
             .count();
         on as f32 / n as f32

@@ -10,6 +10,17 @@ pub struct Integral {
     width: usize,
     height: usize,
     sums: Vec<[u32; 3]>,
+    /// of its light, in thousandths
+    light: Vec<u32>,
+}
+
+/// How much the light of each channel counts, in thousandths.
+const LIGHT: [u32; 3] = [299, 587, 114];
+
+/// The closest whole number of a positive one (`round` is slow in WebAssembly).
+#[inline(always)]
+fn rounded(v: f32) -> f32 {
+    (v + 0.5).floor()
 }
 
 impl Integral {
@@ -17,14 +28,20 @@ impl Integral {
         let (width, height) = (img.width() as usize, img.height() as usize);
         let stride = width + 1;
         let mut sums = vec![[0u32; 3]; stride * (height + 1)];
+        let mut light = vec![0u32; stride * (height + 1)];
         let raw = img.as_raw();
         for y in 0..height {
             let mut row = [0u32; 3];
+            let mut row_light = 0u32;
             for x in 0..width {
                 let pixel = &raw[(y * width + x) * 3..];
                 for c in 0..3 {
                     row[c] = row[c].wrapping_add(pixel[c] as u32);
                 }
+                // (the sums of large pictures overflow, but their differences are right)
+                let lights = [0, 1, 2].map(|c| pixel[c] as u32 * LIGHT[c]);
+                row_light = row_light.wrapping_add(lights[0] + lights[1] + lights[2]);
+                light[(y + 1) * stride + x + 1] = light[y * stride + x + 1].wrapping_add(row_light);
                 let above = sums[y * stride + x + 1];
                 sums[(y + 1) * stride + x + 1] = [0, 1, 2].map(|c| above[c].wrapping_add(row[c]));
             }
@@ -33,7 +50,13 @@ impl Integral {
             width,
             height,
             sums,
+            light,
         }
+    }
+
+    /// The size of the picture.
+    pub(crate) fn size(&self) -> (f32, f32) {
+        (self.width as f32, self.height as f32)
     }
 
     /// A rectangle of the picture reduced (or enlarged) to the size cards are hashed at, each
@@ -75,7 +98,7 @@ impl Integral {
         // the areas of the pixels, at least a pixel of the picture
         let area = |start: f32, len: f32, steps: usize, limit: usize, i: usize| {
             let at = |k: usize| {
-                let v = (start + len * k as f32 / steps as f32).round().max(0.0) as usize;
+                let v = rounded(start + len * k as f32 / steps as f32).max(0.0) as usize;
                 v.min(limit)
             };
             let from = at(i).min(limit - 1);
@@ -150,8 +173,8 @@ impl Integral {
         let (cell_w, cell_h) = (w / WORK_W as f32, h / WORK_H as f32);
         // the area around a point, at least a pixel of the picture
         let span = |at: f32, len: f32, limit: usize| {
-            let from = ((at - len / 2.0).round().max(0.0) as usize).min(limit - 1);
-            let to = ((at + len / 2.0).round().max(0.0) as usize).clamp(from + 1, limit);
+            let from = (rounded(at - len / 2.0).max(0.0) as usize).min(limit - 1);
+            let to = (rounded(at + len / 2.0).max(0.0) as usize).clamp(from + 1, limit);
             (from, to)
         };
         let stride = self.width + 1;
@@ -179,165 +202,98 @@ impl Integral {
 
     /// Writes the light of the `48 x 36` artwork samples into `out` without heap allocation.
     pub(crate) fn light_art_into(&self, r: &Rect, part: [f32; 4], out: &mut [f32; 48 * 36]) {
-        const COLS: usize = 48;
-        const ROWS: usize = 36;
-        let Rect {
-            x,
-            y,
-            w,
-            h,
-            a: degrees,
-        } = *r;
-        let (cell_w, cell_h) = (w * part[2] / COLS as f32, h * part[3] / ROWS as f32);
-        let span = |at: f32, len: f32, limit: usize| {
-            let from = ((at - len / 2.0).round().max(0.0) as usize).min(limit - 1);
-            let to = ((at + len / 2.0).round().max(0.0) as usize).clamp(from + 1, limit);
+        self.light_into::<48>(r, 0.0, part, 36, out);
+    }
+
+    /// The light of `COLS` x `rows` cells of a part of a rectangle (`part`: left, top, width,
+    /// height, in fractions of the rectangle), row by row, each cell the average of an upright
+    /// area. When the sides of the rectangle lean, what is lower by a pixel is `lean` pixels more
+    /// to the right. (What can be is done for all the cells of a row at once:
+    /// most of the time to read a picture is spent here.)
+    pub(crate) fn light_into<const COLS: usize>(
+        &self,
+        r: &Rect,
+        lean: f32,
+        part: [f32; 4],
+        rows: usize,
+        out: &mut [f32],
+    ) {
+        let (cell_w, cell_h) = (r.w * part[2] / COLS as f32, r.h * part[3] / rows as f32);
+        let (half_w, half_h) = (cell_w / 2.0, cell_h / 2.0);
+        // the pixels of the areas around some points, at least one
+        let spans = |at: &[f32; COLS], half: f32, limit: usize| {
+            let most = limit as f32;
+            let mut from = [0u32; COLS];
+            let mut to = [0u32; COLS];
+            for ((from, to), at) in from.iter_mut().zip(&mut to).zip(at) {
+                *from = clamped(rounded(at - half), most - 1.0) as u32;
+                *to = (clamped(rounded(at + half), most) as u32).max(*from + 1);
+            }
             (from, to)
         };
         let stride = self.width + 1;
-        if degrees == 0.0 {
-            let x_spans: [(usize, usize); COLS] = std::array::from_fn(|c| {
-                span(
-                    x + w * part[0] + (c as f32 + 0.5) * cell_w,
-                    cell_w,
-                    self.width,
-                )
-            });
-            let y_spans: [(usize, usize); ROWS] = std::array::from_fn(|r| {
-                span(
-                    y + h * part[1] + (r as f32 + 0.5) * cell_h,
-                    cell_h,
-                    self.height,
-                )
-            });
-            for (row_idx, &(y0, y1)) in y_spans.iter().enumerate() {
-                let dy = (y1 - y0) as f32;
-                let (top, bot) = (&self.sums[y0 * stride..], &self.sums[y1 * stride..]);
-                let dst = &mut out[row_idx * COLS..(row_idx + 1) * COLS];
-                for (o, &(x0, x1)) in dst.iter_mut().zip(&x_spans) {
-                    let n = (x1 - x0) as f32 * dy;
-                    let r = bot[x1][0]
-                        .wrapping_sub(bot[x0][0])
-                        .wrapping_sub(top[x1][0])
-                        .wrapping_add(top[x0][0]) as f32;
-                    let g = bot[x1][1]
-                        .wrapping_sub(bot[x0][1])
-                        .wrapping_sub(top[x1][1])
-                        .wrapping_add(top[x0][1]) as f32;
-                    let b = bot[x1][2]
-                        .wrapping_sub(bot[x0][2])
-                        .wrapping_sub(top[x1][2])
-                        .wrapping_add(top[x0][2]) as f32;
-                    *o = (r * 0.299 + g * 0.587 + b * 0.114) / n;
+        let left = r.w * part[0] - r.w / 2.0;
+        let us: [f32; COLS] = std::array::from_fn(|c| left + (c as f32 + 0.5) * cell_w);
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let top = r.h * part[1] - r.h / 2.0;
+        let mut sums = [0u32; COLS];
+        let mut areas = [0u32; COLS];
+        if r.a == 0.0 && lean == 0.0 {
+            let (x0, x1) = spans(&us.map(|u| cx + u), half_w, self.width);
+            // the light of the cells over a row of the picture
+            let over = |y: usize| -> [u32; COLS] {
+                let row = &self.light[y * stride..(y + 1) * stride];
+                std::array::from_fn(|c| row[x1[c] as usize].wrapping_sub(row[x0[c] as usize]))
+            };
+            let (mut last, mut below) = (usize::MAX, [0u32; COLS]);
+            for (row, out) in out.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
+                let y = cy + top + (row as f32 + 0.5) * cell_h;
+                let y0 = clamped(rounded(y - half_h), self.height as f32 - 1.0) as usize;
+                let y1 = (clamped(rounded(y + half_h), self.height as f32) as usize).max(y0 + 1);
+                // (the rows are next to each other)
+                let above = if y0 == last { below } else { over(y0) };
+                (last, below) = (y1, over(y1));
+                for c in 0..COLS {
+                    sums[c] = below[c].wrapping_sub(above[c]);
                 }
+                for c in 0..COLS {
+                    areas[c] = (x1[c] - x0[c]) * (y1 - y0) as u32;
+                }
+                averages(&sums, &areas, out);
             }
             return;
         }
-        let (sin, cos) = degrees.to_radians().sin_cos();
-        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        for row in 0..ROWS {
-            let v = h * part[1] + (row as f32 + 0.5) * cell_h - h / 2.0;
-            let dst = &mut out[row * COLS..(row + 1) * COLS];
-            for (column, o) in dst.iter_mut().enumerate() {
-                let u = w * part[0] + (column as f32 + 0.5) * cell_w - w / 2.0;
-                let (px, py) = (cx + u * cos - v * sin, cy + u * sin + v * cos);
-                let (x0, x1) = span(px, cell_w, self.width);
-                let (y0, y1) = span(py, cell_h, self.height);
-                let top = &self.sums[y0 * stride..];
-                let bot = &self.sums[y1 * stride..];
-                let n = ((x1 - x0) * (y1 - y0)) as f32;
-                let r = bot[x1][0]
-                    .wrapping_sub(bot[x0][0])
-                    .wrapping_sub(top[x1][0])
-                    .wrapping_add(top[x0][0]) as f32;
-                let g = bot[x1][1]
-                    .wrapping_sub(bot[x0][1])
-                    .wrapping_sub(top[x1][1])
-                    .wrapping_add(top[x0][1]) as f32;
-                let b = bot[x1][2]
-                    .wrapping_sub(bot[x0][2])
-                    .wrapping_sub(top[x1][2])
-                    .wrapping_add(top[x0][2]) as f32;
-                *o = (r * 0.299 + g * 0.587 + b * 0.114) / n;
+        let (sin, cos) = r.a.to_radians().sin_cos();
+        for (row, out) in out.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
+            let v = top + (row as f32 + 0.5) * cell_h;
+            let us = us.map(|u| u + lean * v);
+            let (x0, x1) = spans(&us.map(|u| cx + u * cos - v * sin), half_w, self.width);
+            let (y0, y1) = spans(&us.map(|u| cy + u * sin + v * cos), half_h, self.height);
+            for c in 0..COLS {
+                let (x0, x1) = (x0[c] as usize, x1[c] as usize);
+                let (above, below) = (y0[c] as usize * stride, y1[c] as usize * stride);
+                sums[c] = (self.light[below + x1].wrapping_sub(self.light[below + x0]))
+                    .wrapping_sub(self.light[above + x1].wrapping_sub(self.light[above + x0]));
             }
+            for c in 0..COLS {
+                areas[c] = (x1[c] - x0[c]) * (y1[c] - y0[c]);
+            }
+            averages(&sums, &areas, out);
         }
     }
+}
 
-    /// The light of `cols` x `rows` cells of a part of a rectangle (`part`: left, top, width,
-    /// height, in fractions of the rectangle), row by row, each cell the average of an upright
-    /// area.
-    pub fn light(&self, r: &Rect, part: [f32; 4], cols: usize, rows: usize) -> Vec<f32> {
-        let Rect {
-            x,
-            y,
-            w,
-            h,
-            a: degrees,
-        } = *r;
-        let (cell_w, cell_h) = (w * part[2] / cols as f32, h * part[3] / rows as f32);
-        let span = |at: f32, len: f32, limit: usize| {
-            let from = ((at - len / 2.0).round().max(0.0) as usize).min(limit - 1);
-            let to = ((at + len / 2.0).round().max(0.0) as usize).clamp(from + 1, limit);
-            (from, to)
-        };
-        let stride = self.width + 1;
-        let sum = |x: usize, y: usize| self.sums[y * stride + x];
-        let mut out = Vec::with_capacity(cols * rows);
-        if degrees == 0.0 {
-            let x_spans: Vec<(usize, usize)> = (0..cols)
-                .map(|c| {
-                    span(
-                        x + w * part[0] + (c as f32 + 0.5) * cell_w,
-                        cell_w,
-                        self.width,
-                    )
-                })
-                .collect();
-            let y_spans: Vec<(usize, usize)> = (0..rows)
-                .map(|r| {
-                    span(
-                        y + h * part[1] + (r as f32 + 0.5) * cell_h,
-                        cell_h,
-                        self.height,
-                    )
-                })
-                .collect();
-            for &(y0, y1) in &y_spans {
-                let dy = (y1 - y0) as f32;
-                let (top, bot) = (&self.sums[y0 * stride..], &self.sums[y1 * stride..]);
-                for &(x0, x1) in &x_spans {
-                    let n = (x1 - x0) as f32 * dy;
-                    let [r, g, b] = [0, 1, 2].map(|c| {
-                        bot[x1][c]
-                            .wrapping_sub(bot[x0][c])
-                            .wrapping_sub(top[x1][c])
-                            .wrapping_add(top[x0][c]) as f32
-                    });
-                    out.push((r * 0.299 + g * 0.587 + b * 0.114) / n);
-                }
-            }
-            return out;
-        }
-        let (sin, cos) = degrees.to_radians().sin_cos();
-        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        for row in 0..rows {
-            let v = h * part[1] + (row as f32 + 0.5) * cell_h - h / 2.0;
-            for column in 0..cols {
-                let u = w * part[0] + (column as f32 + 0.5) * cell_w - w / 2.0;
-                let (px, py) = (cx + u * cos - v * sin, cy + u * sin + v * cos);
-                let (x0, x1) = span(px, cell_w, self.width);
-                let (y0, y1) = span(py, cell_h, self.height);
-                let n = ((x1 - x0) * (y1 - y0)) as f32;
-                let [r, g, b] = [0, 1, 2].map(|c| {
-                    sum(x1, y1)[c]
-                        .wrapping_sub(sum(x0, y1)[c])
-                        .wrapping_sub(sum(x1, y0)[c])
-                        .wrapping_add(sum(x0, y0)[c]) as f32
-                });
-                out.push((r * 0.299 + g * 0.587 + b * 0.114) / n);
-            }
-        }
-        out
+/// A value from 0 to `most`.
+#[inline(always)]
+fn clamped(v: f32, most: f32) -> f32 {
+    let v = if v > 0.0 { v } else { 0.0 };
+    if v < most { v } else { most }
+}
+
+#[inline(always)]
+fn averages<const N: usize>(sums: &[u32; N], areas: &[u32; N], out: &mut [f32; N]) {
+    for ((out, sum), area) in out.iter_mut().zip(sums).zip(areas) {
+        *out = *sum as f32 / (*area as f32 * 1000.0);
     }
 }
 

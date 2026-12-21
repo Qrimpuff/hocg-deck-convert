@@ -2,11 +2,13 @@
 //! (see [`crate::hash`]), or by the hash of its artwork (see [`crate::art`]), which changes less
 //! than the whole card in photos (glossy, worn, foiled...).
 
-use crate::art;
+use crate::art::{self, Screen};
+use crate::field::Fields;
 use crate::hash::{self, CardHasher, HashIndex, WORK_H, WORK_W};
 use crate::integral::Integral;
 use crate::partial::Artworks;
 use crate::rect::Rect;
+use crate::whole::Illustration;
 use hocg_fan_sim_assets_model::{ArtHash, ImgHash};
 use std::sync::{Arc, OnceLock};
 
@@ -93,25 +95,35 @@ pub struct Found {
     pub second: u32,
     /// borderline match: close to the acceptance threshold or narrow margin to another card
     pub uncertain: bool,
-    /// recovered as part of an overlapping shingled grid/row (already laid out copy-by-copy)
+    /// in a row of cards that overlap: its copies are all the ones recognized under it
     pub(crate) shingled: bool,
     /// where it can be seen, when it is partly under others (only this part was compared)
     pub(crate) covered: Option<Rect>,
+    /// how many copies were recognized under it, in the same stack
+    pub(crate) copies: u32,
+    /// it is one of them: it is only kept until all the cards are found
+    pub(crate) under: bool,
+    /// what can be seen of it next to the card over it, in a row
+    pub(crate) beside: Option<Rect>,
 }
 
 /// Finds the cards of a picture.
 pub struct Matcher {
     pub index: HashIndex,
+    screen: Screen,
     hasher: CardHasher,
     artworks: OnceLock<Arc<Artworks>>,
+    wholes: OnceLock<Arc<Vec<Illustration>>>,
 }
 
 impl Matcher {
     pub fn new(index: HashIndex) -> Self {
         Self {
+            screen: Screen::new(&index.unique_arts),
             index,
             hasher: CardHasher::new(),
             artworks: OnceLock::new(),
+            wholes: OnceLock::new(),
         }
     }
 
@@ -122,6 +134,30 @@ impl Matcher {
             self.artworks
                 .get_or_init(|| Arc::new(Artworks::new(&self.index))),
         )
+    }
+
+    /// The fingerprints of the whole cards of the illustrations, built lazily like
+    /// [`Self::artworks`].
+    pub(crate) fn wholes(&self) -> Arc<Vec<Illustration>> {
+        Arc::clone(self.wholes.get_or_init(|| {
+            let entries = &self.index.entries;
+            let mut all: Vec<Illustration> = vec![];
+            // (the entries are sorted by card number)
+            let mut card = 0;
+            for (entry, e) in entries.iter().enumerate() {
+                if entry > 0 && e.card_number != entries[entry - 1].card_number {
+                    card += 1;
+                }
+                let is_cheer = !e.is_main && e.max_amount > 1;
+                all.extend(e.whole.map(|bits| Illustration {
+                    bits,
+                    entry,
+                    card,
+                    is_cheer,
+                }));
+            }
+            Arc::new(all)
+        }))
     }
 
     pub fn hash(&self, img: &Integral, r: &Rect) -> ImgHash {
@@ -136,6 +172,16 @@ impl Matcher {
         art::hash_if_active(img, r, ART_MIN_ACTIVE, ART_MIN_MAG)
     }
 
+    /// The same for one of many windows of a size, moved a bit: with where it is.
+    pub fn art_hash_of_window(
+        &self,
+        fields: &mut Fields,
+        img: &Integral,
+        window: &Rect,
+    ) -> Option<(ArtHash, Rect)> {
+        art::hash_window(fields, img, window, ART_MIN_ACTIVE, ART_MIN_MAG)
+    }
+
     /// The artworks by distance to one: (distance, entry).
     fn art_distances(&self, art: &ArtHash) -> impl Iterator<Item = (u32, usize)> {
         self.index.arts.iter().map(|(a, i)| (art.dist(a), *i))
@@ -143,7 +189,7 @@ impl Matcher {
 
     /// The distance to the closest artwork.
     pub fn closest_art(&self, art: &ArtHash) -> Option<u32> {
-        self.index.unique_arts.iter().map(|a| art.dist(a)).min()
+        self.screen.closest(art)
     }
 
     /// The closest of some illustrations: (distance, entry).
@@ -460,6 +506,9 @@ impl Matcher {
             uncertain,
             shingled: false,
             covered: None,
+            copies: 0,
+            under: false,
+            beside: None,
         })
     }
 
@@ -644,6 +693,9 @@ impl Matcher {
             uncertain: color_ambiguous || art_borderline,
             shingled: false,
             covered: None,
+            copies: 0,
+            under: false,
+            beside: None,
         })
     }
 
@@ -717,10 +769,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::hash::{CardHasher, Entry};
     use crate::integral::tests::pattern;
+    use crate::whole::Whole;
     use hocg_fan_sim_assets_model::CardRarity;
     use image::RgbImage;
 
-    fn hash_from_bits(flips: usize) -> ImgHash {
+    pub(crate) fn hash_from_bits(flips: usize) -> ImgHash {
         let mut bytes = [0u8; 72];
         for bit in 0..flips {
             bytes[bit / 8] |= 1 << (bit % 8);
@@ -759,7 +812,7 @@ pub(crate) mod tests {
         best
     }
 
-    fn make_entry(
+    pub(crate) fn make_entry(
         card_number: &str,
         illustration_idx: usize,
         rarity: CardRarity,
@@ -772,6 +825,7 @@ pub(crate) mod tests {
             hash,
             color: None,
             art: None,
+            whole: None,
             max_amount: 4,
             is_main: true,
         }
@@ -792,13 +846,22 @@ pub(crate) mod tests {
     }
 
     /// Pictures with another art each, of blocks.
-    fn blocks(w: u32, h: u32, seed: u32) -> RgbImage {
+    pub(crate) fn blocks(w: u32, h: u32, seed: u32) -> RgbImage {
         RgbImage::from_fn(w, h, |x, y| {
             let (bx, by) = ((x * 9 + y * (seed % 3)) / w, (y * 12 + x * (seed % 2)) / h);
             let block = (bx * 31 + by * 57 + seed * 101).wrapping_mul(2_654_435_761);
             let [r, g, b, _] = block.to_be_bytes();
             image::Rgb([r, g, b])
         })
+    }
+
+    /// A matcher of the fingerprints of whole cards.
+    pub(crate) fn matcher_of(mut entries: Vec<Entry>, cards: &[RgbImage]) -> Matcher {
+        for (entry, img) in entries.iter_mut().zip(cards) {
+            let rect = Rect::upright(0.0, 0.0, img.width() as f32, img.height() as f32);
+            entry.whole = Some(Whole::new(&Integral::new(img), &rect).bits());
+        }
+        test_matcher(entries)
     }
 
     fn with_arts(mut entries: Vec<Entry>, arts: &[&RgbImage]) -> Matcher {
@@ -973,6 +1036,9 @@ pub(crate) mod tests {
                 uncertain: false,
                 shingled: false,
                 covered: None,
+                copies: 0,
+                under: false,
+                beside: None,
             })
             .collect();
         let chosen = m.printings(&integral, &found, &[false; 3]);

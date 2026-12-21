@@ -1,8 +1,9 @@
-//! Makes `src/art.bin`, the hashes of the artworks of the illustrations, from the card database
-//! and its images (from the `gh-pages` branch of hocg-fan-sim-assets):
+//! Makes `art.bin` and `whole.bin`, the hashes of the artworks of the illustrations and the
+//! fingerprints of their whole cards, from the card database and its images (from the `gh-pages`
+//! branch of hocg-fan-sim-assets):
 //!
 //! ```sh
-//! cargo run --release -p hocg-deck-convert-picture --example art_table -- <hocg_cards.json> <images folder> picture/src/art.bin
+//! cargo run --release -p hocg-deck-convert-picture --example art_table -- <hocg_cards.json> <images folder> picture/src
 //! ```
 
 use hocg_fan_sim_assets_model::CardsDatabase;
@@ -12,11 +13,12 @@ use std::path::Path;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, db, images, out] = &args[..] else {
-        eprintln!("usage: art_table <hocg_cards.json> <images folder> <art.bin>");
+        eprintln!("usage: art_table <hocg_cards.json> <images folder> <out folder>");
         std::process::exit(2);
     };
     let db: CardsDatabase = serde_json::from_slice(&std::fs::read(db).unwrap()).unwrap();
-    let mut records = BTreeMap::new();
+    let mut arts = BTreeMap::new();
+    let mut wholes = BTreeMap::new();
     let mut missing = 0;
     for illustration in db.values().flat_map(|card| &card.illustrations) {
         if illustration.img_hash.is_empty() {
@@ -53,12 +55,18 @@ fn main() {
             missing += 1;
             continue;
         };
-        let record =
-            hocg_deck_convert_picture::art_record(&img.into_rgb8(), &illustration.img_hash);
+        let img = img.into_rgb8();
+        let art = hocg_deck_convert_picture::art_record(&img, &illustration.img_hash);
+        let whole = hocg_deck_convert_picture::whole_record(&img, &illustration.img_hash);
         // (sorted by key)
-        records.insert(u64::from_le_bytes(record[..8].try_into().unwrap()), record);
+        for (records, record) in [(&mut arts, art), (&mut wholes, whole)] {
+            let key = u64::from_le_bytes(record[..8].try_into().unwrap());
+            records.insert(key, record);
+        }
     }
-    let bytes: Vec<u8> = records.values().flatten().copied().collect();
-    std::fs::write(out, bytes).unwrap();
-    eprintln!("{} artworks, {missing} images missing", records.len());
+    for (records, name) in [(&arts, "art.bin"), (&wholes, "whole.bin")] {
+        let bytes: Vec<u8> = records.values().flatten().copied().collect();
+        std::fs::write(Path::new(out).join(name), bytes).unwrap();
+    }
+    eprintln!("{} illustrations, {missing} images missing", arts.len());
 }

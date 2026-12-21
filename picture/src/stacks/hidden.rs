@@ -165,10 +165,56 @@ pub(super) fn hidden(
             seen: rect,
             max: found.max_amount,
             is_main: found.is_main,
+            copies: 0,
         },
         entry: found.entry,
         under: place.card,
     })
+}
+
+/// How much of the strip after a card is compared with the table past its ends, and how much
+/// alike they are when the strip is the table: their light, and how much more contrast it has.
+/// (without its lightest part: the side of another card can be in it)
+pub(super) const TABLE_STRIP: i32 = 14;
+const TABLE_LIGHT: f32 = 10.0;
+const TABLE_CONTRAST: (f32, f32) = (1.5, 6.0);
+const LIGHTEST: f32 = 0.2;
+
+/// Whether the strip after `edge` looks like the table past both ends of the card, where nothing
+/// is: there is no card there.
+pub(super) fn is_table(view: &View, edge: &[i32; BLOCKS], width: i32) -> bool {
+    let from = view.side + edge[BLOCKS / 2] + 2;
+    let stats = |cols: std::ops::Range<usize>| {
+        let mut lights = vec![];
+        let mut all = 0;
+        for row in from..from + width - 2 {
+            for col in cols.clone() {
+                all += 1;
+                lights.extend(view.light(row as f32, col as f32));
+            }
+        }
+        if lights.is_empty() || (lights.len() as f32) < 0.3 * all as f32 {
+            return None;
+        }
+        lights.sort_by(f32::total_cmp);
+        lights.truncate(((1.0 - LIGHTEST) * lights.len() as f32).ceil() as usize);
+        let n = lights.len() as f32;
+        let mean = lights.iter().sum::<f32>() / n;
+        let spread = lights.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / n;
+        Some((mean, spread.sqrt()))
+    };
+    let length = view.cols - 2 * PAD;
+    let Some((light, contrast)) = stats(PAD + length / 4..PAD + length * 3 / 4) else {
+        return false;
+    };
+    [1..PAD - 2, view.cols - PAD + 2..view.cols - 1]
+        .into_iter()
+        .all(|ends| {
+            stats(ends).is_some_and(|(table, table_contrast)| {
+                (light - table).abs() < TABLE_LIGHT
+                    && contrast < TABLE_CONTRAST.0 * table_contrast + TABLE_CONTRAST.1
+            })
+        })
 }
 
 /// The strip of a different print of a card after `edge`, and the odds that it is one.
@@ -181,6 +227,9 @@ pub(super) fn other_print(
 ) -> Option<(f32, Strip)> {
     let widths = 12..=MAX_STRIP;
     view.ensure_past(edge, MAX_STRIP);
+    if is_table(view, edge, TABLE_STRIP) {
+        return None;
+    }
     let tries = widths
         .step_by(2)
         .flat_map(|w| (-9..=9).step_by(3).map(move |s| (w, shift + s)));

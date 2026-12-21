@@ -7,6 +7,7 @@
 //! the DCT precomputed for that size: it is much faster, and gives the same bits.
 
 use crate::art::ArtTable;
+use crate::whole::{Bits, WholeTable};
 use hocg_fan_sim_assets_model::{ArtHash, CardRarity, CardType, CardsDatabase, ImgHash};
 #[cfg(test)]
 use image::RgbImage;
@@ -32,6 +33,8 @@ pub struct Entry {
     pub color: Option<[u8; 3]>,
     /// the hash of its artwork, if it is known
     pub art: Option<ArtHash>,
+    /// the fingerprint of the whole card, if it is known
+    pub(crate) whole: Option<Bits>,
     /// how many copies a deck can have, without the restrictions
     pub max_amount: u32,
     /// it goes in the main deck
@@ -50,6 +53,7 @@ pub struct HashIndex {
 impl HashIndex {
     pub fn new(db: &CardsDatabase) -> Self {
         let table = ArtTable::bundled();
+        let wholes = WholeTable::bundled();
         let mut entries: Vec<Entry> = db
             .values()
             .flat_map(|card| {
@@ -71,6 +75,7 @@ impl HashIndex {
                     color: parse_cym(&illust.img_hash),
                     // (the database doesn't have the hashes of the artworks yet)
                     art: ArtHash::parse(&illust.art_hash).or_else(|| table.get(&illust.img_hash)),
+                    whole: wholes.get(&illust.img_hash),
                     max_amount,
                     is_main: !matches!(card.card_type, CardType::OshiHoloMember | CardType::Cheer),
                 })
@@ -375,29 +380,33 @@ impl CardHasher {
                 }
             }
         }
+        // (by column, to compute all the rows at once)
+        let columns: [[f32; DCT_SIDE]; W] =
+            std::array::from_fn(|x| std::array::from_fn(|y| rows[y * W + x]));
         let mut small = [[0f32; DCT_SIDE]; DCT_SIDE];
-        for (row, src) in small.iter_mut().zip(rows.as_chunks::<W>().0) {
-            for (value, (left, weights)) in row.iter_mut().zip(&self.columns) {
-                let sum: f32 = weights
-                    .iter()
-                    .zip(&src[*left..])
-                    .map(|(weight, v)| v * weight)
-                    .sum();
-                *value = sum.clamp(0.0, 255.0).round();
+        for (column, (left, weights)) in small.iter_mut().zip(&self.columns) {
+            for (weight, src) in weights.iter().zip(&columns[*left..]) {
+                add(column, src, *weight);
+            }
+            for value in column {
+                // (rounded: `round` is slow in WebAssembly)
+                *value = (value.clamp(0.0, 255.0) + 0.5).floor();
             }
         }
         // 2D DCT of the kept frequencies, rows then columns (the scale does not matter, only
         // the comparisons between values)
-        let mut half = [[0f32; KEEP]; DCT_SIDE];
-        for (out, row) in half.iter_mut().zip(&small) {
-            for (value, cos) in out.iter_mut().zip(&self.cos) {
-                *value = row.iter().zip(cos).map(|(v, c)| v * c).sum();
+        let mut half = [[0f32; DCT_SIDE]; KEEP];
+        for (out, cos) in half.iter_mut().zip(&self.cos) {
+            for (column, cos) in small.iter().zip(cos) {
+                add(out, column, *cos);
             }
         }
+        let half: [[f32; KEEP]; DCT_SIDE] =
+            std::array::from_fn(|y| std::array::from_fn(|x| half[x][y]));
         let mut dct = [[0f32; KEEP]; KEEP];
-        for (row, cos) in dct.iter_mut().zip(&self.cos) {
-            for (kx, value) in row.iter_mut().enumerate() {
-                *value = half.iter().zip(cos).map(|(h, c)| h[kx] * c).sum();
+        for (out, cos) in dct.iter_mut().zip(&self.cos) {
+            for (row, cos) in half.iter().zip(cos) {
+                add(out, row, *cos);
             }
         }
         // double gradient: along the rows, then along the columns
@@ -424,6 +433,14 @@ impl CardHasher {
             *dst = word.to_le_bytes();
         }
         ImgHash::new(&bytes, Some(color)).expect("short enough")
+    }
+}
+
+/// Adds some values, each times a `weight`.
+#[inline(always)]
+fn add<const N: usize>(to: &mut [f32; N], values: &[f32; N], weight: f32) {
+    for (to, value) in to.iter_mut().zip(values) {
+        *to += value * weight;
     }
 }
 

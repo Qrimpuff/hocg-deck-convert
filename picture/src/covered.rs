@@ -12,10 +12,11 @@
 //! same size.
 
 use crate::edges::Edges;
+use crate::field::Fields;
 use crate::grid::art_scan_windows;
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, Found, Matcher};
-use crate::partial::{Artworks, Partial, Ranked};
+use crate::partial::{Artworks, Changes, Partial};
 use crate::rect::{CARD_RATIO, Rect};
 use hocg_fan_sim_assets_model::ArtHash;
 use hocg_fan_sim_assets_model::art_hash::{SAMPLES, WINDOW};
@@ -25,8 +26,6 @@ use std::sync::Arc;
 /// The cells of an artwork (columns, rows).
 const COLS: usize = 8;
 const ROWS: usize = 6;
-/// The samples along a cell.
-const CELL: usize = SAMPLES.0 / COLS;
 const DIRECTIONS: usize = 4;
 
 /// The cells of an artwork that can be seen: the first column and the one after the last, and the
@@ -243,20 +242,30 @@ impl View<'_> {
         best_sides(self.edges.sides(r))
     }
 
-    /// Some cells of the artwork of a card.
-    fn part(&self, r: &Rect, [left, right, top, bottom]: Cells) -> Option<Partial> {
+    /// How the light changes over the artwork of a card.
+    fn changes(&self, r: &Rect) -> Changes {
         let mut light = [0.0; SAMPLES.0 * SAMPLES.1];
         self.integral.light_art_into(r, WINDOW, &mut light);
-        let seen: [Option<f32>; SAMPLES.0 * SAMPLES.1] = std::array::from_fn(|i| {
-            let (x, y) = (i % SAMPLES.0 / CELL, i / SAMPLES.0 / CELL);
-            let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
-            inside.then_some(light[i])
-        });
-        Partial::new_min(&seen, MIN_CELLS * MIN_CELLS)
+        Changes::new(&light)
+    }
+
+    /// Some cells of the artwork of a card.
+    fn part(&self, r: &Rect, cells: Cells) -> Partial {
+        Partial::of_cells(&self.changes(r), cells)
     }
 
     fn look(&self, artworks: &Artworks, rect: Rect, cells: Cells, card: usize) -> Option<Look> {
-        let part = self.part(&rect, cells)?;
+        Self::look_at(&self.changes(&rect), artworks, rect, cells, card)
+    }
+
+    fn look_at(
+        changes: &Changes,
+        artworks: &Artworks,
+        rect: Rect,
+        cells: Cells,
+        card: usize,
+    ) -> Option<Look> {
+        let part = Partial::of_cells(changes, cells);
         let (certainty, entry) = artworks.certainty_of(&part, card)?;
         Some(Look {
             rect,
@@ -273,9 +282,12 @@ impl View<'_> {
     /// much of its artwork as can be seen.
     fn fit(&self, artworks: &Artworks, start: Look) -> Look {
         let mut best = start;
+        // (where it was before looks less like it)
+        let mut before = None;
         for step in STEPS {
             for _ in 0..8 {
                 let r = best.rect;
+                let changes = self.changes(&r);
                 let s = step * r.w;
                 let sizes = |of: f32| of * (1.0 - RESIZED)..=of * (1.0 + RESIZED);
                 let moved = |dx: f32, dy: f32, dw: f32, dh: f32, turn: f32| {
@@ -307,28 +319,34 @@ impl View<'_> {
                     moved(0.0, 0.0, 0.0, 0.0, turn),
                     moved(0.0, 0.0, 0.0, 0.0, -turn),
                 ];
-                let moves = moves.into_iter().flatten();
-                let moves = moves.into_iter().map(|r| (r, best.cells));
+                let moves = (moves.into_iter().flatten())
+                    .filter(|moved| *moved != r && Some((*moved, best.cells)) != before)
+                    .filter_map(|r| self.look(artworks, r, best.cells, best.card));
                 let parts = (0..4).flat_map(|side| {
                     [-1, 1].map(|d| {
                         let mut cells = best.cells;
                         cells[side] = cells[side].saturating_add_signed(d);
-                        (r, cells)
+                        cells
                     })
                 });
-                let parts = parts.filter(|(_, [left, right, top, bottom])| {
+                let parts = parts.filter(|cells| {
+                    let [left, right, top, bottom] = cells;
                     left + MIN_CELLS <= *right
                         && *right <= COLS
                         && top + MIN_CELLS <= *bottom
                         && *bottom <= ROWS
+                        && *cells != best.cells
                 });
+                let parts = parts
+                    .filter_map(|cells| Self::look_at(&changes, artworks, r, cells, best.card));
                 let next = moves
                     .chain(parts)
-                    .filter(|next| *next != (best.rect, best.cells))
-                    .filter_map(|(r, cells)| self.look(artworks, r, cells, best.card))
                     .max_by(|a, b| a.certainty.total_cmp(&b.certainty));
                 match next {
-                    Some(next) if next.certainty > best.certainty + 0.02 => best = next,
+                    Some(next) if next.certainty > best.certainty + 0.02 => {
+                        before = Some((r, best.cells));
+                        best = next;
+                    }
                     _ => break,
                 }
             }
@@ -502,22 +520,28 @@ impl View<'_> {
     fn recognize(&self, artworks: &Artworks, window: &Window, in_row: bool) -> Option<Look> {
         let cards = if in_row { CARDS_IN_ROW } else { CARDS };
         let cells = PARTS[window.part];
-        let rank = |r: &Rect, cells: Cells, at_least: f32| -> Option<Vec<Ranked>> {
-            Some(artworks.rank(&[&self.part(r, cells)?], &[0.0], at_least, false))
-        };
-        let mut best = rank(&window.rect, cells, 4.0)?
-            .iter()
+        let part = self.part(&window.rect, cells);
+        let mut best = (artworks.rank(&[&part], &[0.0], 4.0, false).iter())
             .take(cards)
             .filter_map(|r| self.look(artworks, window.rect, cells, r.card))
             .map(|look| self.fit(artworks, look))
             .max_by(|a, b| a.certainty.total_cmp(&b.certainty))
             .filter(|look| look.certainty >= UNLIKE)?;
-        let others = rank(&best.rect, best.cells, 3.0)?;
+        // (the other cards take the longest to compare)
+        best.sides = self.sides(&best.rect);
+        if best.sides.iter().any(|s| *s < SIDES) {
+            return None;
+        }
+        let part = self.part(&best.rect, best.cells);
+        if artworks.has_same_lines_only(&part, best.card) {
+            return None;
+        }
+        let others = artworks.rank(&[&part], &[0.0], 3.0, false);
         let other = others.iter().find(|r| r.card != best.card);
         best.margin = best.certainty - other.map_or(3.0, |r| r.certainty);
-        best.sides = self.sides(&best.rect);
-        let like = best.margin >= MARGIN_IN_ROW && best.sides.iter().all(|s| *s >= SIDES);
-        (like && !self.is_across(&best.rect, best.cells, best.score() >= SURE)).then_some(best)
+        (best.margin >= MARGIN_IN_ROW
+            && !self.is_across(&best.rect, best.cells, best.score() >= SURE))
+        .then_some(best)
     }
 }
 
@@ -569,6 +593,7 @@ pub(crate) struct Covered {
     /// the windows to screen, and the next one
     windows: Vec<Rect>,
     next: usize,
+    fields: Fields,
     /// the ones that could be cards, then the ones to try (the last first)
     tries: Vec<Window>,
     screened: bool,
@@ -590,6 +615,7 @@ impl Covered {
             in_rows: false,
             windows: rejected,
             next: 0,
+            fields: Fields::default(),
             tries: vec![],
             screened: false,
             looks: vec![],
@@ -599,12 +625,18 @@ impl Covered {
 
     pub(crate) fn progress(&self) -> f32 {
         let part = |next: usize, len: usize| next as f32 / len.max(1) as f32;
-        let of_size = match (self.screened, self.size) {
-            (false, _) => 0.5 * part(self.next, self.windows.len()),
-            (true, _) => 1.0 - 0.5 * part(self.tries.len(), TRIES).min(1.0),
+        let done = if self.screened {
+            1.0 - 0.8 * part(self.tries.len(), TRIES).min(1.0)
+        } else {
+            0.2 * part(self.next, self.windows.len())
         };
-        let done = if self.size.is_none() { 0.0 } else { 0.3 };
-        done + (if self.size.is_none() { 0.3 } else { 0.7 }) * of_size
+        // (the ones in the rows take the longest, when there are any)
+        let (from, to) = match self.size {
+            None => (0.0, 0.2),
+            Some(_) if self.in_rows => (0.55, 1.0),
+            Some(_) => (0.2, 0.55),
+        };
+        from + (to - from) * done
     }
 
     /// Does a step, with the cards found before: the ones that can't be cards with the ones
@@ -704,7 +736,8 @@ impl Covered {
         if sides < ON_LINES {
             return;
         }
-        let Some(art) = view.matcher.art_hash(view.integral, &rect) else {
+        let hash = (view.matcher).art_hash_of_window(&mut self.fields, view.integral, &rect);
+        let Some((art, rect)) = hash else {
             return;
         };
         let art = Bits::new(&art);
@@ -776,6 +809,7 @@ impl Covered {
             c.seen().overlap(&seen) > SEEN_ON_CARD
                 || (c.card == look.card && c.rect.overlap(&look.rect) > SAME_STACK)
         });
+        // (already counted)
         !on_found && !on_cards
     }
 
@@ -878,6 +912,9 @@ impl Covered {
                     uncertain: ambiguous || card.score() < SURE,
                     shingled: false,
                     covered: Some(view.not_under(&card)),
+                    copies: 0,
+                    under: false,
+                    beside: None,
                 }
             })
             .collect()

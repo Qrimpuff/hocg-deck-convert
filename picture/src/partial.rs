@@ -3,11 +3,11 @@
 //! An [`ArtHash`] describes each cell of a grid over the artwork on its own, so the cells that
 //! can be seen can be compared with the same ones of the illustrations.
 
+use crate::art::{changes, directions};
 use crate::hash::HashIndex;
 use hocg_fan_sim_assets_model::ArtHash;
 use hocg_fan_sim_assets_model::art_hash::{BYTES, SAMPLES};
 use std::collections::HashMap;
-use std::f32::consts::PI;
 
 /// The grid, the samples along a cell, and the directions of the lines in each.
 const COLS: usize = 8;
@@ -19,6 +19,10 @@ const DIRECTIONS: usize = 4;
 /// With fewer cells, a part looks like too many artworks.
 const MIN_CELLS: usize = 4;
 
+/// A part looks like an artwork by the main direction of its lines only when it is less certain than
+/// this without it, and by that much.
+const LINES_ONLY: (f32, f32) = (5.5, 2.5);
+
 type Cell = [f32; DIRECTIONS];
 
 /// The quantized values of a hash (`-3`, `-1`, `1`, or `3` per direction).
@@ -28,6 +32,21 @@ fn levels(hash: &ArtHash) -> [Cell; CELLS] {
     let level = |i: usize| 2.0 * bit(i) + bit(BYTES * 4 + i);
     std::array::from_fn(|cell| std::array::from_fn(|d| level(cell * DIRECTIONS + d)))
 }
+
+/// How the light changes at all the samples of an artwork, to compare several parts of it.
+pub struct Changes([([u32; SAMPLES.0], [f32; SAMPLES.0], [f32; SAMPLES.0]); SAMPLES.1]);
+
+impl Changes {
+    pub fn new(light: &[f32; SAMPLES.0 * SAMPLES.1]) -> Self {
+        Self(std::array::from_fn(|row| {
+            let (right, down) = changes::<{ SAMPLES.0 }>(light, row);
+            directions(&right, &down)
+        }))
+    }
+}
+
+/// The samples of an artwork that can be seen: a bit for each one of a row.
+pub type Seen = [u64; SAMPLES.1];
 
 /// A part of an artwork.
 #[derive(Debug)]
@@ -52,90 +71,87 @@ impl Partial {
     /// Like [`Partial::new`], but returns `None` before computing gradients if fewer than
     /// `min_cells` cells have enough visible interior samples.
     pub fn new_min(light: &[Option<f32>], min_cells: usize) -> Option<Self> {
-        let (cols, rows) = SAMPLES;
+        let mut all = [0.0; SAMPLES.0 * SAMPLES.1];
+        let mut seen: Seen = [0; SAMPLES.1];
+        for (i, light) in light.iter().enumerate() {
+            if let Some(light) = light {
+                all[i] = *light;
+                seen[i / SAMPLES.0] |= 1 << (i % SAMPLES.0);
+            }
+        }
+        Self::of_seen(&seen, min_cells, |light| *light = all)
+    }
+
+    /// Like [`Partial::new_min`], from which samples can be seen: the light of the samples is only
+    /// asked for when there are enough.
+    pub fn of_seen(
+        seen: &Seen,
+        min_cells: usize,
+        light_into: impl FnOnce(&mut [f32; SAMPLES.0 * SAMPLES.1]),
+    ) -> Option<Self> {
+        const W: usize = SAMPLES.0;
+        const SIDES: u64 = 1 | 1 << (W - 1);
         let min_count = (CELL * CELL * 2).div_ceil(3) as u32;
+        // the samples with the ones around them
+        let known: Seen = std::array::from_fn(|y| {
+            let around = if y > 0 && y + 1 < SAMPLES.1 {
+                seen[y - 1] & seen[y + 1]
+            } else {
+                u64::MAX
+            };
+            let row = seen[y];
+            row & (row << 1 & row >> 1 | SIDES) & around
+        });
         let mut counts = [0u32; CELLS];
-        let mut grad = [(0.0f32, 0.0f32); SAMPLES.0 * SAMPLES.1];
-        let mut valid = [false; SAMPLES.0 * SAMPLES.1];
-
-        for y in 0..rows {
-            let row_off = y * cols;
-            let cell_row = y / CELL * COLS;
-            for x in 0..cols {
-                let i = row_off + x;
-                if light[i].is_none() {
-                    continue;
-                }
-                let dx = if x > 0 && x + 1 < cols {
-                    match (light[i + 1], light[i - 1]) {
-                        (Some(a), Some(b)) => a - b,
-                        _ => continue,
-                    }
-                } else {
-                    0.0
-                };
-                let dy = if y > 0 && y + 1 < rows {
-                    match (light[i + cols], light[i - cols]) {
-                        (Some(a), Some(b)) => a - b,
-                        _ => continue,
-                    }
-                } else {
-                    0.0
-                };
-                let cell = cell_row + x / CELL;
-                counts[cell] += 1;
-                grad[i] = (dx, dy);
-                valid[i] = true;
+        for (y, row) in known.iter().enumerate() {
+            for (x, count) in counts[y / CELL * COLS..][..COLS].iter_mut().enumerate() {
+                *count += (row >> (x * CELL) & ((1 << CELL) - 1)).count_ones();
             }
         }
-
-        let mut enough = 0usize;
-        for &c in &counts {
-            if c >= min_count {
-                enough += 1;
-            }
-        }
-        if enough < min_cells {
+        if counts.iter().filter(|c| **c >= min_count).count() < min_cells {
             return None;
         }
-
+        let mut light = [0.0; SAMPLES.0 * SAMPLES.1];
+        light_into(&mut light);
         let mut lines = [Cell::default(); CELLS];
-        let scale_dir = DIRECTIONS as f32 / PI;
-        for cy in 0..ROWS {
-            for cx in 0..COLS {
-                let cell = cy * COLS + cx;
-                if counts[cell] < min_count {
-                    continue;
-                }
-                let y0 = cy * CELL;
-                let x0 = cx * CELL;
-                for y in y0..y0 + CELL {
-                    let row_off = y * cols;
-                    for x in x0..x0 + CELL {
-                        let i = row_off + x;
-                        if !valid[i] {
-                            continue;
-                        }
-                        let (dx, dy) = grad[i];
-                        let sq = dx * dx + dy * dy;
-                        if sq == 0.0 {
-                            continue;
-                        }
-                        let strength = sq.sqrt();
-                        let mut angle = crate::art::atan2_fast(dy, dx);
-                        if angle < 0.0 {
-                            angle += PI;
-                        }
-                        let direction = angle * scale_dir;
-                        let next = direction.fract();
-                        let direction = direction as usize;
-                        lines[cell][direction % DIRECTIONS] += (1.0 - next) * strength;
-                        lines[cell][(direction + 1) % DIRECTIONS] += next * strength;
-                    }
-                }
+        for (y, row) in known.iter().enumerate().filter(|(_, row)| **row != 0) {
+            let (right, down) = changes::<W>(&light, y);
+            let (bins, next, change) = directions(&right, &down);
+            let mut row = *row;
+            while row != 0 {
+                let x = row.trailing_zeros() as usize;
+                row &= row - 1;
+                let (line, bin) = (&mut lines[y / CELL * COLS + x / CELL], bins[x] as usize);
+                line[bin % DIRECTIONS] += (1.0 - next[x]) * change[x];
+                line[(bin + 1) % DIRECTIONS] += next[x] * change[x];
             }
         }
+        Some(Self::of_lines(&counts, &lines, min_count))
+    }
 
+    /// The cells of an artwork between two columns and two rows, the last ones not included (like
+    /// [`Partial::new_min`]: the light next to the cells can't be seen).
+    pub fn of_cells(changes: &Changes, [left, right, top, bottom]: [usize; 4]) -> Self {
+        let inside = |from: usize, to: usize, all: usize| {
+            from * CELL + usize::from(from > 0)..to * CELL - usize::from(to < all)
+        };
+        let mut counts = [0u32; CELLS];
+        let mut lines = [Cell::default(); CELLS];
+        for y in inside(top, bottom, ROWS) {
+            let (bins, next, change) = &changes.0[y];
+            for x in inside(left, right, COLS) {
+                let cell = y / CELL * COLS + x / CELL;
+                let (line, bin) = (&mut lines[cell], bins[x] as usize);
+                counts[cell] += 1;
+                line[bin % DIRECTIONS] += (1.0 - next[x]) * change[x];
+                line[(bin + 1) % DIRECTIONS] += next[x] * change[x];
+            }
+        }
+        Self::of_lines(&counts, &lines, 1)
+    }
+
+    /// From the lines of the cells, with at least `min_count` samples that can be seen.
+    fn of_lines(counts: &[u32; CELLS], lines: &[Cell; CELLS], min_count: u32) -> Self {
         let mut indices = [0u8; CELLS];
         let mut values = [Cell::default(); CELLS];
         let mut len = 0;
@@ -172,13 +188,13 @@ impl Partial {
                 *v -= mean;
             }
         }
-        Some(Self {
+        Self {
             indices,
             values,
             len,
             inv_n,
             spread,
-        })
+        }
     }
 
     /// How many cells of the artwork can be seen.
@@ -215,6 +231,39 @@ impl Partial {
     fn similarity(&self, art: &Art) -> f32 {
         let (common, spreads) = self.raw_match(art);
         common / spreads.sqrt()
+    }
+
+    /// Whether a part is only like an artwork by the direction that most of its lines have, like
+    /// the sides of the cards next to it.
+    fn has_same_lines_only(&self, art: &Art) -> bool {
+        let certainty = self.certainty(self.similarity(art));
+        let inv = 1.0 / self.len.max(1) as f32;
+        let cells = || {
+            let indices = self.indices[..self.len].iter();
+            indices
+                .map(|c| &art.cells[*c as usize].0)
+                .zip(&self.values[..self.len])
+        };
+        // (without the mean of each direction)
+        let mut means = [[0.0f32; 2]; DIRECTIONS];
+        for (a, b) in cells() {
+            for (d, mean) in means.iter_mut().enumerate() {
+                *mean = [mean[0] + a[d] * inv, mean[1] + b[d] * inv];
+            }
+        }
+        let (mut common, mut spread_a, mut spread_b) = (0.0f32, 0.0f32, 0.0f32);
+        for (a, b) in cells() {
+            for (d, mean) in means.iter().enumerate() {
+                let (a, b) = (a[d] - mean[0], b[d] - mean[1]);
+                common += a * b;
+                spread_a += a * a;
+                spread_b += b * b;
+            }
+        }
+        let similarity = common / (spread_a * spread_b).max(1e-6).sqrt();
+        let n = (self.len.saturating_sub(1) * DIRECTIONS) as f32 - 3.0;
+        let without = similarity.clamp(-0.999, 0.999).atanh() * n.max(0.0).sqrt();
+        without < LINES_ONLY.0 && without < certainty - LINES_ONLY.1
     }
 
     /// How surely a similarity is not by chance: more when more can be seen.
@@ -426,6 +475,14 @@ impl Artworks {
             .map(|(similarity, entry)| (part.certainty(similarity), entry))
     }
 
+    /// Whether a part is only like a card by the main direction of its lines.
+    pub fn has_same_lines_only(&self, part: &Partial, card: usize) -> bool {
+        let first = self.arts.partition_point(|a| a.card < card);
+        let arts = self.arts[first..].iter().take_while(|a| a.card == card);
+        let closest = arts.max_by(|a, b| part.similarity(a).total_cmp(&part.similarity(b)));
+        closest.is_some_and(|art| part.has_same_lines_only(art))
+    }
+
     /// The cards that look like any of some parts, the most certain first: each with its closest
     /// artwork and part. The certainty of each part is increased by its `bonus`. Only the cheers
     /// are looked for, or only the other cards.
@@ -457,8 +514,9 @@ impl Artworks {
                 if common <= 0.0 || common * common < least[i] * spreads {
                     continue;
                 }
-                let certainty = part.certainty(common / spreads.sqrt()) + bonus[i];
-                if certainty > best {
+                let certainty = part.certainty(common / spreads.sqrt());
+                if certainty + bonus[i] > best {
+                    let certainty = certainty + bonus[i];
                     best = certainty;
                     let new = Ranked {
                         card: art.card,
@@ -532,6 +590,27 @@ mod tests {
     }
 
     #[test]
+    fn some_cells_are_like_a_part_without_the_others() {
+        let light: [f32; SAMPLES.0 * SAMPLES.1] = light(3).try_into().unwrap();
+        let changes = Changes::new(&light);
+        for [left, right, top, bottom] in [[0, COLS, 0, ROWS], [0, 5, 0, ROWS], [2, 6, 1, 4]] {
+            let seen: Vec<Option<f32>> = (light.iter().enumerate())
+                .map(|(i, light)| {
+                    let (x, y) = (i % SAMPLES.0 / CELL, i / SAMPLES.0 / CELL);
+                    let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
+                    inside.then_some(*light)
+                })
+                .collect();
+            let (part, cells) = (
+                Partial::new(&seen),
+                Partial::of_cells(&changes, [left, right, top, bottom]),
+            );
+            assert_eq!(part.indices[..part.len], cells.indices[..cells.len]);
+            assert_eq!(part.values[..part.len], cells.values[..cells.len]);
+        }
+    }
+
+    #[test]
     fn the_cards_that_look_like_parts_are_ranked() {
         let arts = Artworks::of_hashes((0..50).map(|seed| ArtHash::of_light(&light(seed)).0));
         // the left third of two artworks
@@ -556,6 +635,37 @@ mod tests {
         // none of them is a cheer
         assert!(arts.rank(&[&a, &b], &[0.0, 0.0], 0.0, true).is_empty());
         assert!(arts.certainty_of(&a, 50).is_none());
+    }
+
+    #[test]
+    fn the_sides_of_the_next_cards_are_not_an_artwork() {
+        // an artwork with upright lines nearly everywhere, and others
+        let lines: Vec<f32> = (light(1).iter().enumerate())
+            .map(|(i, light)| 400.0 * ((i % SAMPLES.0 / 3) % 2) as f32 + 0.2 * light)
+            .collect();
+        let lights = (0..20).map(|seed| {
+            if seed == 0 {
+                lines.clone()
+            } else {
+                light(seed)
+            }
+        });
+        let arts = Artworks::of_hashes(lights.map(|light| ArtHash::of_light(&light).0));
+        // the left side of it, of some other lines, and of another artwork
+        let side = |light: &[f32]| {
+            let seen = |i: usize| i % SAMPLES.0 < SAMPLES.0 / 4;
+            let part: Vec<_> = (light.iter().enumerate())
+                .map(|(i, l)| seen(i).then_some(*l))
+                .collect();
+            Partial::new(&part)
+        };
+        let others: Vec<f32> = (light(99).iter().enumerate())
+            .map(|(i, light)| 400.0 * ((i % SAMPLES.0 / 3) % 2) as f32 + 0.2 * light)
+            .collect();
+        let (certainty, _) = arts.certainty_of(&side(&others), 0).unwrap();
+        assert!(certainty > 5.0, "{certainty}");
+        assert!(arts.has_same_lines_only(&side(&others), 0));
+        assert!(!arts.has_same_lines_only(&side(&light(7)), 7));
     }
 
     #[test]

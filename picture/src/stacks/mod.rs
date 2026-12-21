@@ -50,7 +50,7 @@ const SLANTS: [i32; 5] = [0, -3, 3, -6, 6];
 /// The pixels compared on each side of the strip.
 const PAD: usize = 12;
 /// How far from the card copies are searched.
-const REACH: usize = CARD_W * 3;
+const REACH: usize = CARD_W * 6;
 /// Noise of a photo: blocks with less contrast than this can't match well.
 const NOISE: f32 = 30.0;
 /// More copies than this are something else (a pattern).
@@ -76,7 +76,7 @@ const SAME_CARD: f32 = 4.8;
 const COLUMN: usize = 6;
 /// How certain a copy turned sideways must be (the card must be the one it looks like the most),
 /// and how much of its artwork must be seen.
-const SIDEWAYS: f32 = 7.0;
+const SIDEWAYS: f32 = 8.0;
 const SIDEWAYS_CELLS: usize = 16;
 const SIDEWAYS_ODDS: f32 = 6.0;
 /// Under this score, a block that may be under another card is.
@@ -99,10 +99,15 @@ const DISTINCT: f32 = 0.25;
 const MAIN_DECK: u32 = 50;
 const MAX_OFF: u32 = 3;
 const OFF_ODDS: f32 = 2.0;
+/// Decks have more cards with all the copies they can have than with one less (about 1.7 times as
+/// many).
+const ALL_COPIES: f32 = 0.5;
 /// A count less likely than this is as good as a guess: the copies are counted again all around the
 /// card, if they are at least this sure (see [`Around::fan`]).
 const GUESS: f32 = 3.0;
 const SURE_FAN: f32 = 0.5;
+/// How likely all the copies that a card can have must be to stop looking for others.
+const FULL: f32 = 6.0;
 /// The odds of the copies found around a card.
 const FOUND_AROUND: f32 = 6.0;
 /// When a first strip is wider than this, it isn't searched in the fine view.
@@ -120,9 +125,16 @@ pub struct Card {
     pub max: u32,
     /// the card is in the main deck
     pub is_main: bool,
+    /// the copies already recognized under it
+    pub copies: u32,
 }
 
 impl Card {
+    /// Whether it can have more copies than the ones already recognized.
+    fn may_have_more(&self) -> bool {
+        self.copies + 1 < self.max
+    }
+
     /// Whether a side of the card isn't under other cards.
     fn is_open(&self, side: Side) -> bool {
         let (r, seen) = (&self.rect, &self.seen);
@@ -160,6 +172,33 @@ impl Counts {
     fn best(&self) -> (u32, f32) {
         let best = self.0.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1));
         best.unwrap_or_default()
+    }
+}
+
+/// The likely counts of the copies of a card the ways it is seen (at all the angles).
+#[derive(Debug, Clone, Default)]
+struct Views {
+    seen: usize,
+    /// the sum of the odds of each count
+    sums: Vec<(u32, f32)>,
+}
+
+impl Views {
+    fn add(&mut self, counts: &Counts, max: u32) {
+        self.seen += usize::from(!counts.0.is_empty());
+        for &(copies, odds) in &counts.0 {
+            let copies = copies.min(max - 1);
+            match self.sums.iter_mut().find(|(n, _)| *n == copies) {
+                Some((_, sum)) => *sum += odds,
+                None => self.sums.push((copies, odds)),
+            }
+        }
+    }
+
+    /// The odds of a count, on average.
+    fn odds(&self, copies: u32) -> f32 {
+        let sum = self.sums.iter().find(|(n, _)| *n == copies);
+        sum.map_or(0.0, |(_, sum)| sum / self.seen.max(1) as f32)
     }
 }
 
@@ -429,8 +468,10 @@ pub struct Stacks {
     hidden: Vec<Hidden>,
     /// the next place, the same one in a fine view, can't find more
     skip_fine: bool,
-    /// the likely copies of each card
+    /// the likely copies of each card, the way it is seen best
     counts: Vec<Counts>,
+    /// the same for all the ways it is seen
+    views: Vec<Views>,
     /// then the cards to look around of, how many were, and the surest count of the last one
     recounts: Option<Vec<Recount>>,
     recounted: usize,
@@ -447,6 +488,7 @@ impl Stacks {
         Self {
             picture,
             counts: vec![counts; cards.len()],
+            views: vec![Views::default(); cards.len()],
             cards,
             artworks,
             firsts: vec![],
@@ -488,7 +530,7 @@ impl Stacks {
             }
         } else if let Some(&(place, direction)) = self.places.get(self.searched) {
             self.searched += 1;
-            if !(place.fine && self.skip_fine) {
+            if !(place.fine && self.skip_fine || self.is_full(place.card)) {
                 let cached_first = (place.turn == 0.0 && !place.fine && place.card < initial_cards)
                     .then(|| self.firsts[place.card * sides + place.side]);
                 let (counts, width, hidden) = count_place(
@@ -507,6 +549,7 @@ impl Stacks {
                     card.max = 1 + counts.best().0.min(card.max - 1);
                     self.counts[place.card].0.retain(|c| c.0 < card.max);
                 }
+                self.views[place.card].add(&counts, card.max);
                 for (copies, odds) in counts.0 {
                     let copies = copies.min(card.max - 1);
                     self.counts[place.card].add(copies, odds - 0.1 * place.turn.abs());
@@ -515,6 +558,7 @@ impl Stacks {
                     let card = self.cards.len();
                     self.cards.push(hidden.card);
                     self.counts.push(Counts(vec![(0, 0.0)]));
+                    self.views.push(Views::default());
                     self.hidden.push(hidden);
                     if hidden.card.max > 1 {
                         let turns = TURNS.into_iter().flat_map(|t| [(t, false), (t, true)]);
@@ -550,6 +594,12 @@ impl Stacks {
         false
     }
 
+    /// Whether a card surely has all the copies it can: it isn't searched at the other angles.
+    fn is_full(&self, card: usize) -> bool {
+        let (copies, odds) = self.counts[card].best();
+        copies + 1 >= self.cards[card].max && odds >= FULL
+    }
+
     /// The cards to look around of, in a picture with stacks.
     fn recounts(&self) -> Vec<Recount> {
         let best: Vec<_> = self.counts.iter().map(Counts::best).collect();
@@ -558,7 +608,7 @@ impl Stacks {
         }
         let mut recounts = vec![];
         for (card, (copies, odds)) in best.into_iter().enumerate() {
-            if self.cards[card].max <= 1 {
+            if !self.cards[card].may_have_more() {
                 continue;
             }
             if copies + 1 < self.cards[card].max || odds < GUESS {
@@ -641,7 +691,7 @@ impl Stacks {
         });
         let mut places = vec![];
         for (card, firsts) in firsts.iter().enumerate() {
-            if self.cards[card].max <= 1 {
+            if !self.cards[card].may_have_more() {
                 continue;
             }
             for (side, direction) in directions.into_iter().enumerate() {
@@ -691,10 +741,21 @@ impl Stacks {
         &self.hidden
     }
 
+    /// The likely counts of a card, with at least the copies already recognized under it.
+    fn likely(&self, card: usize) -> Counts {
+        let Card { copies, max, .. } = self.cards[card];
+        let mut likely = Counts::default();
+        for &(n, odds) in &self.counts[card].0 {
+            likely.add(n.max(copies.min(max - 1)), odds);
+        }
+        likely
+    }
+
     /// The number of copies of each card (then of the hidden ones), with the card on top (when done).
     pub fn copies(&self) -> Vec<u32> {
-        let best = |counts: &Counts| 1 + counts.best().0;
-        let mut copies: Vec<u32> = self.counts.iter().map(best).collect();
+        let mut copies: Vec<u32> = (0..self.cards.len())
+            .map(|card| 1 + self.likely(card).best().0)
+            .collect();
         let main: Vec<usize> = (0..copies.len())
             .filter(|&i| self.cards[i].is_main)
             .collect();
@@ -713,21 +774,35 @@ impl Stacks {
     }
 
     /// The most likely counts of some cards with a total, and how much less likely than their
-    /// best ones they are.
+    /// best ones they are. A count can look better than another one at a single angle: what it
+    /// looks like at all of them counts as much. Then all the copies of a card are more likely.
     fn counts_of_total(&self, cards: &[usize], total: u32) -> Option<(f32, Vec<u32>)> {
         let mut totals: Vec<Option<(f32, Vec<u32>)>> = vec![None; total as usize + 1];
         totals[0] = Some((0.0, vec![]));
         for &card in cards {
-            let counts = &self.counts[card];
-            let (_, best) = counts.best();
+            let counts = self.likely(card);
+            let odds = |copies: u32, odds: f32| {
+                let all = match copies + 1 == self.cards[card].max {
+                    true => ALL_COPIES,
+                    false => 0.0,
+                };
+                // (the ones found around the card are not counted at these angles)
+                let seen = match odds {
+                    FOUND_AROUND => odds,
+                    _ => (odds + self.views[card].odds(copies)) / 2.0,
+                };
+                seen + all
+            };
+            let best = counts.best();
+            let best = odds(best.0, best.1);
             let mut next = vec![None; totals.len()];
             for (before, (cost, chosen)) in totals
                 .iter()
                 .enumerate()
                 .filter_map(|(i, t)| Some((i, t.as_ref()?)))
             {
-                for &(copies, odds) in &counts.0 {
-                    let cost = cost + best - odds;
+                for &(copies, seen) in &counts.0 {
+                    let cost = cost + best - odds(copies, seen);
                     let Some(slot) = next.get_mut(before + 1 + copies as usize) else {
                         continue;
                     };
@@ -806,6 +881,7 @@ mod tests {
             number,
             max: 4,
             is_main: true,
+            copies: 0,
         }
     }
 
@@ -838,6 +914,30 @@ mod tests {
         };
         assert_eq!((hidden.card.number, hidden.entry, hidden.under), (5, 5, 3));
         assert!((hidden.card.rect.x - 300.0).abs() < 5.0);
+    }
+
+    #[test]
+    fn a_missing_copy_is_the_likeliest_at_all_the_angles() {
+        let tops = [card((60, 30), 1), card((360, 30), 2)];
+        let mut stacks = Stacks::new(RgbImage::new(1, 1), tops.to_vec(), artworks(0..3));
+        // the first one only looks like 3 copies at an angle, the other one is as close at all
+        let angles = [
+            [vec![(1, 5.8), (2, 0.2)], vec![(2, 7.2), (3, 4.8)]],
+            [vec![(1, 4.5), (2, 1.5)], vec![(2, 6.3), (3, 5.6)]],
+            [vec![(1, 4.6), (2, 1.4)], vec![(2, 5.3), (3, 4.8)]],
+            [vec![(1, 0.0), (2, 5.4)], vec![(2, 5.8), (3, 5.4)]],
+        ];
+        for angle in angles {
+            for (i, counts) in angle.into_iter().enumerate() {
+                let counts = Counts(counts);
+                stacks.views[i].add(&counts, 4);
+                for (copies, odds) in counts.0 {
+                    stacks.counts[i].add(copies, odds);
+                }
+            }
+        }
+        let (_, counts) = stacks.counts_of_total(&[0, 1], 6).unwrap();
+        assert_eq!(counts, [2, 4]);
     }
 
     #[test]
@@ -1045,7 +1145,43 @@ mod tests {
     }
 
     #[test]
+    fn recognized_copies_are_kept_to_make_up_for_the_others() {
+        // 13 cards, 12 of them with their 3 copies recognized, and one that likely has 2 more
+        let cards: Vec<Card> = (0..13)
+            .map(|i| Card {
+                copies: if i < 12 { 3 } else { 0 },
+                ..card((0, 0), i)
+            })
+            .collect();
+        let mut stacks = Stacks::new(RgbImage::new(1, 1), cards, Arc::new(Artworks::default()));
+        stacks.counts[12].add(2, 1.0);
+        stacks.counts[12].add(1, 0.5);
+        let copies = stacks.copies();
+        assert_eq!((&copies[..12], copies[12]), (&[4; 12][..], 2));
+    }
+
+    #[test]
     fn no_cards() {
         assert!(count(table(&[]), &[]).is_empty());
+    }
+
+    #[test]
+    fn the_table_is_not_a_copy_of_another_print() {
+        let place = |card| Place {
+            card,
+            side: 0,
+            turn: 0.0,
+            fine: false,
+        };
+        let is_table = |picture: &RgbImage, cards: &[Card], card| {
+            let mut view = View::new(picture, cards, place(card));
+            view.ensure_past(&[0; BLOCKS], MAX_STRIP);
+            hidden::is_table(&view, &[0; BLOCKS], hidden::TABLE_STRIP)
+        };
+        // a card alone, and one with a copy under it at its left
+        let cards = [card((300, 100), 0), card((600, 100), 1)];
+        let picture = table(&[(300, 100, 0), (575, 100, 2), (600, 100, 1)]);
+        assert!(is_table(&picture, &cards, 0));
+        assert!(!is_table(&picture, &cards, 1));
     }
 }
