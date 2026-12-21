@@ -371,6 +371,16 @@ impl Search {
         &self.found
     }
 
+    /// Which slow recovery stage is currently running (after the initial quick scan).
+    pub(crate) fn recovery_phase(&self) -> Option<crate::Phase> {
+        match &self.stage {
+            Stage::Shingles(_) | Stage::Covered(_) => Some(crate::Phase::Overlapping),
+            Stage::Askew(_) => Some(crate::Phase::Tilted),
+            Stage::Foils(_) | Stage::Alone(_) => Some(crate::Phase::Foils),
+            _ => None,
+        }
+    }
+
     /// What is being done, and what comes next if this is the picture that is searched for all the
     /// cards.
     pub(crate) fn work(&self) -> Work {

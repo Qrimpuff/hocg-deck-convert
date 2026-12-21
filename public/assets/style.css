@@ -522,6 +522,10 @@
     color: var(--bulma-link);
 }
 
+.picture-drop-overlay-hint {
+    color: var(--bulma-text-weak);
+}
+
 .picture-header {
     display: flex;
     align-items: center;
@@ -704,6 +708,22 @@
     border-color: var(--bulma-link);
 }
 
+.picture-review-chip-name {
+    max-width: 11ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 400;
+    color: var(--bulma-text-weak);
+}
+
+.picture-review-divider {
+    margin: 0.55rem 0;
+    height: 1px;
+    background-color: currentColor;
+    opacity: 0.2;
+}
+
 .picture-problems-title {
     font-weight: 600;
     margin-bottom: 0.35rem;
@@ -758,6 +778,11 @@
 
 .picture-card.is-uncertain {
     border: 2px solid #ff922b;
+}
+
+.picture-card.is-removed {
+    border: 1.5px dashed var(--bulma-text-weak);
+    opacity: 0.45;
 }
 
 .picture-card .tag {

@@ -67,6 +67,7 @@ web-sys = { version = "0.3.107", features = [
     "File",
     "FileList",
     "HtmlCanvasElement",
+    "HtmlInputElement",
     "ColorSpaceConversion",
     "ImageBitmap",
     "ImageBitmapOptions",

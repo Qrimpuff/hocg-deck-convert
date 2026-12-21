@@ -8,7 +8,7 @@ use dioxus::logger::tracing::debug;
 use dioxus::prelude::*;
 use futures::StreamExt;
 use gloo::events::{EventListener, EventListenerOptions};
-use hocg_deck_convert_picture::{FoundCard, Library, Problem, Reading, RgbImage, Shrink};
+use hocg_deck_convert_picture::{FoundCard, Library, Phase, Problem, Reading, RgbImage, Shrink};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -21,8 +21,8 @@ use crate::app_state::use_persisted;
 use crate::components::modal_popup::{Popup, show_popup};
 use crate::tracker::TrackEvent;
 use crate::{
-    AUTO_SAVE_DECK, CURRENT_PAGE, CardLanguage, CardType, EDIT_DECK, EventType, IMPORT_FORMAT,
-    PREVIEW_CARD_LANG, PREVIEW_IMAGE_OPTIONS, Page, SHOW_PRICE, track_event,
+    AUTO_SAVE_DECK, COMMON_DECK, CURRENT_PAGE, CardType, EDIT_DECK, EventType, IMPORT_FORMAT,
+    PREVIEW_IMAGE_OPTIONS, Page, SHOW_PRICE, track_event,
 };
 
 /// A picture dropped onto the app window, waiting to be picked up by [`Import`].
@@ -34,6 +34,7 @@ struct DroppedPicture {
 
 static PENDING_PICTURE: GlobalSignal<Option<DroppedPicture>> = Signal::global(|| None);
 static CACHED_LIBRARY: GlobalSignal<Option<(u64, Library)>> = Signal::global(|| None);
+static PICTURE_IMPORT_MODE: GlobalSignal<ImportMode> = Signal::global(|| ImportMode::Replace);
 
 /// Order-independent fingerprint of the card-image hashes in `db`, so the precomputed
 /// [`Library`] is reused across imports while the database is unchanged.
@@ -189,14 +190,23 @@ pub fn DropOverlay() -> Element {
         return rsx! {};
     }
 
+    let is_adding =
+        *PICTURE_IMPORT_MODE.read() == ImportMode::Add && !COMMON_DECK.read().is_empty();
+
     rsx! {
         div { class: "picture-drop-overlay",
             div { class: "picture-drop-overlay-card",
                 span { class: "icon is-large",
                     i { class: "fa-solid fa-image fa-2x" }
                 }
-                p { class: "title is-5 mt-3 mb-1", "Drop a picture to import" }
-                p { class: "is-size-7 has-text-grey", "It stays on your device." }
+                p { class: "title is-5 mt-3 mb-1",
+                    if is_adding {
+                        "Drop a picture to add cards"
+                    } else {
+                        "Drop a picture to import"
+                    }
+                }
+                p { class: "is-size-7 picture-drop-overlay-hint", "It stays on your device." }
             }
         }
     }
@@ -206,8 +216,8 @@ pub fn DropOverlay() -> Element {
 /// recognized, and reading them stays fast.
 const MAX_SIZE: u32 = 1600;
 
-const NO_CARDS: &str = "No cards found in this picture. The front of the cards must be visible, \
-     sharp, and without light reflecting on them.";
+const NO_CARDS: &str = "No cards found in this picture. Make sure card fronts are visible, \
+     in focus, and free of glare.";
 
 /// A card found in a picture.
 #[derive(Debug, Clone, PartialEq)]
@@ -243,15 +253,27 @@ struct Shown {
     /// what makes the picture hard to read, if some cards can be missing
     problems: Vec<Problem>,
     summary: String,
+    /// whether this picture was added onto an existing deck rather than replacing it
+    added: bool,
 }
 
 /// Progress while reading a picture.
 #[derive(Clone, Copy, PartialEq)]
 struct ReadProgress {
     done: f32,
-    sideways: bool,
-    adjusting_angle: bool,
-    counting_copies: bool,
+    phase: Phase,
+}
+
+fn phase_label(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Reading => "Reading the picture…",
+        Phase::Sideways => "Few cards found. Trying sideways…",
+        Phase::AdjustingAngle => "Adjusting photo angle…",
+        Phase::Overlapping => "Looking for overlapping cards…",
+        Phase::Tilted => "Looking for tilted cards…",
+        Phase::Foils => "Checking shiny cards…",
+        Phase::CountingCopies => "Counting stacked copies…",
+    }
 }
 
 /// A flagged card to review from the imported picture.
@@ -266,12 +288,12 @@ struct ReviewCard {
 /// What is told of a problem of a picture, with its icon.
 fn problem_text(problem: Problem) -> (&'static str, &'static str) {
     match problem {
-        Problem::Overlapping => ("fa-solid fa-layer-group", "Cards cover each other"),
-        Problem::Glare => ("fa-solid fa-sun", "Light reflects on some cards"),
-        Problem::Blurry => ("fa-solid fa-droplet", "Some of it is blurry"),
-        Problem::Small => ("fa-solid fa-magnifying-glass", "The cards are small"),
-        Problem::Angled => ("fa-solid fa-vector-square", "It was taken from an angle"),
-        Problem::Scattered => ("fa-solid fa-shuffle", "Cards are turned different ways"),
+        Problem::Overlapping => ("fa-solid fa-layer-group", "Cards overlap"),
+        Problem::Glare => ("fa-solid fa-sun", "Glare on some cards"),
+        Problem::Blurry => ("fa-solid fa-droplet", "Part of the picture is blurry"),
+        Problem::Small => ("fa-solid fa-magnifying-glass", "Cards are small"),
+        Problem::Angled => ("fa-solid fa-vector-square", "Taken from an angle"),
+        Problem::Scattered => ("fa-solid fa-shuffle", "Cards face different ways"),
     }
 }
 
@@ -311,29 +333,87 @@ fn flagged_review_cards(cards: &[PictureCard], db: &CardsDatabase) -> Vec<Review
     review
 }
 
-fn review_chip_title(r: &ReviewCard, db: &CardsDatabase, lang: CardLanguage) -> String {
-    let name = r.card.card_info(db).and_then(|info| {
-        if lang == CardLanguage::Japanese {
-            info.name
-                .japanese
-                .as_deref()
-                .or(info.name.english.as_deref())
-        } else {
-            info.name
-                .english
-                .as_deref()
-                .or(info.name.japanese.as_deref())
-        }
-    });
+fn card_display_name<'a>(card: &CommonCard, db: &'a CardsDatabase) -> Option<&'a str> {
+    card.card_info(db).and_then(|info| {
+        info.name
+            .english
+            .as_deref()
+            .or(info.name.japanese.as_deref())
+    })
+}
+
+fn review_chip_title(r: &ReviewCard, db: &CardsDatabase) -> String {
+    let name = card_display_name(&r.card, db);
     let reason = match (r.uncertain, r.unsure) {
-        (true, true) => "low-confidence match, unreadable count",
-        (true, false) => "low-confidence match",
+        (true, true) => "uncertain match, unreadable copy count",
+        (true, false) => "uncertain match",
         (false, true) => "unreadable copy count",
         (false, false) => "",
     };
     match name {
-        Some(name) => format!("{} — {} ({})", r.card.card_number, name, reason),
+        Some(name) => format!("{}: {} ({})", r.card.card_number, name, reason),
         None => format!("{} ({})", r.card.card_number, reason),
+    }
+}
+
+/// Reflects live edits made in the deck (copy count adjustments or removals) onto the picture's
+/// overlay cards without misattributing counts when the same card appears in multiple boxes or was
+/// added onto a pre-existing deck.
+fn sync_live_cards(
+    cards: &[PictureCard],
+    deck: &DeckOrPile,
+    added: bool,
+) -> Vec<(PictureCard, bool)> {
+    cards
+        .iter()
+        .map(|c| {
+            let live_amount = deck.card_amount(&c.card.card_number, c.card.illustration_idx);
+            let removed = live_amount == 0;
+            let unique_in_picture = cards
+                .iter()
+                .filter(|other| {
+                    other.card.card_number == c.card.card_number
+                        && other.card.illustration_idx == c.card.illustration_idx
+                })
+                .count()
+                == 1;
+            let mut updated = c.clone();
+            if removed {
+                updated.card.amount = 0;
+                updated.unsure = false;
+                updated.uncertain = false;
+            } else if unique_in_picture && !added {
+                if live_amount != c.card.amount {
+                    updated.unsure = false;
+                }
+                updated.card.amount = live_amount;
+            }
+            (updated, removed)
+        })
+        .collect()
+}
+
+fn overlay_card_label(
+    card_number: &str,
+    amount: u32,
+    uncertain: bool,
+    unsure: bool,
+    removed: bool,
+) -> String {
+    if removed {
+        return format!("{card_number} (removed)");
+    }
+    let count = if unsure {
+        "unreadable copy count".to_string()
+    } else if amount == 1 {
+        "1 copy".to_string()
+    } else {
+        format!("{amount} copies")
+    };
+    if uncertain {
+        format!("{card_number} ({count}, uncertain match)")
+    } else {
+        format!("{card_number} ({count})")
     }
 }
 
@@ -547,7 +627,7 @@ async fn decode(blob: &web_sys::Blob) -> Result<RgbImage, String> {
 
 async fn shrink(bitmap: &web_sys::ImageBitmap) -> Result<RgbImage, String> {
     fn error<T>(_: T) -> String {
-        "This picture is too big.".into()
+        "Couldn't read this picture (it may be too large or unsupported).".into()
     }
     let (w, h) = (bitmap.width(), bitmap.height());
     if w == 0 || h == 0 {
@@ -561,30 +641,34 @@ async fn shrink(bitmap: &web_sys::ImageBitmap) -> Result<RgbImage, String> {
         .map_err(error)?;
     canvas.set_width(w);
     canvas.set_height(ROWS.min(h));
-    let options = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&options, &"willReadFrequently".into(), &true.into());
-    // (black where the picture is transparent)
-    let _ = js_sys::Reflect::set(&options, &"alpha".into(), &false.into());
-    let context: web_sys::CanvasRenderingContext2d = (canvas
-        .get_context_with_context_options("2d", &options))
-    .map_err(error)?
-    .ok_or("No canvas")?
-    .dyn_into()
-    .map_err(error)?;
-    let mut shrink = Shrink::new(w, h, MAX_SIZE);
-    for top in (0..h).step_by(ROWS as usize) {
-        let rows = ROWS.min(h - top);
-        context.clear_rect(0.0, 0.0, w as f64, rows as f64);
-        context
-            .draw_image_with_image_bitmap(bitmap, 0.0, -(top as f64))
-            .map_err(error)?;
-        let pixels = context.get_image_data(0.0, 0.0, w as f64, rows as f64);
-        shrink.add(&pixels.map_err(error)?.data());
-        pause().await;
+    let result = async {
+        let options = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&options, &"willReadFrequently".into(), &true.into());
+        // (black where the picture is transparent)
+        let _ = js_sys::Reflect::set(&options, &"alpha".into(), &false.into());
+        let context: web_sys::CanvasRenderingContext2d = (canvas
+            .get_context_with_context_options("2d", &options))
+        .map_err(error)?
+        .ok_or("No canvas")?
+        .dyn_into()
+        .map_err(error)?;
+        let mut shrink = Shrink::new(w, h, MAX_SIZE);
+        for top in (0..h).step_by(ROWS as usize) {
+            let rows = ROWS.min(h - top);
+            context.clear_rect(0.0, 0.0, w as f64, rows as f64);
+            context
+                .draw_image_with_image_bitmap(bitmap, 0.0, -(top as f64))
+                .map_err(error)?;
+            let pixels = context.get_image_data(0.0, 0.0, w as f64, rows as f64);
+            shrink.add(&pixels.map_err(error)?.data());
+            pause().await;
+        }
+        shrink.finish().ok_or_else(|| error(()))
     }
-    // (gives its memory back now on iPhones)
+    .await;
+    // (gives its memory back now on iPhones, even if reading failed)
     canvas.set_width(0);
-    shrink.finish().ok_or_else(|| error(()))
+    result
 }
 
 #[component]
@@ -600,6 +684,9 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
     impl TrackEvent for EventData {}
 
     let mut mode = use_persisted(Some("picture.import_mode".into()), || ImportMode::Replace);
+    use_effect(move || {
+        *PICTURE_IMPORT_MODE.write() = *mode.read();
+    });
     let mut file_name = use_signal(String::new);
     let mut picture_url = use_signal(|| Option::<String>::None);
     // while a picture is read: its progress (0 to 1) and active fallback stage
@@ -624,9 +711,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 }
                 *progress.write() = Some(ReadProgress {
                     done: 0.0,
-                    sideways: false,
-                    adjusting_angle: false,
-                    counting_copies: false,
+                    phase: Phase::Reading,
                 });
                 *error.write() = String::new();
                 *result.write() = None;
@@ -635,11 +720,10 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 }
                 *picture_url.write() = web_sys::Url::create_object_url_with_blob(&blob).ok();
 
-                let picture = match decode(&blob).await {
-                    Ok(_) if db.read().is_empty() => {
-                        Err("The cards are still loading, try again in a moment.".to_string())
-                    }
-                    picture => picture,
+                let picture = if db.read().is_empty() {
+                    Err("The card database is still loading. Try again in a moment.".to_string())
+                } else {
+                    decode(&blob).await
                 };
                 let mut problems = vec![];
                 let imported = match picture {
@@ -659,9 +743,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             }
                             *progress.write() = Some(ReadProgress {
                                 done: reading.progress(),
-                                sideways: reading.is_sideways(),
-                                adjusting_angle: reading.is_adjusting_angle(),
-                                counting_copies: reading.is_counting_copies(),
+                                phase: reading.phase(),
                             });
                             pause().await;
                             // a new picture replaces this one
@@ -684,7 +766,11 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                         unsure: imported
                             .as_ref()
                             .map_or(0, |i| i.cards.iter().filter(|c| c.unsure).count()),
-                        error: imported.as_ref().err().cloned(),
+                        error: match &imported {
+                            Ok(i) if i.cards.is_empty() => Some(NO_CARDS.into()),
+                            Ok(_) => None,
+                            Err(e) => Some(e.clone()),
+                        },
                     },
                 );
                 match imported {
@@ -712,6 +798,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             cards: imported.cards,
                             problems,
                             summary,
+                            added,
                         });
                     }
                     Err(e) => *error.write() = e,
@@ -766,40 +853,34 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         }
     });
 
-    let from_file = move |event: Event<FormData>| async move {
-        if let Some(file) = event.files().first() {
+    let from_file = move |_: Event<FormData>| {
+        let input = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("picture_import_file"))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+        let Some(input) = input else {
+            return;
+        };
+        let file = input.files().and_then(|files| files.item(0));
+        // allow selecting the same file or camera capture again (e.g. when adding cards)
+        input.set_value("");
+        if let Some(file) = file {
             *file_name.write() = file.name();
-            let pic_mode = *mode.peek();
-            match file.read_bytes().await {
-                Ok(bytes) => {
-                    let blob = gloo::file::Blob::new(bytes.as_ref());
-                    pictures.send((blob.into(), pic_mode));
-                }
-                Err(_) => *error.write() = "This file can't be read.".into(),
-            }
-            // allow selecting the same file or camera capture again (e.g. when adding cards)
-            if let Some(input) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id("picture_import_file"))
-            {
-                let _ = js_sys::Reflect::set(&input, &"value".into(), &"".into());
-            }
+            pictures.send((file.into(), *mode.peek()));
         }
     };
 
     let shown = result.read();
-    let (cards, problems, summary) = shown.as_ref().map_or((&[][..], &[][..], ""), |r| {
-        (&r.cards[..], &r.problems[..], &r.summary)
-    });
-    let unsure = cards.iter().filter(|c| c.unsure).count();
-    let uncertain = cards.iter().filter(|c| c.uncertain).count();
+    let (cards, problems, summary, added) =
+        shown.as_ref().map_or((&[][..], &[][..], "", false), |r| {
+            (&r.cards[..], &r.problems[..], &r.summary, r.added)
+        });
+    let live_cards = sync_live_cards(cards, &common_deck.read(), added);
     let db_ref = db.read();
-    let preview_lang = *PREVIEW_CARD_LANG.read();
-    let review_cards = if unsure > 0 || uncertain > 0 {
-        flagged_review_cards(cards, &db_ref)
-    } else {
-        vec![]
-    };
+    let active_cards: Vec<PictureCard> = live_cards.iter().map(|(c, _)| c.clone()).collect();
+    let review_cards = flagged_review_cards(&active_cards, &db_ref);
+    let unsure = review_cards.iter().filter(|r| r.unsure).count();
+    let uncertain = review_cards.iter().filter(|r| r.uncertain).count();
     let is_reading = progress.read().is_some();
     let has_picture = picture_url.read().is_some() || is_reading;
 
@@ -811,6 +892,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     r#type: "button",
                     class: "button is-small",
                     class: if *mode.read() == ImportMode::Replace { "is-link is-selected" },
+                    "aria-pressed": if *mode.read() == ImportMode::Replace { "true" } else { "false" },
                     title: "Replace the current cards",
                     onclick: move |_| *mode.write() = ImportMode::Replace,
                     span { class: "icon is-small",
@@ -822,6 +904,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     r#type: "button",
                     class: "button is-small",
                     class: if *mode.read() == ImportMode::Add { "is-link is-selected" },
+                    "aria-pressed": if *mode.read() == ImportMode::Add { "true" } else { "false" },
                     title: "Add to the current cards",
                     onclick: move |_| *mode.write() = ImportMode::Add,
                     span { class: "icon is-small",
@@ -879,8 +962,8 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     button {
                         r#type: "button",
                         class: "button is-small picture-toolbar-clear",
-                        title: "Clear picture",
-                        "aria-label": "Clear picture",
+                        title: "Hide picture preview (keeps imported cards)",
+                        "aria-label": "Hide picture preview",
                         disabled: is_reading,
                         onclick: move |_| {
                             *file_name.write() = String::new();
@@ -893,7 +976,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                         span { class: "icon is-small",
                             i { class: "fa-solid fa-xmark" }
                         }
-                        span { "Clear" }
+                        span { "Close" }
                     }
                 }
             }
@@ -901,21 +984,15 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
 
         if let Some(p) = *progress.read() {
             div { class: "field picture-progress",
-                p { class: "help mt-0 mb-1",
-                    if p.counting_copies {
-                        "Counting stacked copies…"
-                    } else if p.sideways {
-                        "Few cards found, reading the picture sideways…"
-                    } else if p.adjusting_angle {
-                        "Adjusting photo angle…"
-                    } else {
-                        "Reading the picture…"
+                p { class: "help mt-0 mb-1", "{phase_label(p.phase)}" }
+                if p.done > 0.0 {
+                    progress {
+                        class: "progress is-small is-link",
+                        max: "100",
+                        value: "{p.done * 100.0:.1}",
                     }
-                }
-                progress {
-                    class: "progress is-small is-link",
-                    max: "100",
-                    value: "{p.done * 100.0:.1}",
+                } else {
+                    progress { class: "progress is-small is-link", max: "100" }
                 }
             }
         }
@@ -927,62 +1004,69 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
             p { class: "help is-success mb-2", "{summary}" }
         }
 
-        if !problems.is_empty() {
-            article { class: "message is-info is-small picture-review picture-problems",
+        if !problems.is_empty() || !review_cards.is_empty() {
+            article {
+                class: "message is-small picture-review",
+                class: if !review_cards.is_empty() { "is-warning" } else { "is-info" },
                 div { class: "message-body",
-                    p { class: "picture-problems-title",
-                        "Some cards may be missing, this picture is hard to read:"
-                    }
-                    ul { class: "picture-review-lines",
-                        for (icon, text) in problems.iter().map(|problem| problem_text(*problem)) {
-                            li { key: "{text}", class: "picture-problem",
-                                span { class: "icon is-small",
-                                    i { class: icon }
-                                }
-                                span { "{text}" }
+                    if !problems.is_empty() {
+                        div { class: "picture-problems",
+                            p { class: "picture-problems-title",
+                                "Some cards may be missing. This picture is hard to read:"
                             }
-                        }
-                    }
-                }
-            }
-        }
-
-        if unsure > 0 || uncertain > 0 {
-            article { class: "message is-warning is-small picture-review",
-                div { class: "message-body",
-                    div { class: "picture-review-lines",
-                        if uncertain > 0 {
-                            div { class: "picture-review-line",
-                                if uncertain == 1 {
-                                    "1 low-confidence match"
-                                } else {
-                                    "{uncertain} low-confidence matches"
-                                }
-                            }
-                        }
-                        if unsure > 0 {
-                            div { class: "picture-review-line",
-                                span {
-                                    if unsure == 1 {
-                                        "1 copy count unreadable ("
-                                    } else {
-                                        "{unsure} copy counts unreadable ("
+                            ul { class: "picture-review-lines",
+                                for (icon, text) in problems.iter().map(|problem| problem_text(*problem)) {
+                                    li { key: "{text}", class: "picture-problem",
+                                        span { class: "icon is-small",
+                                            i { class: icon }
+                                        }
+                                        span { "{text}" }
                                     }
-                                    span { class: "tag is-warning is-rounded picture-review-q",
-                                        "?"
-                                    }
-                                    ", set to ×1)"
                                 }
                             }
                         }
+                    }
+                    if !problems.is_empty() && !review_cards.is_empty() {
+                        hr { class: "picture-review-divider" }
                     }
                     if !review_cards.is_empty() {
+                        div { class: "picture-review-lines",
+                            if uncertain > 0 {
+                                div { class: "picture-review-line",
+                                    if uncertain == 1 {
+                                        "1 uncertain match"
+                                    } else {
+                                        "{uncertain} uncertain matches"
+                                    }
+                                }
+                            }
+                            if unsure > 0 {
+                                div { class: "picture-review-line",
+                                    span {
+                                        if unsure == 1 {
+                                            "1 copy count unreadable ("
+                                        } else {
+                                            "{unsure} copy counts unreadable ("
+                                        }
+                                        span { class: "tag is-warning is-rounded picture-review-q",
+                                            "?"
+                                        }
+                                        ", set to ×1)"
+                                    }
+                                }
+                            }
+                        }
                         div { class: "picture-review-cards",
                             for (i, r) in review_cards.iter().enumerate() {
                                 {
                                     let card = r.card.clone();
                                     let card_type = r.card_type;
-                                    let chip_title = review_chip_title(r, &db_ref, preview_lang);
+                                    let chip_title = review_chip_title(r, &db_ref);
+                                    let short_name = card_display_name(&r.card, &db_ref);
+                                    let nav_review: Vec<(CommonCard, CardType)> = review_cards
+                                        .iter()
+                                        .map(|rc| (rc.card.clone(), rc.card_type))
+                                        .collect();
                                     rsx! {
                                         button {
                                             key: "{i}",
@@ -992,26 +1076,18 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                             class: if r.unsure { "is-unsure" },
                                             title: "{chip_title}",
                                             onclick: move |_| {
-                                                let db = db.read();
-                                                let nav_cards = result
-                                                    .read()
-                                                    .as_ref()
-                                                    .map(|shown| {
-                                                        flagged_review_cards(&shown.cards, &db)
-                                                            .into_iter()
-                                                            .map(|rc| (rc.card, rc.card_type))
-                                                            .collect()
-                                                    })
-                                                    .unwrap_or_default();
                                                 show_popup(Popup::CardDetails {
                                                     card: card.clone(),
                                                     card_type,
                                                     is_edit: true,
                                                     show_price: *SHOW_PRICE.read(),
-                                                    nav_cards,
+                                                    nav_cards: nav_review.clone(),
                                                 });
                                             },
                                             span { "{r.card.card_number}" }
+                                            if let Some(name) = short_name {
+                                                span { class: "picture-review-chip-name", "{name}" }
+                                            }
                                             if r.unsure {
                                                 span { class: "tag is-warning is-rounded picture-review-q", "?" }
                                             }
@@ -1029,26 +1105,27 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
             div { class: "field",
                 div { class: "picture-preview",
                     img { src: "{url}", alt: "Imported picture" }
-                    for (i, c) in cards.iter().enumerate() {
+                    for (i, (c, removed)) in live_cards.iter().enumerate() {
                         {
                             let card = c.card.clone();
+                            let removed = *removed;
+                            let label = overlay_card_label(
+                                &c.card.card_number,
+                                c.card.amount,
+                                c.uncertain,
+                                c.unsure,
+                                removed,
+                            );
                             rsx! {
                                 button {
                                     key: "{i}",
                                     r#type: "button",
                                     class: "picture-card",
+                                    class: if removed { "is-removed" },
                                     class: if c.unsure { "is-unsure" },
                                     class: if c.uncertain { "is-uncertain" },
-                                    title: if c.uncertain {
-                                        format!("{} (uncertain match)", c.card.card_number)
-                                    } else {
-                                        c.card.card_number.clone()
-                                    },
-                                    "aria-label": if c.uncertain {
-                                        format!("Inspect {} (uncertain match)", c.card.card_number)
-                                    } else {
-                                        format!("Inspect {}", c.card.card_number)
-                                    },
+                                    title: "{label}",
+                                    "aria-label": "Inspect {label}",
                                     style: area_style(c.area, c.angle),
                                     onclick: move |_| {
                                         let db = db.read();
@@ -1068,19 +1145,21 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                             nav_cards,
                                         });
                                     },
-                                    span {
-                                        class: "tag is-rounded",
-                                        class: if c.unsure {
-                                            "is-warning"
-                                        } else if c.uncertain {
-                                            "is-uncertain"
-                                        } else {
-                                            "is-success"
-                                        },
-                                        if c.unsure {
-                                            "?"
-                                        } else {
-                                            "×{c.card.amount}"
+                                    if !removed {
+                                        span {
+                                            class: "tag is-rounded",
+                                            class: if c.unsure {
+                                                "is-warning"
+                                            } else if c.uncertain {
+                                                "is-uncertain"
+                                            } else {
+                                                "is-success"
+                                            },
+                                            if c.unsure {
+                                                "?"
+                                            } else {
+                                                "×{c.card.amount}"
+                                            }
                                         }
                                     }
                                 }
@@ -1099,6 +1178,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CardLanguage;
     use crate::sources::DeckLike;
     use image::ImageDecoder;
 
@@ -1389,6 +1469,42 @@ mod tests {
         let mut modified = db.clone();
         modified.remove("hBP01-021");
         assert_ne!(fp1, db_fingerprint(&modified));
+    }
+
+    #[test]
+    fn sync_live_cards_reflects_edits_and_removals() {
+        let db = fixture_db();
+        let mut imported = to_import(
+            &[
+                found("hBP01-021", 0, None),
+                found("hBP01-007", 0, Some(1)),
+                found("hY01-001", 0, Some(4)),
+            ],
+            (100, 100),
+            &db,
+        );
+        imported.cards[0].unsure = true;
+        imported.cards[2].uncertain = true;
+
+        // Replace mode: adjust unsure card to 3 copies and remove uncertain card.
+        let mut edited = imported.deck.clone();
+        if let DeckOrPile::Deck(deck) = &mut edited {
+            deck.main_deck[0].amount = 3;
+            deck.cheer_deck.clear();
+        }
+        let synced = sync_live_cards(&imported.cards, &edited, false);
+        assert_eq!(synced[0].0.card.amount, 3);
+        assert!(!synced[0].0.unsure);
+        assert!(!synced[0].1);
+        assert_eq!(synced[2].0.card.amount, 0);
+        assert!(!synced[2].0.uncertain);
+        assert!(synced[2].1);
+
+        // Add mode: keeps picture counts while still reflecting full removal.
+        let synced_add = sync_live_cards(&imported.cards, &edited, true);
+        assert_eq!(synced_add[0].0.card.amount, 1);
+        assert!(synced_add[0].0.unsure);
+        assert!(synced_add[2].1);
     }
 
     /// A picture like the app gets it: turned as its file says, black where it is transparent, and

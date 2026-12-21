@@ -113,7 +113,7 @@ fn contrast(light: f32) -> f32 {
 
 /// How much the light changes towards each direction in the areas of a card (centered, with a
 /// length of 1).
-pub(crate) struct Whole(Box<[f32; DIMS]>);
+pub(crate) struct Whole([f32; DIMS]);
 
 impl Whole {
     pub(crate) fn new(img: &Integral, card: &Rect) -> Self {
@@ -134,7 +134,7 @@ impl Whole {
     pub(crate) fn about_window(fields: &mut Fields, img: &Integral, window: &Rect) -> (Self, Rect) {
         match fields.changes(img, window, &FIELD) {
             Some((window, changes)) => {
-                let mut all = Box::new([0.0f32; DIMS]);
+                let mut all = [0.0f32; DIMS];
                 all.copy_from_slice(changes.as_flattened().as_flattened());
                 (Self::of_areas(all), window)
             }
@@ -174,7 +174,7 @@ impl Whole {
         img: &Integral,
         card: &Rect,
         lean: f32,
-    ) -> Box<[f32; DIMS]> {
+    ) -> [f32; DIMS] {
         const { assert!(W == COLS * CELL) };
         let h = ROWS * CELL;
         let mut light = [0.0f32; COLS * ROWS * CELL_MOST * CELL_MOST];
@@ -184,12 +184,12 @@ impl Whole {
     }
 
     /// The same from the light of the samples.
-    fn changes_of<const CELL: usize, const W: usize>(light: &mut [f32]) -> Box<[f32; DIMS]> {
+    fn changes_of<const CELL: usize, const W: usize>(light: &mut [f32]) -> [f32; DIMS] {
         let h = ROWS * CELL;
         for light in light.iter_mut() {
             *light = contrast(*light);
         }
-        let mut all = Box::new([0.0f32; DIMS]);
+        let mut all = [0.0f32; DIMS];
         for y in 1..h - 1 {
             let (mut right, mut down) = changes::<W>(light, y);
             (right[0], down[0], right[W - 1], down[W - 1]) = (0.0, 0.0, 0.0, 0.0);
@@ -206,12 +206,11 @@ impl Whole {
     }
 
     /// From how much the light changes in each area.
-    fn of_areas(mut all: Box<[f32; DIMS]>) -> Self {
+    fn of_areas(mut all: [f32; DIMS]) -> Self {
         // the areas count about the same, without the flat ones
         let (areas, _) = all.as_chunks_mut::<DIRECTIONS>();
-        let lengths: Vec<f32> = (areas.iter())
-            .map(|area| area.iter().map(|v| v * v).sum::<f32>().sqrt())
-            .collect();
+        let lengths: [f32; COLS * ROWS] =
+            std::array::from_fn(|i| areas[i].iter().map(|v| v * v).sum::<f32>().sqrt());
         let usual = lengths.iter().sum::<f32>() / lengths.len() as f32;
         for (area, length) in areas.iter_mut().zip(lengths) {
             for v in area {
@@ -229,7 +228,7 @@ impl Whole {
     }
 
     pub(crate) fn bits(&self) -> Bits {
-        let mut sorted = *self.0;
+        let mut sorted = self.0;
         let (_, half, _) = sorted.select_nth_unstable_by(DIMS / 2, f32::total_cmp);
         let half = *half;
         let mut bits = [0; WORDS];
@@ -250,19 +249,23 @@ impl Whole {
 /// The sum of some values, without the ones of the bits that are not set, twice.
 #[inline]
 fn signed_sum(values: &[f32; DIMS], bits: &Bits) -> f32 {
-    let mut sum = 0.0;
-    for (word, values) in bits.0.iter().zip(values.as_chunks::<64>().0) {
-        for (i, v) in values.iter().enumerate() {
-            sum += f32::from_bits(v.to_bits() ^ ((!(word >> i) & 1) as u32) << 31);
+    let mut lanes = [0.0f32; 4];
+    for (&word, values) in bits.0.iter().zip(values.as_chunks::<64>().0) {
+        let mut w = !word;
+        for chunk in values.as_chunks::<4>().0 {
+            for lane in 0..4 {
+                lanes[lane] += f32::from_bits(chunk[lane].to_bits() ^ (((w & 1) as u32) << 31));
+                w >>= 1;
+            }
         }
     }
-    sum
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
 }
 
 /// Like [`Whole`], for a card partly under others: only with the areas that can be seen.
 pub(crate) struct Part {
     /// (0 for what can't be seen)
-    values: Box<[f32; DIMS]>,
+    values: [f32; DIMS],
     seen: Bits,
     areas: f32,
 }

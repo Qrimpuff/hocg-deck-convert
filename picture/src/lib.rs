@@ -212,6 +212,25 @@ impl Candidate {
     }
 }
 
+/// Which stage [`Reading`] is currently in, for progress feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Initial upright scan of the picture.
+    Reading,
+    /// Retrying the picture rotated sideways because few cards were found upright.
+    Sideways,
+    /// Trying another perspective correction for a photo taken at an angle.
+    AdjustingAngle,
+    /// Looking for overlapping or partially covered cards.
+    Overlapping,
+    /// Looking for cards turned at an angle.
+    Tilted,
+    /// Checking cards with glare or foil reflection.
+    Foils,
+    /// Counting stacked copies under the cards found.
+    CountingCopies,
+}
+
 /// How the picture searched was made from the straightened one.
 struct Searched {
     turn: Turn,
@@ -704,14 +723,29 @@ impl Reading {
         self.progress.at(work)
     }
 
+    /// Which stage the reading is currently in.
+    pub fn phase(&self) -> Phase {
+        if self.stacks.is_some() {
+            Phase::CountingCopies
+        } else if let Some(phase) = self.search.recovery_phase() {
+            phase
+        } else if self.chosen.is_none() && self.turn != Turn::Upright {
+            Phase::Sideways
+        } else if self.chosen.is_none() && self.view > 0 {
+            Phase::AdjustingAngle
+        } else {
+            Phase::Reading
+        }
+    }
+
     /// The picture is read turned sideways, because few cards were found upright.
     pub fn is_sideways(&self) -> bool {
-        self.turn != Turn::Upright
+        self.chosen.is_none() && self.turn != Turn::Upright
     }
 
     /// The picture is being reread with a taller perspective correction.
     pub fn is_adjusting_angle(&self) -> bool {
-        self.view > 0
+        self.chosen.is_none() && self.view > 0
     }
 
     /// The copies stacked under the cards found are being counted.
