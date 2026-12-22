@@ -1,18 +1,11 @@
 //! Hashes of the artwork of cards in a picture, to compare with the ones of the illustrations
 //! (see [`ArtHash`]: by edge orientations, which change less than the whole card in photos).
-//!
-//! The card database doesn't have the hashes of the artworks yet: until it does, they are in
-//! `art.bin`, made from the images of the card database (see `examples/art_table.rs`), by the
-//! `img_hash` of the illustrations.
 
 use crate::field::{Areas, Fields};
 use crate::integral::Integral;
 use crate::rect::Rect;
 use hocg_fan_sim_assets_model::ArtHash;
 use hocg_fan_sim_assets_model::art_hash::{self, Activity};
-
-/// Size of a record of `art.bin`: the key of the `img_hash`, and the hash.
-const RECORD: usize = 8 + art_hash::BYTES;
 
 const CX: usize = 8;
 const CY: usize = 6;
@@ -250,43 +243,10 @@ impl Screen {
     }
 }
 
-/// The key of an `img_hash` in `art.bin` (FNV-1a).
-pub fn key(img_hash: &str) -> u64 {
-    img_hash.bytes().fold(0xcbf29ce484222325, |h, b| {
-        (h ^ b as u64).wrapping_mul(0x100000001b3)
-    })
-}
-
-/// The record of `art.bin` of the hash of an image.
-pub fn record(img_hash: &str, art: ArtHash) -> [u8; RECORD] {
-    let mut record = [0; RECORD];
-    record[..8].copy_from_slice(&key(img_hash).to_le_bytes());
-    record[8..].copy_from_slice(&art.to_bytes());
-    record
-}
-
-/// The hashes of the artworks of the illustrations, by `img_hash`.
-pub struct ArtTable(&'static [u8]);
-
-impl ArtTable {
-    pub fn bundled() -> Self {
-        Self(include_bytes!("art.bin"))
-    }
-
-    pub fn get(&self, img_hash: &str) -> Option<ArtHash> {
-        let records = self.0.as_chunks::<RECORD>().0;
-        let key = key(img_hash);
-        // (the records are sorted by key)
-        let i = records
-            .binary_search_by_key(&key, |r| u64::from_le_bytes(r[..8].try_into().unwrap()))
-            .ok()?;
-        ArtHash::from_bytes(&records[i][8..])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hocg_fan_sim_assets_model::recognition;
     use image::RgbImage;
 
     #[test]
@@ -307,9 +267,11 @@ mod tests {
 
     #[test]
     fn the_closest_artwork_is_as_far_as_by_its_hash() {
-        let arts: Vec<ArtHash> = (ArtTable::bundled().0.as_chunks::<RECORD>().0.iter())
-            .take(41)
-            .filter_map(|record| ArtHash::from_bytes(&record[8..]))
+        let records = crate::hash::BUILT_IN
+            .as_chunks::<{ recognition::RECORD }>()
+            .0;
+        let arts: Vec<ArtHash> = (records.iter().take(41))
+            .filter_map(|record| ArtHash::from_bytes(&record[8..][..art_hash::BYTES]))
             .collect();
         let screen = Screen::new(&arts[..40]);
         for art in &arts {
@@ -318,19 +280,5 @@ mod tests {
             assert!(found == closest || closest > Some(300) && found > closest || found.is_none());
             assert!(found.is_some() || closest > Some(300));
         }
-    }
-
-    #[test]
-    fn table_is_sorted() {
-        let table = ArtTable::bundled();
-        assert_eq!(table.0.len() % RECORD, 0);
-        let keys: Vec<u64> = table
-            .0
-            .as_chunks::<RECORD>()
-            .0
-            .iter()
-            .map(|r| u64::from_le_bytes(r[..8].try_into().unwrap()))
-            .collect();
-        assert!(keys.windows(2).all(|w| w[0] < w[1]));
     }
 }

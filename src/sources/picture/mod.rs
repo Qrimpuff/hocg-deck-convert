@@ -7,8 +7,11 @@
 use dioxus::logger::tracing::debug;
 use dioxus::prelude::*;
 use futures::StreamExt;
+use futures::future::{Either, select};
 use gloo::events::{EventListener, EventListenerOptions};
+use gloo::timers::future::TimeoutFuture;
 use hocg_deck_convert_picture::{FoundCard, Library, Phase, Problem, Reading, RgbImage, Shrink};
+use hocg_fan_sim_assets_model::recognition::{self, RecognitionTable};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -21,8 +24,8 @@ use crate::app_state::use_persisted;
 use crate::components::modal_popup::{Popup, show_popup};
 use crate::tracker::TrackEvent;
 use crate::{
-    AUTO_SAVE_DECK, COMMON_DECK, CURRENT_PAGE, CardType, EDIT_DECK, EventType, IMPORT_FORMAT,
-    PREVIEW_IMAGE_OPTIONS, Page, SHOW_PRICE, track_event,
+    AUTO_SAVE_DECK, COMMON_DECK, CURRENT_PAGE, CardType, EDIT_DECK, EventType, HOCG_ASSETS_URL,
+    IMPORT_FORMAT, PREVIEW_IMAGE_OPTIONS, Page, SHOW_PRICE, track_event,
 };
 
 /// A picture dropped onto the app window, waiting to be picked up by [`Import`].
@@ -32,8 +35,12 @@ struct DroppedPicture {
     blob: web_sys::Blob,
 }
 
+/// How long to wait for the published [`recognition`] hashes, in milliseconds (longer than the
+/// service worker, which then has its own copy).
+const RECOGNITION_TIMEOUT: u32 = 7000;
+
 static PENDING_PICTURE: GlobalSignal<Option<DroppedPicture>> = Signal::global(|| None);
-static CACHED_LIBRARY: GlobalSignal<Option<(u64, Library)>> = Signal::global(|| None);
+static CACHED_LIBRARY: GlobalSignal<Option<CachedLibrary>> = Signal::global(|| None);
 static PICTURE_IMPORT_MODE: GlobalSignal<ImportMode> = Signal::global(|| ImportMode::Replace);
 
 /// Order-independent fingerprint of the card-image hashes in `db`, so the precomputed
@@ -55,7 +62,6 @@ fn db_fingerprint(db: &CardsDatabase) -> u64 {
             mix(&(idx as u64).to_le_bytes());
             mix(illust.card_number.as_bytes());
             mix(illust.img_hash.as_bytes());
-            mix(illust.art_hash.as_bytes());
             acc = acc.wrapping_add(h);
             count += 1;
         }
@@ -63,16 +69,54 @@ fn db_fingerprint(db: &CardsDatabase) -> u64 {
     acc ^ count.wrapping_mul(0x9e3779b97f4a7c15)
 }
 
-fn cached_library(db: &CardsDatabase) -> Library {
-    let fp = db_fingerprint(db);
-    if let Some((cached_fp, lib)) = CACHED_LIBRARY.peek().as_ref()
-        && *cached_fp == fp
+/// A [`Library`], the [`db_fingerprint`] it is for, and whether it has the published hashes to
+/// recognize the cards in photos (or only the ones built in).
+#[derive(Clone)]
+struct CachedLibrary {
+    db: u64,
+    is_published: bool,
+    library: Library,
+}
+
+/// The library for the card database, with the published hashes to recognize the cards in photos,
+/// loaded the first time (the ones built in are used when they can't be, and it is tried again
+/// for the next picture).
+async fn load_library(db: Signal<CardsDatabase>) -> Library {
+    let cached = CACHED_LIBRARY.peek().clone();
+    let cached = cached.filter(|cached| cached.db == db_fingerprint(&db.peek()));
+    if let Some(cached) = &cached
+        && cached.is_published
     {
-        return lib.clone();
+        return cached.library.clone();
     }
-    let lib = Library::new(db);
-    *CACHED_LIBRARY.write() = Some((fp, lib.clone()));
-    lib
+    let published = load_recognition().await;
+    if let (Some(cached), None) = (cached, &published) {
+        return cached.library;
+    }
+    let is_published = published.is_some();
+    // (the database can be a newer one now)
+    let db = db.peek();
+    let library = Library::with_recognition(&db, &published.unwrap_or_default());
+    *CACHED_LIBRARY.write() = Some(CachedLibrary {
+        db: db_fingerprint(&db),
+        is_published,
+        library: library.clone(),
+    });
+    library
+}
+
+/// The published hashes to recognize the cards in photos, `None` if they can't be loaded soon.
+async fn load_recognition() -> Option<RecognitionTable> {
+    let load = async {
+        let url = format!("{HOCG_ASSETS_URL}/{}", recognition::FILE_NAME);
+        let response = reqwest::get(url).await.ok()?.error_for_status().ok()?;
+        RecognitionTable::parse(&response.bytes().await.ok()?)
+    };
+    let timeout = TimeoutFuture::new(RECOGNITION_TIMEOUT);
+    match select(Box::pin(load), timeout).await {
+        Either::Left((table, _)) => table,
+        Either::Right(_) => None,
+    }
 }
 
 /// Whether a file name has a common picture extension (when its type is unknown).
@@ -723,13 +767,13 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 let picture = if db.read().is_empty() {
                     Err("The card database is still loading. Try again in a moment.".to_string())
                 } else {
-                    decode(&blob).await
+                    let (picture, library) = futures::join!(decode(&blob), load_library(db));
+                    picture.map(|picture| (picture, library))
                 };
                 let mut problems = vec![];
                 let imported = match picture {
-                    Ok(picture) => {
+                    Ok((picture, library)) => {
                         let size = picture.dimensions();
-                        let library = cached_library(&db.read());
                         let mut reading = Reading::with_library(picture, library);
                         // a little at a time, so the page stays responsive
                         loop {

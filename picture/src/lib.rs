@@ -37,6 +37,7 @@ mod unread;
 mod whole;
 
 use hocg_fan_sim_assets_model::CardsDatabase;
+use hocg_fan_sim_assets_model::recognition::RecognitionTable;
 pub use image::RgbImage;
 use image::{GrayImage, imageops};
 use matcher::{Found, Matcher};
@@ -98,9 +99,16 @@ pub struct Library {
 }
 
 impl Library {
+    /// With the hashes built in to recognize the cards in photos: the cards newer than this crate
+    /// don't have any.
     pub fn new(db: &CardsDatabase) -> Self {
+        Self::with_recognition(db, &RecognitionTable::default())
+    }
+
+    /// With the hashes to recognize the cards in photos published with the card database.
+    pub fn with_recognition(db: &CardsDatabase, recognition: &RecognitionTable) -> Self {
         Self {
-            matcher: Arc::new(Matcher::new(hash::HashIndex::new(db))),
+            matcher: Arc::new(Matcher::new(hash::HashIndex::new(db, recognition))),
         }
     }
 }
@@ -894,25 +902,6 @@ pub fn read(picture: &RgbImage, db: &CardsDatabase) -> Vec<FoundCard> {
     let mut reading = Reading::new(picture.clone(), db);
     while !reading.step() {}
     reading.cards().to_vec()
-}
-
-/// A record of `art.bin`: the hash of the artwork of an image of the card database, by its
-/// `img_hash` (see `examples/art_table.rs`).
-#[doc(hidden)]
-pub fn art_record(img: &RgbImage, img_hash: &str) -> Vec<u8> {
-    let art = hocg_fan_sim_assets_model::ArtHash::of_image(
-        img.width() as usize,
-        img.height() as usize,
-        img.as_raw(),
-    );
-    art::record(img_hash, art).to_vec()
-}
-
-/// A record of `whole.bin`: the fingerprint of an image of the card database, by its `img_hash`
-/// (see `examples/art_table.rs`).
-#[doc(hidden)]
-pub fn whole_record(img: &RgbImage, img_hash: &str) -> Vec<u8> {
-    whole::record(img, img_hash)
 }
 
 #[cfg(test)]

@@ -16,6 +16,9 @@ const PRICE_BASE_URL = 'https://qrimpuff.github.io/hocg-fan-sim-prices/';
 const CARDS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_cards.json';
 const PRODUCTS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_products.json';
 const QNAS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_qnas.json';
+// Hashes to recognize the cards in photos. The page only loads them to import a picture (network
+// first, see the fetch handler), and the offline download gets them with the card images.
+const RECOGNITION_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_recognition_v1.bin';
 
 // Databases served from the cache and checked for updates in the background, with the message
 // that tells the pages to load a newer one. The product catalog and the Q&As are optional: while
@@ -494,6 +497,17 @@ async function serveDatabase(event, url) {
   return response;
 }
 
+// Keeps the hashes to recognize cards up to date, for the offline download. Optional: the app has
+// older ones built in.
+async function cacheRecognition() {
+  try {
+    const response = await fetch(RECOGNITION_URL);
+    if (response.ok) await putIfChanged(CACHE_NAME, RECOGNITION_URL, response);
+  } catch (error) {
+    console.warn('[SW] Failed to cache', RECOGNITION_URL, error);
+  }
+}
+
 // Image URLs of all the cards, for the offline download.
 async function cardImageUrls() {
   const response = (await matchCardsDb()) || (await fetch(CARDS_DB_URL));
@@ -669,6 +683,7 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'PREFETCH_CARDS') {
     const client = event.source;
 
+    event.waitUntil(cacheRecognition());
     event.waitUntil(
       caches.open(CARD_CACHE_NAME).then(async (cache) => {
         // Read here instead of in the page, to keep the large card database off the page's

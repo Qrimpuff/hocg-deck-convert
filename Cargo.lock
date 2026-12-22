@@ -1659,6 +1659,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "959eb0fd8614faead200f1abcacced6bdf89795a4e13f17eb9dc53a801c8150f"
 dependencies = [
+ "futures-channel",
  "gloo-events",
  "js-sys",
  "wasm-bindgen",
@@ -1768,6 +1769,8 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
 dependencies = [
+ "futures-channel",
+ "futures-core",
  "js-sys",
  "wasm-bindgen",
 ]
@@ -1936,12 +1939,12 @@ dependencies = [
 [[package]]
 name = "hocg-fan-sim-assets-cardhash"
 version = "0.1.0"
-source = "git+https://github.com/Qrimpuff/hocg-fan-sim-assets?branch=feat%2Fart-hash#236a55fe3a3d5631d564720fb65b14974484da24"
+source = "git+https://github.com/Qrimpuff/hocg-fan-sim-assets?branch=feat%2Fart-hash#bd8884588deda17c78bca496cb3c73371cf62289"
 
 [[package]]
 name = "hocg-fan-sim-assets-model"
 version = "0.1.0"
-source = "git+https://github.com/Qrimpuff/hocg-fan-sim-assets?branch=feat%2Fart-hash#236a55fe3a3d5631d564720fb65b14974484da24"
+source = "git+https://github.com/Qrimpuff/hocg-fan-sim-assets?branch=feat%2Fart-hash#bd8884588deda17c78bca496cb3c73371cf62289"
 dependencies = [
  "base64 0.22.1",
  "hocg-fan-sim-assets-cardhash",

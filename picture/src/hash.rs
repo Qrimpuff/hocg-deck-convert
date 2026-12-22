@@ -6,11 +6,15 @@
 //! resize are kept, so it is computed here from a small copy of the card, with the resize and
 //! the DCT precomputed for that size: it is much faster, and gives the same bits.
 
-use crate::art::ArtTable;
-use crate::whole::{Bits, WholeTable};
+use crate::whole::Bits;
+use hocg_fan_sim_assets_model::recognition::RecognitionTable;
 use hocg_fan_sim_assets_model::{ArtHash, CardRarity, CardType, CardsDatabase, ImgHash};
 #[cfg(test)]
 use image::RgbImage;
+
+/// The file of the hashes to recognize cards in photos of the assets, when it can't be loaded (to
+/// update it, copy the published one).
+pub(crate) const BUILT_IN: &[u8] = include_bytes!("hocg_recognition_v1.bin");
 
 /// Size a card is reduced to before hashing.
 pub const WORK_W: u32 = 68;
@@ -51,9 +55,10 @@ pub struct HashIndex {
 }
 
 impl HashIndex {
-    pub fn new(db: &CardsDatabase) -> Self {
-        let table = ArtTable::bundled();
-        let wholes = WholeTable::bundled();
+    /// With the hashes to recognize the cards in photos, or the ones built in for the cards that
+    /// don't have any.
+    pub fn new(db: &CardsDatabase, recognition: &RecognitionTable) -> Self {
+        let built_in = RecognitionTable::parse(BUILT_IN).unwrap_or_default();
         let mut entries: Vec<Entry> = db
             .values()
             .flat_map(|card| {
@@ -67,15 +72,16 @@ impl HashIndex {
                     // (a photo can be older than a restriction)
                     _ => max.japanese.max(max.english).unwrap_or(u32::MAX).max(4),
                 };
+                let recognition =
+                    (recognition.get(&illust.img_hash)).or_else(|| built_in.get(&illust.img_hash));
                 Some(Entry {
                     card_number: illust.card_number.clone(),
                     illustration_idx,
                     rarity: illust.rarity.clone(),
                     hash: ImgHash::parse(&illust.img_hash)?,
                     color: parse_cym(&illust.img_hash),
-                    // (the database doesn't have the hashes of the artworks yet)
-                    art: ArtHash::parse(&illust.art_hash).or_else(|| table.get(&illust.img_hash)),
-                    whole: wholes.get(&illust.img_hash),
+                    art: recognition.map(|hashes| hashes.art),
+                    whole: recognition.map(|hashes| hashes.whole.into()),
                     max_amount,
                     is_main: !matches!(card.card_type, CardType::OshiHoloMember | CardType::Cheer),
                 })

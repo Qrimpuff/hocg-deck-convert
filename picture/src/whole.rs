@@ -5,37 +5,37 @@
 //! compares, and much of the artwork for the coarser [`crate::art`]. With smaller areas, all over
 //! the card, there are enough left that are like the illustration to tell it from the others.
 //!
-//! The ones of the illustrations are in `whole.bin`, made from the images of the card database
-//! (see `examples/art_table.rs`), by the `img_hash` of the illustrations.
+//! The ones of the illustrations are made the same way by the assets (see [`WholeHash`]).
 
-use crate::art::{changes, directions, key};
+use crate::art::{changes, directions};
 use crate::field::{Areas, Fields};
 use crate::integral::Integral;
 use crate::rect::Rect;
+use hocg_fan_sim_assets_model::whole_hash::{CELLS, ORIENTATIONS, WINDOW, WORDS, WholeHash};
 
 /// The areas (columns, rows), the samples along them, and the directions of the light.
-const COLS: usize = 12;
-const ROWS: usize = 16;
+const COLS: usize = CELLS.0;
+const ROWS: usize = CELLS.1;
 const CELL: usize = 6;
 const ABOUT_CELL: usize = 4;
 const CELL_MOST: usize = CELL;
-const DIRECTIONS: usize = 4;
+const DIRECTIONS: usize = ORIENTATIONS;
 const DIMS: usize = COLS * ROWS * DIRECTIONS;
-/// The part of a card they are on: left, top, width, height (not its border, often off a bit).
-const WINDOW: [f32; 4] = [0.04, 0.04, 0.92, 0.92];
 
 /// The bits of a direction.
 const DIRECTION: u64 = 0x1111_1111_1111_1111;
 /// With fewer areas, a part of a card looks like too many others.
 const MIN_AREAS: usize = 16;
 
-const WORDS: usize = DIMS / 64;
-/// Size of a record of `whole.bin`: the key of the `img_hash`, and the bits.
-const RECORD: usize = 8 + WORDS * 8;
-
 /// The directions the light changes towards more than in the half of the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bits([u64; WORDS]);
+
+impl From<WholeHash> for Bits {
+    fn from(WholeHash(words): WholeHash) -> Self {
+        Self(words)
+    }
+}
 
 impl Bits {
     /// The ones of the card upside down (the directions are the same both ways).
@@ -348,36 +348,6 @@ impl Part {
     }
 }
 
-/// The record of `whole.bin` of an image.
-pub(crate) fn record(img: &image::RgbImage, img_hash: &str) -> Vec<u8> {
-    let (w, h) = img.dimensions();
-    let card = Rect::upright(0.0, 0.0, w as f32, h as f32);
-    let bits = Whole::new(&Integral::new(img), &card).bits();
-    (std::iter::once(key(img_hash)).chain(bits.0))
-        .flat_map(u64::to_le_bytes)
-        .collect()
-}
-
-/// The fingerprints of the illustrations, by `img_hash`.
-pub(crate) struct WholeTable(&'static [u8]);
-
-impl WholeTable {
-    pub(crate) fn bundled() -> Self {
-        Self(include_bytes!("whole.bin"))
-    }
-
-    pub(crate) fn get(&self, img_hash: &str) -> Option<Bits> {
-        let records = self.0.as_chunks::<RECORD>().0;
-        let key = key(img_hash);
-        // (the records are sorted by key)
-        let i = records
-            .binary_search_by_key(&key, |r| u64::from_le_bytes(r[..8].try_into().unwrap()))
-            .ok()?;
-        let words = records[i][8..].as_chunks::<8>().0;
-        Some(Bits(std::array::from_fn(|i| u64::from_le_bytes(words[i]))))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,12 +381,12 @@ mod tests {
     }
 
     #[test]
-    fn table_is_sorted() {
-        let table = WholeTable::bundled();
-        assert_eq!(table.0.len() % RECORD, 0);
-        let keys: Vec<u64> = (table.0.as_chunks::<RECORD>().0.iter())
-            .map(|r| u64::from_le_bytes(r[..8].try_into().unwrap()))
-            .collect();
-        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    fn same_fingerprint_as_the_assets() {
+        let card = crate::integral::tests::pattern(630, 880);
+        let all = Rect::upright(0.0, 0.0, 630.0, 880.0);
+        let here = Whole::new(&Integral::new(&card), &all).bits();
+        let there = WholeHash::of_image(630, 880, card.as_raw()).into();
+        // (some of the values can be on the limit)
+        assert!(here.different(&there) <= 4, "{}", here.different(&there));
     }
 }
