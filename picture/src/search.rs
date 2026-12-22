@@ -1018,6 +1018,7 @@ mod tests {
             copies: 0,
             under: false,
             beside: None,
+            stack: None,
         }
     }
 

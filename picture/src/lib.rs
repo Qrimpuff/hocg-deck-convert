@@ -85,6 +85,9 @@ pub struct FoundCard {
     pub illustration_idx: usize,
     /// where the card is, in pixels: left, top, width, height (before it is turned)
     pub rect: [f32; 4],
+    /// what can be seen of the card, and of the copies counted with it if it is known where they are
+    /// (see [`Reading::are_copies_seen`]), turned as much as the card
+    pub seen: [f32; 4],
     /// how much the card is turned clockwise about its center, in degrees
     pub angle: f32,
     /// the number of copies written next to the card, if it can be read (or 1 when only the other
@@ -517,12 +520,7 @@ impl Reading {
             let stack_input: Option<StackInput> =
                 (!self.is_seen && may_have_stacks(&cards)).then(|| (search.into_image(), entries));
             for card in &mut cards {
-                place_in_picture(
-                    (&mut card.rect, &mut card.angle),
-                    &searched,
-                    &self.straightened,
-                    self.size,
-                );
+                place_card(card, &searched, &self.straightened, self.size);
             }
             self.cards = cards;
             self.missed = (unread.iter())
@@ -593,6 +591,7 @@ impl Reading {
             for f in &mut found {
                 f.rect = turn_rect(&f.rect, self.turn, size);
                 f.covered = f.covered.map(|r| turn_rect(&r, self.turn, size));
+                f.stack = f.stack.map(|r| turn_rect(&r, self.turn, size));
             }
             for outline in &mut unread {
                 outline.quad = Quad::of_rect(&turn_rect(&outline.quad.rect(), self.turn, size));
@@ -760,17 +759,13 @@ impl Reading {
                 card_number: entry.card_number.clone(),
                 illustration_idx: entry.illustration_idx,
                 rect: hidden.card.rect.into(),
+                seen: hidden.card.seen.into(),
                 angle: hidden.card.rect.a,
                 amount: None,
                 stacked: copies,
                 uncertain: false,
             };
-            place_in_picture(
-                (&mut card.rect, &mut card.angle),
-                &searched,
-                &self.straightened,
-                self.size,
-            );
+            place_card(&mut card, &searched, &self.straightened, self.size);
             // (the one over it can also be a hidden one)
             let top = match hidden.under.checked_sub(after.len()) {
                 Some(hidden) => over[hidden],
@@ -858,6 +853,12 @@ impl Reading {
             work
         };
         self.progress.at(work)
+    }
+
+    /// Whether all the copies counted are in what is seen of the cards: the count of the ones stacked
+    /// under the cards of a search doesn't tell where they are.
+    pub fn are_copies_seen(&self) -> bool {
+        self.is_seen || self.cards.iter().all(|card| card.stacked == 1)
     }
 
     /// Which stage the reading is currently in.
@@ -985,6 +986,7 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
                 card_number: entry.card_number.clone(),
                 illustration_idx: entry.illustration_idx,
                 rect: r.into(),
+                seen: f.stack.unwrap_or_else(|| what_is_seen(f, found)).into(),
                 angle: r.a,
                 amount,
                 stacked: 1,
@@ -994,7 +996,21 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
         .collect()
 }
 
-/// Moves a card from where it is in the picture searched to where it is in the original one
+/// Moves a card from where it is in the picture searched to where it is in the original one.
+fn place_card(
+    card: &mut FoundCard,
+    searched: &Searched,
+    straightened: &Option<(tilt::Turned, f32)>,
+    size: (u32, u32),
+) {
+    // (they are turned the same way)
+    let seen = (&mut card.seen, &mut { card.angle });
+    place_in_picture(seen, searched, straightened, size);
+    let rect = (&mut card.rect, &mut card.angle);
+    place_in_picture(rect, searched, straightened, size);
+}
+
+/// Moves a rectangle from where it is in the picture searched to where it is in the original one
 /// (inside its bounds).
 fn place_in_picture(
     (rect, angle): (&mut [f32; 4], &mut f32),
@@ -1100,6 +1116,7 @@ mod tests {
             card_number: "hY01-001".into(),
             illustration_idx: 0,
             rect: [0.0; 4],
+            seen: [0.0; 4],
             angle: 0.0,
             amount,
             stacked: 1,
@@ -1135,6 +1152,7 @@ mod tests {
             copies: 0,
             under: false,
             beside: None,
+            stack: None,
         };
         // (its middle was recognized)
         let part = Rect::upright(125.0, 20.0, 20.0, 100.0);

@@ -1184,6 +1184,7 @@ impl Shingles {
                             copies: 0,
                             under: false,
                             beside: None,
+                            stack: None,
                         });
                         found.len() - 1
                     });
@@ -1889,6 +1890,7 @@ mod tests {
             copies: 0,
             under: false,
             beside: None,
+            stack: None,
         }
     }
 

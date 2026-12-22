@@ -289,10 +289,10 @@ const PARTIAL: &str = "Some cards may be missing or wrong, because some card dat
 /// A card found in a picture.
 #[derive(Debug, Clone, PartialEq)]
 struct PictureCard {
-    /// where the card is, in percent of the picture: left, top, width, height (before it is
-    /// turned)
+    /// where the card and its copies are seen, in percent of the picture: left, top, width, height
+    /// (before it is turned)
     area: [f32; 4],
-    /// how much the card is turned clockwise, in degrees
+    /// how much this is turned clockwise, in degrees
     angle: f32,
     card: CommonCard,
     /// its number of copies could not be read: it counts as 1
@@ -322,6 +322,8 @@ struct Shown {
     summary: String,
     /// the hashes to recognize the cards in photos couldn't be loaded
     is_partial: bool,
+    /// whether all that is counted is known, to darken the rest
+    darkened: bool,
     /// whether this picture was added onto an existing deck rather than replacing it
     added: bool,
 }
@@ -371,6 +373,32 @@ fn area_style([left, top, width, height]: [f32; 4], angle: f32) -> String {
     format!(
         "left: {left:.2}%; top: {top:.2}%; width: {width:.2}%; height: {height:.2}%; transform: rotate({angle:.1}deg);"
     )
+}
+
+/// Tells the picture shown how much the page is zoomed in, for the marks over it to stay as small.
+fn follow_zoom() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let zoom = window.visual_viewport().map_or(1.0, |v| v.scale().max(1.0));
+    let picture = (window.document())
+        .and_then(|d| d.query_selector(".picture-preview").ok().flatten())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+    if let Some(picture) = picture {
+        let _ = (picture.style()).set_property("--picture-zoom", &format!("{zoom:.2}"));
+    }
+}
+
+/// The same rectangle, turned at most an eighth of a turn: what is written on it is the right way
+/// up.
+fn upright([x, y, w, h]: [f32; 4], angle: f32) -> ([f32; 4], f32) {
+    let quarters = (angle / 90.0).round();
+    let turned = angle - quarters * 90.0;
+    if quarters % 2.0 == 0.0 {
+        ([x, y, w, h], turned)
+    } else {
+        ([x + (w - h) / 2.0, y + (h - w) / 2.0, h, w], turned)
+    }
 }
 
 /// Deduplicated flagged cards (`uncertain || unsure`) in photo order, merging flags across
@@ -563,9 +591,10 @@ fn to_import(found: &[FoundCard], (w, h): (u32, u32), db: &CardsDatabase) -> Pic
                 });
                 card.amount = f.stacked.clamp(1, allowed.max(4));
             }
+            let (area, angle) = upright(f.seen, f.angle);
             PictureCard {
-                area: in_percent(f.rect),
-                angle: f.angle,
+                area: in_percent(area),
+                angle,
                 card,
                 unsure: section_labelled && f.amount.is_none() && !is_oshi,
                 uncertain: f.uncertain,
@@ -797,6 +826,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 };
                 let mut problems = vec![];
                 let mut is_partial = false;
+                let mut darkened = false;
                 let imported = match picture {
                     Ok((picture, library)) => {
                         is_partial = !library.has_recognition();
@@ -824,6 +854,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             }
                         }
                         problems = reading.problems().to_vec();
+                        darkened = reading.are_copies_seen();
                         if reading.needs_recognition() {
                             Err(NO_RECOGNITION.to_string())
                         } else {
@@ -874,6 +905,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             problems,
                             summary,
                             is_partial,
+                            darkened,
                             added,
                         });
                     }
@@ -923,6 +955,13 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         });
         *paste_listener.write() = Some(listener);
     });
+    // the picture is zoomed in to check the cards
+    let mut zoom_listener = use_signal(|| None::<EventListener>);
+    use_hook(move || {
+        let viewport = web_sys::window().and_then(|w| w.visual_viewport());
+        *zoom_listener.write() =
+            viewport.map(|v| EventListener::new(&v, "resize", |_| follow_zoom()));
+    });
     use_drop(move || {
         if let Some(url) = picture_url.write().take() {
             let _ = web_sys::Url::revoke_object_url(&url);
@@ -952,6 +991,9 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
             (&r.cards[..], &r.problems[..], &r.summary, r.added)
         });
     let is_partial = shown.as_ref().is_some_and(|r| r.is_partial);
+    let darkened = shown
+        .as_ref()
+        .is_some_and(|r| r.darkened && !r.cards.is_empty());
     let live_cards = sync_live_cards(cards, &common_deck.read(), added);
     let db_ref = db.read();
     let active_cards: Vec<PictureCard> = live_cards.iter().map(|(c, _)| c.clone()).collect();
@@ -1185,8 +1227,18 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
 
         if let Some(url) = picture_url.read().as_ref() {
             div { class: "field",
-                div { class: "picture-preview",
+                div {
+                    class: "picture-preview",
+                    onmounted: |_| follow_zoom(),
                     img { src: "{url}", alt: "Imported picture" }
+                    // what is not counted is darker
+                    if darkened {
+                        div { class: "picture-shade",
+                            for (i, (c, _)) in live_cards.iter().enumerate().filter(|(_, (_, removed))| !removed) {
+                                span { key: "{i}", style: area_style(c.area, c.angle) }
+                            }
+                        }
+                    }
                     for (i, (c, removed)) in live_cards.iter().enumerate() {
                         {
                             let card = c.card.clone();
@@ -1229,7 +1281,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                     },
                                     if !removed {
                                         span {
-                                            class: "tag is-rounded",
+                                            class: "tag",
                                             class: if c.unsure {
                                                 "is-warning"
                                             } else if c.uncertain {
@@ -1240,7 +1292,8 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                             if c.unsure {
                                                 "?"
                                             } else {
-                                                "×{c.card.amount}"
+                                                span { class: "picture-card-times", "×" }
+                                                "{c.card.amount}"
                                             }
                                         }
                                     }
@@ -1250,7 +1303,12 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     }
                 }
                 if !cards.is_empty() {
-                    p { class: "help mt-1", "Tap any highlighted card to inspect or adjust copies." }
+                    p { class: "help mt-1",
+                        "Tap any highlighted card to inspect or adjust copies."
+                        if darkened {
+                            " Darkened cards are not counted."
+                        }
+                    }
                 }
             }
         }
@@ -1273,6 +1331,7 @@ mod tests {
             card_number: card_number.into(),
             illustration_idx,
             rect: [0.0, 0.0, 10.0, 14.0],
+            seen: [0.0, 0.0, 10.0, 14.0],
             angle: 0.0,
             amount,
             stacked: 1,
@@ -1487,6 +1546,25 @@ mod tests {
     }
 
     #[test]
+    fn what_is_seen_of_a_card_is_shown_the_right_way_up() {
+        let db = fixture_db();
+        let area = |seen, angle| {
+            let card = FoundCard {
+                seen,
+                angle,
+                ..found("hBP01-021", 0, None)
+            };
+            let card = to_import(&[card], (100, 200), &db).cards.remove(0);
+            (card.area.map(f32::round), card.angle.round())
+        };
+        let seen = [10.0, 20.0, 20.0, 40.0];
+        assert_eq!(area(seen, -3.0), ([10.0, 10.0, 20.0, 20.0], -3.0));
+        // upside down, and sideways
+        assert_eq!(area(seen, 178.0), ([10.0, 10.0, 20.0, 20.0], -2.0));
+        assert_eq!(area(seen, -88.0), ([0.0, 15.0, 40.0, 10.0], 2.0));
+    }
+
+    #[test]
     fn nav_cards_deduplicates_in_photo_order() {
         let db = fixture_db();
         let imported = to_import(
@@ -1681,7 +1759,7 @@ mod tests {
             for problem in reading.problems() {
                 println!("  ! {}", problem_text(*problem).1);
             }
-            for c in &imported.cards {
+            for (c, card) in imported.cards.iter().zip(reading.cards()) {
                 let amount = if c.unsure {
                     "?".into()
                 } else {
@@ -1690,8 +1768,8 @@ mod tests {
                 let flag = if c.uncertain { " ~" } else { "" };
                 println!(
                     "  {:>5.1},{:>5.1} x{amount:<2} {} #{}{flag}",
-                    c.area[0],
-                    c.area[1],
+                    card.rect[0] / size.0 as f32 * 100.0,
+                    card.rect[1] / size.1 as f32 * 100.0,
                     c.card.card_number,
                     c.card.illustration_idx.unwrap_or_default()
                 );

@@ -125,6 +125,8 @@ pub(crate) struct Stack {
     pub copies: u32,
     /// the copies seen on each side: how far each one is, and how likely, the most likely first
     fans: [Vec<(f32, f32)>; 4],
+    /// how far the ones that are counted go on each side (in card widths)
+    spread: [f32; 4],
     /// it can be of copies of another card
     is_doubtful: bool,
 }
@@ -444,6 +446,7 @@ impl Photo {
                 is_doubtful: stack.iter().all(|&card| self.cards[card].is_doubtful),
                 cards: stack,
                 fans: Default::default(),
+                spread: Default::default(),
             });
         }
     }
@@ -540,17 +543,28 @@ impl Photo {
         let mut is_copy = is_copy.into_iter();
         self.stacks.retain(|_| !is_copy.next().unwrap_or(false));
         let more_likely = self.how_usual_are_copies();
-        for stack in &mut self.stacks {
+        let spreads: Vec<[f32; 4]> = (0..self.stacks.len())
+            .map(|i| SIDES.map(|side| self.found_next_to(i, side).last().copied().unwrap_or(0.0)))
+            .collect();
+        for (stack, found) in self.stacks.iter_mut().zip(spreads) {
+            stack.spread = found;
             // (they are fanned out one way: what is on the other sides is of something else, or the
             // same ones again)
-            for copies in &stack.fans {
+            for (side, copies) in stack.fans.iter().enumerate() {
                 let is_there = copies.first().is_some_and(|&(_, first)| {
                     let odds = odds(first) * more_likely;
                     odds / (1.0 + odds) >= LIKELY_FIRST
                 });
                 if is_there {
                     let others = copies[1..].iter().filter(|(_, likely)| *likely >= LIKELY);
-                    stack.copies = stack.copies.max(1 + others.count() as u32);
+                    let (count, furthest) = others.fold((1, copies[0].0), |(count, far), copy| {
+                        (count + 1, copy.0.max(far))
+                    });
+                    if count > stack.copies {
+                        stack.copies = count;
+                        stack.spread = found;
+                        stack.spread[side] = furthest.max(found[side]);
+                    }
                 }
             }
         }
@@ -620,6 +634,8 @@ impl Photo {
             .filter_map(|stack| {
                 let first = &self.cards[stack.cards[0]];
                 let told = first.told?;
+                let covered = (first.seen < WHOLE).then(|| what_is_seen(&first.rect, &first.mask));
+                let seen = covered.unwrap_or(first.rect);
                 Some(Found {
                     rect: first.rect,
                     dist: ACCEPT,
@@ -627,10 +643,14 @@ impl Photo {
                     second: ACCEPT,
                     uncertain: false,
                     shingled: false,
-                    covered: (first.seen < WHOLE).then(|| what_is_seen(&first.rect, &first.mask)),
+                    covered,
                     copies: stack.copies,
                     under: false,
                     beside: None,
+                    stack: Some(with_copies(
+                        &seen,
+                        stack.spread.map(|far| far * first.rect.w),
+                    )),
                 })
             })
             .collect()
@@ -748,25 +768,50 @@ fn is_next_to(a: &Rect, b: &Rect) -> bool {
         && turned.abs() < STACK_TURN
 }
 
+/// The rectangle with the most squares that are seen, less the ones that are not: its first column
+/// and row, and the ones after its last.
+fn squares_seen(mask: &Mask) -> [usize; 4] {
+    let (columns, rows) = SQUARES;
+    let (mut most, mut best) = (0, [0, 0, columns, rows]);
+    for top in 0..rows {
+        // (how many more are seen in each column, from this row)
+        let mut seen = [0i32; SQUARES.0];
+        for bottom in top..rows {
+            let (mut sum, mut left) = (0, 0);
+            for (x, seen) in seen.iter_mut().enumerate() {
+                *seen += if mask[bottom * columns + x] { 1 } else { -1 };
+                if sum <= 0 {
+                    (sum, left) = (0, x);
+                }
+                sum += *seen;
+                if sum > most {
+                    (most, best) = (sum, [left, top, x + 1, bottom + 1]);
+                }
+            }
+        }
+    }
+    best
+}
+
 /// The part of a card that can be seen.
 fn what_is_seen(rect: &Rect, mask: &Mask) -> Rect {
     let (columns, rows) = SQUARES;
-    let side = |size: usize, at: fn(usize) -> usize| {
-        let mut counts = vec![0u32; size];
-        for i in (0..mask.len()).filter(|&i| mask[i]) {
-            counts[at(i)] += 1;
-        }
-        let most = counts.iter().copied().max().unwrap_or(0);
-        let is_seen = |i: &usize| counts[*i] * 3 >= most;
-        let first = (0..size).find(is_seen).unwrap_or(0);
-        let last = (0..size).rev().find(is_seen).unwrap_or(size - 1);
+    let [left, top, right, bottom] = squares_seen(mask);
+    let sides = |first: usize, end: usize, size: usize| {
         // (nothing is seen around the card)
         let edge = |i: usize| if i <= 2 { 0.0 } else { i as f32 / size as f32 };
-        (edge(first) - 0.5, 0.5 - edge(size - 1 - last))
+        (edge(first) - 0.5, 0.5 - edge(size - end))
     };
-    let (left, right) = side(columns, |i| i % SQUARES.0);
-    let (top, bottom) = side(rows, |i| i / SQUARES.0);
+    let (left, right) = sides(left, right, columns);
+    let (top, bottom) = sides(top, bottom, rows);
     rect.with_sides(left * rect.w, top * rect.h, right * rect.w, bottom * rect.h)
+}
+
+/// What can be seen of a card and of its copies, that go this far on each side: about as much is
+/// seen of each one.
+fn with_copies(seen: &Rect, [left, top, right, bottom]: [f32; 4]) -> Rect {
+    let (w, h) = (seen.w / 2.0, seen.h / 2.0);
+    seen.with_sides(-w - left, -h - top, w + right, h + bottom)
 }
 
 #[cfg(test)]
@@ -784,6 +829,33 @@ mod tests {
             [0.12, 0.40, 0.25]
         );
         assert!((copies[0].1 - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_stack_is_seen_as_far_as_its_copies_go() {
+        // (what is seen of a card turned a quarter turn: its copies are over it, and under it)
+        let seen = Rect {
+            a: 90.0,
+            ..Rect::upright(100.0, 100.0, 20.0, 140.0)
+        };
+        let stack = with_copies(&seen, [30.0, 0.0, 10.0, 0.0]);
+        assert_eq!((stack.w, stack.h, stack.a), (60.0, 140.0, 90.0));
+        let (x, y) = stack.at(0.0, 0.0);
+        assert!((x - 110.0).abs() < 0.01 && (y - 160.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_card_covered_at_a_corner_is_seen_beside_it() {
+        // (everything but a corner, and a reflection)
+        let mask = |corner: (usize, usize)| -> Mask {
+            std::array::from_fn(|i| {
+                let (x, y) = (i % SQUARES.0, i / SQUARES.0);
+                let is_inside = (1..31).contains(&x) && (1..43).contains(&y);
+                is_inside && !(x < corner.0 && y >= corner.1) && (x, y) != (20, 10)
+            })
+        };
+        assert_eq!(squares_seen(&mask((22, 26))), [1, 1, 31, 26]);
+        assert_eq!(squares_seen(&mask((6, 36))), [1, 1, 31, 43]);
     }
 
     #[test]

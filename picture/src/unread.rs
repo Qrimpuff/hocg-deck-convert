@@ -279,6 +279,7 @@ mod tests {
             copies: 0,
             under: false,
             beside: None,
+            stack: None,
         };
         let outline = Outline {
             quad: Quad::of_rect(&rect),
