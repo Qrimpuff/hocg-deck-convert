@@ -228,6 +228,13 @@ impl Map {
         self.of[y as usize * self.width + x as usize]
     }
 
+    /// Where the center of a place is in the photo.
+    pub(crate) fn center(&self, place: usize) -> (f32, f32) {
+        let at = |i: usize, size: f32| (i as f32 + 0.5) * size;
+        let (x, y) = (place % self.width, place / self.width);
+        (at(x, self.place.0), at(y, self.place.1))
+    }
+
     /// How much a place is of a card, between the centers of the ones around it.
     fn is_of(&self, card: u16, x: f32, y: f32) -> f32 {
         let (x, y) = (x / self.place.0 - 0.5, y / self.place.1 - 0.5);

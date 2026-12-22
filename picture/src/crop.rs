@@ -94,6 +94,10 @@ impl Colors {
         Self(levels)
     }
 
+    pub(crate) fn photo(&self) -> &RgbImage {
+        &self.0[0]
+    }
+
     /// The copy of the photo with about a pixel for each step of this many pixels, and its scale.
     fn level(&self, step: f32) -> (&RgbImage, f32) {
         let level = ((step.max(1.0).log2() + 0.5) as usize).min(self.0.len() - 1);

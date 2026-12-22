@@ -15,13 +15,21 @@ use crate::reader::{Reader, Scores, Told};
 use crate::rect::{CARD_RATIO, Rect};
 use image::RgbImage;
 use image::imageops::{self, FilterType};
+use std::collections::HashMap;
 
-/// The longest side of the picture the network looks at.
-pub(crate) const LONGEST: u32 = 1024;
+/// The longest side of the picture the network looks at, then of the one it looks at closer: more
+/// is seen of small cards and of the ones in a pile, and less of large ones.
+pub(crate) const LONGEST: [u32; 2] = [1024, 1536];
 /// How much of a card must be seen to tell which one it is.
 const LEAST_SEEN: f32 = 0.03;
 /// How likely a card must be the one it looks like.
 const SURE: f32 = 0.85;
+/// The same, when only the closer look tells that it is this card.
+const SURE_ALONE: f32 = 0.94;
+/// It takes a closer look when a card with at least this much of it seen is not sure, for the cards
+/// with at least this much of them seen there.
+const DOUBTFUL: f32 = 0.1;
+const LEAST_CLOSER: f32 = 0.06;
 /// With more of it seen than this, it is not under another card.
 const WHOLE: f32 = 0.9;
 /// With more of it seen than this, it is known where it is on the table.
@@ -80,10 +88,13 @@ const SAME_SHAPE: f32 = 0.025;
 const DECKS: usize = 90;
 const DECKS_STRAIGHT: f32 = 0.45;
 const DECKS_SHAPE: f32 = 0.05;
-/// How much of the time it takes to look for the cards, then to tell which ones they are.
-const LOOKING: f32 = 0.4;
-const PLACING: f32 = 0.1;
-const TELLING: f32 = 0.35;
+/// How much of the time it takes to look for the cards, then to tell which ones they are, then to do
+/// it again closer.
+const LOOKING: f32 = 0.2;
+const PLACING: f32 = 0.05;
+const TELLING: f32 = 0.25;
+const LOOKING_CLOSER: f32 = 0.35;
+const ADDING: f32 = 0.05;
 const SIDES: [Side; 4] = [Side::Left, Side::Top, Side::Right, Side::Bottom];
 
 /// The networks.
@@ -132,6 +143,7 @@ pub(crate) struct Stack {
 }
 
 /// A card seen in a photo.
+#[derive(Clone)]
 pub(crate) struct Sighted {
     pub quad: Quad,
     pub rect: Rect,
@@ -169,6 +181,11 @@ impl Sighted {
         self.told.is_some_and(|told| told.chance >= SURE)
     }
 
+    /// It doesn't need a closer look.
+    fn is_sure_alone(&self) -> bool {
+        self.told.is_some_and(|told| told.chance >= SURE_ALONE)
+    }
+
     /// The card it is.
     fn card(&self) -> Option<usize> {
         (self.told.filter(|_| self.is_sure())).map(|told| told.card)
@@ -186,6 +203,14 @@ impl Sighted {
         })
     }
 
+    /// It is less likely to be any card if it is not this way up.
+    fn expect_way(&mut self, reader: &Reader, usual: usize) {
+        if let Some(scores) = self.scores.as_mut().filter(|_| self.way != usual) {
+            scores.of.iter_mut().for_each(|score| *score -= UNUSUAL_WAY);
+            self.told = Some(reader.tell(scores, self.seen));
+        }
+    }
+
     fn turn(&mut self) {
         self.quad = self.quad.upside_down();
         self.rect = self.quad.rect();
@@ -197,6 +222,8 @@ impl Sighted {
 pub(crate) struct Photo {
     size: (f32, f32),
     colors: Colors,
+    /// the longest side of the picture for the closer look
+    closer: u32,
     stage: Stage,
     pub cards: Vec<Sighted>,
     pub stacks: Vec<Stack>,
@@ -210,27 +237,58 @@ enum Stage {
     Looking(Run),
     Placing(Map, usize),
     Telling(Map, Option<Plane>, usize),
+    LookingCloser(Map, Option<Plane>, Run),
+    Adding(Map, Option<Plane>, Closer, usize),
     Counting(Map, usize),
     Done,
 }
 
-/// The photo as the network looks at it.
-fn smaller(photo: &RgbImage, longest: u32) -> RgbImage {
+/// What the closer look finds.
+struct Closer {
+    map: Map,
+    /// the cards of the first look at the places of each one (`None` for no card), and how many of
+    /// these places
+    before: Vec<HashMap<Option<usize>, u32>>,
+    /// how many cards the first look found
+    first: usize,
+}
+
+impl Closer {
+    fn new(map: Map, first: &Map) -> Self {
+        let mut before = vec![HashMap::new(); map.cards.len()];
+        for (i, card) in map.of.iter().enumerate() {
+            if let Some(card) = card.checked_sub(1) {
+                let (x, y) = map.center(i);
+                let was = first.at(x, y).checked_sub(1).map(usize::from);
+                *before[usize::from(card)].entry(was).or_default() += 1;
+            }
+        }
+        Self {
+            map,
+            before,
+            first: first.cards.len(),
+        }
+    }
+}
+
+/// Looks at the photo at this size.
+fn look(photo: &RgbImage, longest: u32) -> Run {
     let (w, h) = photo.dimensions();
     let scale = longest as f32 / w.max(h) as f32;
     let multiple = MULTIPLE as f32;
     let side = |v: u32| ((v as f32 * scale / multiple).round().max(2.0) * multiple) as u32;
-    imageops::resize(photo, side(w), side(h), FilterType::Triangle)
+    let (w, h) = (side(w), side(h));
+    let small = imageops::resize(photo, w, h, FilterType::Triangle);
+    Run::new(w as usize, h as usize, small.as_raw())
 }
 
 impl Photo {
-    pub(crate) fn new(photo: &RgbImage, longest: u32) -> Self {
-        let small = smaller(photo, longest);
-        let (w, h) = small.dimensions();
+    pub(crate) fn new(photo: &RgbImage, [longest, closer]: [u32; 2]) -> Self {
         Self {
             size: (photo.width() as f32, photo.height() as f32),
             colors: Colors::new(photo),
-            stage: Stage::Looking(Run::new(w as usize, h as usize, small.as_raw())),
+            closer,
+            stage: Stage::Looking(look(photo, longest)),
             cards: vec![],
             stacks: vec![],
             stack_of: vec![],
@@ -249,7 +307,7 @@ impl Photo {
                 None => Stage::Looking(run),
             },
             Stage::Placing(map, i) if i < map.cards.len() => {
-                self.place(&nets.placer, &map, i);
+                self.cards.push(self.placed(&nets.placer, &map, i));
                 Stage::Placing(map, i + 1)
             }
             Stage::Placing(map, _) => {
@@ -262,11 +320,44 @@ impl Photo {
                 Stage::Telling(map, Plane::through(&whole, self.size), 0)
             }
             Stage::Telling(map, plane, i) if i < self.cards.len() => {
-                self.tell(&nets.reader, &map, plane.as_ref(), i);
+                let card = self.told(&nets.reader, &map, plane.as_ref(), i, self.cards[i].clone());
+                self.ways[card.way] += u32::from(card.is_sure());
+                self.cards[i] = card;
                 Stage::Telling(map, plane, i + 1)
             }
-            Stage::Telling(map, ..) => {
+            Stage::Telling(map, plane, _) => {
+                let (usual, is_known) = self.usual_way();
+                for card in self.cards.iter_mut().filter(|_| is_known) {
+                    card.expect_way(&nets.reader, usual);
+                }
                 self.settle(&nets.reader);
+                let is_unsure = |card: &Sighted| card.seen >= DOUBTFUL && !card.is_sure_alone();
+                if self.cards.iter().any(is_unsure) {
+                    let run = look(self.colors.photo(), self.closer);
+                    Stage::LookingCloser(map, plane, run)
+                } else {
+                    self.stack();
+                    Stage::Counting(map, 0)
+                }
+            }
+            Stage::LookingCloser(map, plane, mut run) => match run.step(&nets.finder) {
+                Some(out) => {
+                    let closer = Closer::new(locate::locate(&out, self.size), &map);
+                    Stage::Adding(map, plane, closer, 0)
+                }
+                None => Stage::LookingCloser(map, plane, run),
+            },
+            Stage::Adding(mut map, plane, closer, i) if i < closer.before.len() => {
+                if let Some(card) = self.seen_closer(nets, plane.as_ref(), &closer, i) {
+                    self.add(card, &mut map, &closer.map, i);
+                }
+                Stage::Adding(map, plane, closer, i + 1)
+            }
+            Stage::Adding(map, _, closer, _) => {
+                // (the ones that were added tell more of the ones under them)
+                if self.cards.len() > closer.first {
+                    self.settle(&nets.reader);
+                }
                 self.stack();
                 Stage::Counting(map, 0)
             }
@@ -283,8 +374,8 @@ impl Photo {
         matches!(self.stage, Stage::Done)
     }
 
-    /// Finds where one is exactly.
-    fn place(&mut self, placer: &Placer, map: &Map, i: usize) {
+    /// A card of a map, where it is exactly.
+    fn placed(&self, placer: &Placer, map: &Map, i: usize) -> Sighted {
         let mut card = Sighted::new(map.snapped(i), map, i);
         if card.seen >= LEAST_SEEN {
             for _ in 0..TRIES {
@@ -302,14 +393,20 @@ impl Photo {
                 }
             }
         }
-        self.cards.push(card);
+        card
     }
 
-    /// Tells which card one is, on its own.
-    fn tell(&mut self, reader: &Reader, map: &Map, plane: Option<&Plane>, i: usize) {
-        let card = &self.cards[i];
+    /// Tells which card one of a map is, on its own.
+    fn told(
+        &self,
+        reader: &Reader,
+        map: &Map,
+        plane: Option<&Plane>,
+        i: usize,
+        card: Sighted,
+    ) -> Sighted {
         if card.seen < LEAST_SEEN {
-            return;
+            return card;
         }
         // (the way up most of the others are: it is likely the right one)
         let (usual, is_known) = self.usual_way();
@@ -326,8 +423,9 @@ impl Photo {
             on_table => (seen, on_table),
         };
         let tries = [(Some(first), way), (other, way), (Some(first), 1 - way)];
+        let mut best = card;
         for (quad, way) in tries {
-            let Some(quad) = quad.filter(|_| !self.cards[i].is_sure()) else {
+            let Some(quad) = quad.filter(|_| !best.is_sure()) else {
                 continue;
             };
             let mut card = Sighted::new(quad, map, i);
@@ -339,14 +437,82 @@ impl Photo {
             let scores = reader.look(&colors, &card.mask, false);
             let told = reader.tell(&scores, card.seen);
             (card.told, card.scores) = (Some(told), Some(scores));
-            if (self.cards[i].told).is_none_or(|before| told.chance > before.chance) {
-                self.cards[i] = card;
+            if (best.told).is_none_or(|before| told.chance > before.chance) {
+                best = card;
             }
         }
-        let card = &self.cards[i];
-        if card.is_sure() {
-            self.ways[card.way] += 1;
+        best
+    }
+
+    /// A card of the closer look, if the first one didn't tell it.
+    fn seen_closer(
+        &self,
+        nets: &Networks,
+        plane: Option<&Plane>,
+        closer: &Closer,
+        i: usize,
+    ) -> Option<Sighted> {
+        let before = &closer.before[i];
+        let was = |card: &Option<usize>| card.map(|card| &self.cards[card]);
+        let known =
+            (before.iter()).filter(|(card, _)| was(card).is_some_and(Sighted::is_sure_alone));
+        if 2 * known.map(|(_, places)| places).sum::<u32>() > before.values().sum() {
+            return None;
         }
+        if Sighted::new(closer.map.snapped(i), &closer.map, i).seen < LEAST_CLOSER {
+            return None;
+        }
+        let card = self.placed(&nets.placer, &closer.map, i);
+        let mut card = self.told(&nets.reader, &closer.map, plane, i, card);
+        let (usual, is_known) = self.usual_way();
+        if is_known {
+            card.expect_way(&nets.reader, usual);
+        }
+        let told = card.told.filter(|_| card.is_sure())?;
+        // (the one it was the most)
+        let (first, _) = before
+            .iter()
+            .max_by_key(|(card, places)| (**places, **card))?;
+        let first = was(first);
+        let is_same = first
+            .and_then(|first| first.told)
+            .is_some_and(|first| first.card == told.card);
+        let is_there = first.is_some_and(|first| is_same && first.is_sure())
+            || (self.cards.iter()).any(|other| {
+                other.card() == Some(told.card) && is_at_the_place_of(&card.rect, &other.rect)
+            });
+        let is_sure = is_same || {
+            let there = self.told_next_to(&nets.reader, &card, |other| self.cards[other].is_sure());
+            let there = there.unwrap_or(told);
+            card.is_sure_alone() && there.card == told.card && there.chance >= SURE_ALONE
+        };
+        (is_sure && !is_there).then_some(card)
+    }
+
+    /// Adds a card of the closer look, at its places that are not of a card that is sure.
+    fn add(&mut self, card: Sighted, map: &mut Map, closer: &Map, i: usize) {
+        let mut places = vec![[0u32; 2]; self.cards.len()];
+        let number = self.cards.len() as u16 + 1;
+        for place in 0..map.of.len() {
+            let (x, y) = map.center(place);
+            let is_there = usize::from(closer.at(x, y)) == i + 1;
+            let was = usize::from(map.of[place]).checked_sub(1);
+            if let Some(was) = was {
+                places[was][usize::from(is_there)] += 1;
+            }
+            if is_there && was.is_none_or(|was| !self.cards[was].is_sure_alone()) {
+                map.of[place] = number;
+            }
+        }
+        // (the ones it was)
+        for (was, [left, taken]) in self.cards.iter_mut().zip(places) {
+            if taken > left && !was.is_sure_alone() {
+                (was.told, was.scores, was.seen) = (None, None, 0.0);
+            }
+        }
+        self.ways[card.way] += 1;
+        map.cards.push(card.quad);
+        self.cards.push(card);
     }
 
     /// The way up most of the cards are, and if it is the one of about all of them.
@@ -359,17 +525,6 @@ impl Photo {
     /// Tells the cards that are not sure on their own, from the ones over them: they are likely to be
     /// copies of one.
     fn settle(&mut self, reader: &Reader) {
-        let (usual, is_known) = self.usual_way();
-        for card in self
-            .cards
-            .iter_mut()
-            .filter(|card| is_known && card.way != usual)
-        {
-            if let Some(scores) = &mut card.scores {
-                scores.of.iter_mut().for_each(|score| *score -= UNUSUAL_WAY);
-                card.told = Some(reader.tell(scores, card.seen));
-            }
-        }
         // (from one to the next, all along a stack)
         let mut left: Vec<usize> = (0..self.cards.len())
             .filter(|&i| self.cards[i].scores.is_some())
@@ -383,22 +538,10 @@ impl Photo {
         loop {
             let before = left.len();
             left.retain(|&i| {
-                let mut near: Vec<usize> = (self.cards.iter().zip(&settled))
-                    .filter(|(other, is_settled)| {
-                        **is_settled && is_next_to(&self.cards[i].rect, &other.rect)
-                    })
-                    .filter_map(|(other, _)| other.card())
-                    .collect();
-                near.sort_unstable();
-                near.dedup();
-                let Some(mut scores) = self.cards[i].scores.clone().filter(|_| !near.is_empty())
+                let Some(told) = self.told_next_to(reader, &self.cards[i], |other| settled[other])
                 else {
                     return true;
                 };
-                for card in near {
-                    scores.of[card] += USUAL;
-                }
-                let told = reader.tell(&scores, self.cards[i].seen);
                 let card = &mut self.cards[i];
                 // (unless it is another one for sure when it is looked at alone)
                 card.is_doubtful = told.chance < SURE && card.is_sure();
@@ -412,6 +555,27 @@ impl Photo {
                 break;
             }
         }
+    }
+
+    /// Tells a card from what it looks like and the ones next to it (only these ones), if there are
+    /// any: it is likely to be a copy of one.
+    fn told_next_to(
+        &self,
+        reader: &Reader,
+        card: &Sighted,
+        is_known: impl Fn(usize) -> bool,
+    ) -> Option<Told> {
+        let mut near: Vec<usize> = (self.cards.iter().enumerate())
+            .filter(|(i, other)| is_known(*i) && is_next_to(&card.rect, &other.rect))
+            .filter_map(|(_, other)| other.card())
+            .collect();
+        near.sort_unstable();
+        near.dedup();
+        let mut scores = card.scores.clone().filter(|_| !near.is_empty())?;
+        for card in near {
+            scores.of[card] += USUAL;
+        }
+        Some(reader.tell(&scores, card.seen))
     }
 
     /// Puts the copies of a card next to each other together.
@@ -663,8 +827,15 @@ impl Photo {
             Stage::Looking(run) => LOOKING * run.progress(&nets.finder),
             Stage::Placing(map, i) => LOOKING + PLACING * part(*i, map.cards.len()),
             Stage::Telling(_, _, i) => LOOKING + PLACING + TELLING * part(*i, self.cards.len()),
+            Stage::LookingCloser(_, _, run) => {
+                LOOKING + PLACING + TELLING + LOOKING_CLOSER * run.progress(&nets.finder)
+            }
+            Stage::Adding(_, _, closer, i) => {
+                let before = LOOKING + PLACING + TELLING + LOOKING_CLOSER;
+                before + ADDING * part(*i, closer.before.len())
+            }
             Stage::Counting(_, i) => {
-                let before = LOOKING + PLACING + TELLING;
+                let before = LOOKING + PLACING + TELLING + LOOKING_CLOSER + ADDING;
                 before + (1.0 - before) * part(*i, self.stacks.len())
             }
             Stage::Done => 1.0,
@@ -759,6 +930,12 @@ fn is_card_next_to(map: &Map, quad: &Quad, side: Side) -> bool {
     of_cards as f32 >= NEXT_TO * (POINTS * CLOSE.len()) as f32
 }
 
+/// Whether two cards are the same one.
+fn is_at_the_place_of(a: &Rect, b: &Rect) -> bool {
+    let ((ax, ay), (bx, by)) = (a.at(0.0, 0.0), b.at(0.0, 0.0));
+    (ax - bx).hypot(ay - by) <= SAME_PLACE * b.w
+}
+
 fn is_next_to(a: &Rect, b: &Rect) -> bool {
     // (either way up)
     let turned = (a.a - b.a + 450.0).rem_euclid(180.0) - 90.0;
@@ -819,6 +996,54 @@ mod tests {
     use super::*;
     use hocg_fan_sim_assets_model::CardsDatabase;
     use hocg_fan_sim_assets_model::recognition::RecognitionTable;
+
+    #[test]
+    fn a_card_seen_closer_takes_the_place_of_the_ones_that_are_not_sure() {
+        let card = |x: f32, chance: f32| {
+            let quad = Quad([(x, 0.0), (x + 60.0, 0.0), (x + 60.0, 80.0), (x, 80.0)]);
+            Sighted {
+                rect: quad.rect(),
+                quad,
+                mask: [true; SQUARES.0 * SQUARES.1],
+                seen: 1.0,
+                scores: None,
+                told: Some(Told {
+                    card: 0,
+                    entry: 0,
+                    chance,
+                    margin: 0.0,
+                }),
+                is_doubtful: false,
+                way: 0,
+                upside_down: 0.0,
+            }
+        };
+        // (which card is at each place, from left to right)
+        let map = |of: &[u16], cards: Vec<Quad>| Map {
+            width: of.len(),
+            height: 1,
+            of: of.to_vec(),
+            cards,
+            place: (160.0 / of.len() as f32, 80.0),
+        };
+        let mut photo = Photo::new(&RgbImage::new(160, 80), [64, 64]);
+        photo.cards = vec![card(0.0, 0.99), card(60.0, 0.5), card(100.0, 0.5)];
+        let quads = photo.cards.iter().map(|card| card.quad).collect();
+        let mut first = map(&[1, 1, 1, 2, 2, 3, 3, 3], quads);
+        let seen = card(40.0, 0.99);
+        // (twice as close)
+        let closer = map(
+            &[0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
+            vec![seen.quad],
+        );
+        let found = Closer::new(closer, &first);
+        let places = [(Some(0), 2), (Some(1), 4), (Some(2), 2)];
+        assert_eq!(found.before, [HashMap::from(places)]);
+        photo.add(seen, &mut first, &found.map, 0);
+        assert_eq!(first.of, [1, 1, 1, 4, 4, 4, 3, 3]);
+        let told: Vec<_> = photo.cards.iter().map(|card| card.told.is_some()).collect();
+        assert_eq!(told, [true, false, true, true]);
+    }
 
     #[test]
     fn what_is_seen_of_the_side_of_a_copy_is_put_together() {
@@ -902,7 +1127,8 @@ mod tests {
         let db: CardsDatabase = serde_json::from_slice(&read("HOCG_CARDS_JSON")).unwrap();
         let index = HashIndex::new(&db, &RecognitionTable::default());
         let dump = std::env::var("DUMP").ok();
-        let longest = (std::env::var("LONGEST").ok()).map_or(LONGEST, |v| v.parse().unwrap());
+        let longest = [("LONGEST", LONGEST[0]), ("CLOSER", LONGEST[1])]
+            .map(|(name, size)| std::env::var(name).map_or(size, |v| v.parse().unwrap()));
         let size = (std::env::var("SIZE").ok()).map_or(1600, |v| v.parse().unwrap());
         let nets = Networks {
             finder: Net::parse(&read("NET")).unwrap(),
@@ -929,6 +1155,18 @@ mod tests {
                 reading.step(&nets);
             }
             let looked = start.elapsed();
+            while !matches!(reading.stage, Stage::LookingCloser(..) | Stage::Done) {
+                reading.step(&nets);
+            }
+            let first = start.elapsed();
+            while matches!(reading.stage, Stage::LookingCloser(..)) {
+                reading.step(&nets);
+            }
+            let closer = start.elapsed();
+            while matches!(reading.stage, Stage::Adding(..)) {
+                reading.step(&nets);
+            }
+            let added = start.elapsed();
             while !reading.step(&nets) {}
             let elapsed = start.elapsed();
             if let Some(folder) = &dump {
@@ -947,7 +1185,9 @@ mod tests {
                 "== {name} {} cards (deck, {total} copies) in {elapsed:?}",
                 stacks.len()
             );
-            println!("  looked {looked:?}");
+            println!(
+                "  looked {looked:?}, told {first:?}, looked closer {closer:?}, added {added:?}"
+            );
             let (w, h) = photo.dimensions();
             let line = |card: &Sighted, amount: u32, mark: &str| {
                 let r = card.rect;
