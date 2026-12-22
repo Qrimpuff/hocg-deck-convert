@@ -6,7 +6,7 @@ Four small networks read the photos in the app (`picture/src/photo.rs`):
 |---|---|---|
 | finder | finds what can be seen of each card, and about where its corners are | `model.py`, `train.py`, `scenes.py` |
 | placer | tells where the corners are exactly | `placer.py`, `train_placer.py`, `crops.py` |
-| reader | tells which card it is, from any part of it that can be seen | `reader.py`, `train_reader.py`, `crops.py` |
+| reader | tells which card it is, from any part of it that can be seen | `reader.py`, `train_reader.py`, `crops.py`, `people.py` |
 | counter | counts the copies fanned out from under a card | `counter.py`, `train_counter.py`, `fans.py` |
 
 They are trained on made pictures only, from the images of the cards. No photo is used to train them.
@@ -38,3 +38,7 @@ python pack.py finder.bin placer.bin reader.bin counter.bin ../public/assets/net
 ```
 
 The codes only go with the reader they were made with.
+
+The training of the reader also needs to know what is in front on each artwork, once: `python people.py
+<cards folder>`. A larger reader learns much faster from a smaller one than from nothing: `widen.py` makes
+the weights to start from.

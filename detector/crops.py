@@ -3,7 +3,7 @@ in place, often partly under others, in sleeves, with foils, glares and bad ligh
 
 Nothing in them comes from a real photo.
 """
-import math
+import math, os
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -12,6 +12,9 @@ from scenes import foil
 
 H = 88 / 63
 DEVICE = "cuda"
+# how many of the pictures are hard to read: a foil that shines more than its ink, a glare over all of
+# it, things on it
+HARD = 0.35
 
 
 def rand(n, low=0.0, high=1.0, shape=()):
@@ -94,12 +97,31 @@ def printed(images):
     return F.avg_pool2d(out, 3, 1, 1)
 
 
+def backs():
+    """The backs of the cards, from the assets of the app (`python cards.py` keeps none of them)."""
+    from pathlib import Path
+    from PIL import Image
+
+    assets = Path(os.environ.get("ASSETS", Path(__file__).parent.parent / "public/assets"))
+    images = [Image.open(assets / name).convert("RGB").resize((128, 179), Image.LANCZOS) for name in ("card-back.webp", "cheer-back.webp")]
+    return torch.from_numpy(np.stack([np.asarray(i) for i in images])).to(DEVICE)
+
+
+def people(folder):
+    path = os.environ.get("PEOPLE", os.path.join(folder, "people.bin"))
+    return torch.from_numpy(np.fromfile(path, np.uint8).reshape(-1, 179, 128)).to(DEVICE)
+
+
 class Crops:
-    def __init__(self, images, foils=192, margin=MARGIN, off=1, cheers=None):
+    def __init__(self, images, foils=192, margin=MARGIN, off=1, cheers=None, backs=None, people=None, hard=HARD):
         """`images`: the cards, in 128 x 179 pixels. `margin`: what is seen around them. `off`: how much
         further than usual they are from where they were found. `cheers`: which ones are the cheers
-        without an artwork."""
+        without an artwork. `backs`: the backs of the cards, in the same size.
+        `people`: what is in front on each artwork (see `people.py`)."""
         self.images = images
+        self.backs = backs
+        self.people = people
+        self.hard = hard
         self.cheers = torch.zeros(len(images), dtype=torch.long, device=images.device)
         self.printed = torch.zeros_like(images[:1, None, :, :, 0], dtype=torch.float)
         if cheers is not None:
@@ -150,14 +172,20 @@ class Crops:
         colors = F.interpolate(colors, image.shape[2:], mode="bilinear", align_corners=False)
         return 1 - (1 - image) * (1 - colors * which_power.view(-1, 1, 1, 1))
 
-    def metals(self, which):
+    def metals(self, which, hard=None):
         """How the metal of some cards shows."""
         n = len(which)
-        there = chance(n, 0.35)
+        hard = torch.zeros(n, dtype=torch.bool, device=DEVICE) if hard is None else hard
+        there = chance(n, 0.35) | (hard & chance(n, 0.6))
         kind = torch.randint(7, (n,), device=DEVICE)
+        # (all of it shines, more where there is less ink)
+        kind = torch.where(hard & chance(n, 0.4), 7, kind)
+        # (what is behind the character)
+        if self.people is not None:
+            kind = torch.where(chance(n, 0.5), 8, kind)
         cheers = (self.cheers[which] > 0) & chance(n, 0.4)
         there, kind = there | cheers, torch.where(cheers, 4, kind)
-        return there, kind, rand(n, 0.45, 0.9), rand(n, 6, 30), rand(n, 0.4, 1.0)
+        return there, kind, rand(n, 0.45, 0.9), rand(n, 6, 30), torch.where(hard, rand(n, 0.7, 1.0), rand(n, 0.4, 1.0))
 
     def metal(self, which, metals):
         """Without white under some of the ink, a card is of metal there: it is as dark or as bright as
@@ -180,7 +208,7 @@ class Crops:
         by_light = torch.where(kind == 0, bright, torch.where(kind == 1, dark, torch.where(kind == 2, cloud, 1.0)))
         is_cheer = (self.cheers[which] > 0).view(-1, 1, 1, 1)
         by_color = torch.where(is_cheer, 1 - self.printed[self.cheers[which]], by_color)
-        on = torch.where(kind >= 4, by_color, by_light)
+        on = torch.where(kind == 7, 1.0, torch.where(kind >= 4, by_color, by_light))
         around = torch.exp(rand(n, -1.8, 0.4, (1, 1, 1))) * (1 + (noise(n, 4, 1, h, w) - 0.5) * rand(n, 0, 1.6, (1, 1, 1)))
         around = around * (1 + torch.randn(n, 3, 1, 1, device=DEVICE) * 0.12)
         # (the lines of a dark ink can shine instead)
@@ -188,6 +216,25 @@ class Crops:
         # (it is not brighter where there is less ink)
         even = (image + 0.03) / (image.amax(1, keepdim=True) + 0.03)
         ink = torch.where(kind >= 4, ink + (even - ink) * rand(n, 0, 1, (1, 1, 1)), ink)
+        # (the light of the metal is the reverse of the one of the ink, with what is left of its colors)
+        reverse = rand(n, 0.2, 0.9, (1, 1, 1))
+        turned = (image - light) * rand(n, 0.2, 1.0, (1, 1, 1)) + light * (1 - reverse) + (1 - light) * reverse
+        ink = torch.where(kind == 7, turned, ink)
+        if self.people is not None:
+            # what is behind is a mirror: of any color, from very dark to very bright, with streaks
+            front = self.people[which][:, None].float() / 255
+            front = front * torch.where(chance(n, 0.7), 1.0, rand(n, 0.3, 1.0)).view(-1, 1, 1, 1)
+            on = torch.where(kind == 8, 1 - front, on)
+            tint = rand(n, 0, 1, (3, 1, 1))
+            tint = 1 - (1 - tint / tint.amax(1, keepdim=True)) * rand(n, 0, 0.9, (1, 1, 1)) ** 1.5
+            y, x = torch.meshgrid(torch.arange(h, device=DEVICE) / w, torch.arange(w, device=DEVICE) / w, indexing="ij")
+            turn = rand(n, 0, math.pi, (1, 1, 1))
+            along = x * torch.cos(turn) + y * torch.sin(turn) + (noise(n, 3, 1, h, w) - 0.5) * rand(n, 0, 0.3, (1, 1, 1))
+            waves = sum(torch.sin(along * rand(n, 4, 40, (1, 1, 1)) + rand(n, 0, 6.3, (1, 1, 1))) for _ in range(3)) / 3
+            streaks = torch.sigmoid((waves - rand(n, 0.0, 0.6, (1, 1, 1))) * rand(n, 4, 30, (1, 1, 1))) * rand(n, 0, 1.5, (1, 1, 1)) * (chance(n, 0.45).view(-1, 1, 1, 1))
+            grain = 1 + torch.randn(n, 1, h, w, device=DEVICE) * rand(n, 0, 0.2, (1, 1, 1)) * chance(n, 0.4).view(-1, 1, 1, 1)
+            light_of = torch.exp(rand(n, -2.0, 0.3, (1, 1, 1))) * (1 + (noise(n, 3, 1, h, w) - 0.5) * rand(n, 0, 1.8, (1, 1, 1)))
+            around = torch.where(kind == 8, (light_of + streaks) * tint * grain, around)
         on = on * power * there
         return image * (1 - on) + (ink * around).clamp(0, 1) * on
 
@@ -215,17 +262,75 @@ class Crops:
         veil = rand(n, 0, 0.15) * ~none
         return margin * ~none[:, None], color, alpha * ~none, veil
 
-    def make(self, which):
-        """Pictures of these cards, with what is seen of them, and how much of it (from 0 to 1)."""
+    def fakes(self, n):
+        """What can be taken for a card: the cards of other games, the backs of the cards, parts of an
+        artwork, and pictures where a card is too large, too small, or between two others."""
+        h, w = self.images.shape[1:3]
+        y, x = torch.meshgrid((torch.arange(h, device=DEVICE) + 0.5) / w, (torch.arange(w, device=DEVICE) + 0.5) / w, indexing="ij")
+        at = torch.stack([x, y]).view(1, 2, -1)
+        others = lambda: self.card(torch.randint(len(self.images), (n,), device=DEVICE))
+        some = lambda image, at: F.grid_sample(
+            image, torch.stack([at[:, 0] * 2 - 1, at[:, 1] / H * 2 - 1], -1).view(n, h, w, 2), mode="bilinear", padding_mode="reflection", align_corners=False
+        )
+        by = lambda low, high, c=1: rand(n, low, high, (c, 1, 1))
+        # an artwork of another one, not the same way around, of other colors
+        art = others()
+        art = pick(art, chance(n, 0.6), art[:, torch.randperm(3)]).flip(3)
+        scale = torch.where(chance(n, 0.5), rand(n, 0.35, 0.75), rand(n, 1.3, 2.5))
+        turn = torch.where(chance(n, 0.6), torch.randn(n, device=DEVICE) * 0.05, rand(n, 0, 2 * math.pi))
+        c, s = torch.cos(turn) * scale, torch.sin(turn) * scale
+        middle = torch.tensor([0.5, H * 0.45], device=DEVICE)[None, :, None]
+        far = torch.stack([torch.stack([c, -s], 1), torch.stack([s, c], 1)], 1) @ (at - middle)
+        part = some(art, far + middle + torch.randn(n, 2, 1, device=DEVICE) * 0.12)
+        # a card of another game: a border, a name, an artwork, and a text
+        plain = lambda: by(0, 1, 1) + (by(0, 1, 3) - 0.5) * by(0, 1)
+        ink = lambda often, much: (blur(torch.rand(n, 1, h, w, device=DEVICE), rand(n, 0.5, 1)) > 0.5).float() * ((y * often) % 1 < much)
+        side, top, end = by(0.02, 0.09), by(0.08, 0.24), by(0.6, 1.05)
+        frame = (plain() * (0.8 + 0.4 * noise(n, 9, 1, h, w))).clamp(0, 1)
+        fitted = some(art, torch.cat([(at[:, :1] - 0.5) * rand(n, 0.7, 1.05, (1, 1)) + 0.5, (at[:, 1:] - top.view(n, 1, 1)) * rand(n, 0.8, 1.1, (1, 1)) + rand(n, 0.1, 0.25, (1, 1))], 1))
+        within = ((x > side) & (x < 1 - side)).float()
+        lines = ink(by(14, 24), 0.55) * within
+        paper, black = plain().clamp(0, 1), plain().clamp(0, 1)
+        text = paper * (1 - lines) + black * lines
+        game = pick(frame, chance(n, 0.8), part)
+        name = within * (y > side) * (y < top - 0.02)
+        title = ink(by(5, 9), 0.6) * (x < by(0.4, 0.9))
+        game = game * (1 - name) + (paper * (1 - title) + black * title) * name
+        shown = within * (y > top) * (y < end)
+        game = game * (1 - shown) + fitted * shown
+        written = within * (y > end + 0.03) * (y < H - side) * by(0.6, 1.0)
+        game = game * (1 - written) + text * written
+        # between two others
+        way = torch.randint(4, (n,), device=DEVICE)
+        aside = torch.tensor([(1.03, 0), (-1.03, 0), (0, H + 0.03), (0, -H - 0.03)], device=DEVICE).float()[way]
+        moved = rand(n, 0.35, 0.65).view(-1, 1, 1)
+        over = lambda at: ((at[:, 0] > 0) & (at[:, 0] < 1) & (at[:, 1] > 0) & (at[:, 1] < H)).view(n, 1, h, w).float()
+        one, other = at + aside[..., None] * moved, at - aside[..., None] * (1 - moved)
+        both = plain().clamp(0, 1).expand(-1, -1, h, w)
+        for its in (one, other):
+            on = over(its)
+            both = both * (1 - on) + some(others(), its) * on
+        kind = rand(n)
+        out = torch.where((kind < 0.35).view(-1, 1, 1, 1), game, part)
+        out = pick(both, kind > 0.8, out)
+        if self.backs is not None:
+            back = self.backs[torch.randint(len(self.backs), (n,), device=DEVICE)].permute(0, 3, 1, 2).float() / 255
+            out = pick(back, (kind > 0.7) & (kind <= 0.8), out)
+        return out.clamp(0, 1)
+
+    def make(self, which, fakes=0):
+        """Pictures of these cards, with what is seen of them, and how much of it (from 0 to 1). The
+        first ones (`fakes`) are of something else."""
         n = len(which)
+        hard = chance(n, self.hard)
         total = len(self.images)
         others = lambda: torch.randint(total, (n,), device=DEVICE)
         unit = torch.tensor([(0, 0), (1, 0), (1, H), (0, H)], device=DEVICE).float()[None].expand(n, -1, -1)
         # where the card is, not where it was found
-        off = torch.where(chance(n, 0.7), rand(n, 0.004, 0.025), rand(n, 0.02, 0.07))
+        off = torch.where(chance(n, 0.6), rand(n, 0.004, 0.025), rand(n, 0.02, 0.11))
         moved = torch.randn(n, 1, 2, device=DEVICE) * 0.7 + torch.randn(n, 4, 2, device=DEVICE) * 0.7
         # (and not of the same size: it is told from a side of it)
-        larger = torch.randn(n, 1, 2, device=DEVICE) * 0.03 * chance(n, 0.4).view(-1, 1, 1)
+        larger = torch.randn(n, 1, 2, device=DEVICE) * torch.where(chance(n, 0.6), 0.03, 0.08).view(-1, 1, 1) * chance(n, 0.4).view(-1, 1, 1)
         corners = unit + (moved * off.view(-1, 1, 1) + (unit - unit[:, torch.randint(4, (1,))]) * larger) * self.off
         # there can be copies of it under it: on this side, this far from each other
         under = chance(n, 0.4)
@@ -247,11 +352,16 @@ class Crops:
         plain = rand(n, 0, 1, (3, 1, 1)) * (0.8 + 0.4 * noise(n, 12, 1))
         image = pick(plain, chance(n, 0.5), table)
 
-        metals = self.metals(which)
+        metals = self.metals(which, hard)
         card = self.metal(which, metals)
         foiled = rand(n) ** 1.5 * 0.9 * chance(n, 0.5)
+        foiled = torch.where(hard & chance(n, 0.6), rand(n, 0.3, 0.9), foiled)
         own_sleeve = self.sleeve(n)
-        card = self.shone(card, foiled)
+        if fakes:
+            card = torch.cat([self.fakes(fakes), card[fakes:]])
+        # (a dark foil: only its lights are seen well)
+        darker = torch.where(hard & chance(n, 0.3), rand(n, 0.35, 0.8), 1.0)
+        card = self.shone(card * darker.view(-1, 1, 1, 1), foiled)
         copies = torch.randint(1, 4, (n,), device=DEVICE)
         strip = 0
         for i in (3, 2, 1):
@@ -296,10 +406,12 @@ class Crops:
             seen = pick(seen * (1 - around * (around > 0.5)), there, seen)
         # things over it: fingers, dice, labels
         for i in range(2):
-            there = chance(n, 0.12)
+            there = chance(n, 0.12) | (hard & chance(n, 0.15))
             shape = self.shape(n)
             color = rand(n, 0, 1, (3, 1, 1))
             alpha = torch.where(chance(n, 0.7), 1.0, 0.4).view(-1, 1, 1, 1)
+            # (with something drawn on it, for some)
+            color = pick(color + (noise(n, 24, 1) - 0.5) * rand(n, 0, 1.5, (1, 1, 1)), chance(n, 0.5), color).clamp(0, 1)
             image = pick(image * (1 - shape * alpha) + color * shape * alpha, there, image)
             # (they are not always found out)
             seen = pick(seen * (1 - shape), there & chance(n, 0.7), seen)
@@ -309,7 +421,11 @@ class Crops:
             shine = blur(self.shape(n, 1.6), rand(n, 1, 6)) * rand(n, 0.1, 1.0, (1, 1, 1)) ** 1.3
             image = pick(image + (1 - image) * shine, chance(n, 0.25), image)
         shine = (noise(n, 3, 1) - rand(n, 0.3, 0.8, (1, 1, 1))).clamp(min=0) * rand(n, 1, 6, (1, 1, 1))
-        image = pick(image + (1 - image) * shine.clamp(max=1) * rand(n, 0.3, 1, (1, 1, 1)), chance(n, 0.2), image)
+        image = pick(image + (1 - image) * shine.clamp(max=1) * rand(n, 0.3, 1, (1, 1, 1)), chance(n, 0.2) | (hard & chance(n, 0.3)), image)
+        # a glare over all of it, brighter on a side
+        glare = (rand(n, 0.2, 0.7, (1, 1, 1)) + (noise(n, 2, 1) - 0.5) * rand(n, 0, 0.7, (1, 1, 1))).clamp(0, 0.8)
+        tint = 1 - rand(n, 0, 0.35, (3, 1, 1)) * rand(n, 0, 1, (1, 1, 1))
+        image = pick(image * (1 - glare) + tint * glare, hard & chance(n, 0.4), image)
         image = self.photo(image)
         return torch.cat([image * 2 - 1, self.found(seen) * 2 - 1], 1), seen.mean((1, 2, 3)), corners
 
@@ -419,11 +535,11 @@ if __name__ == "__main__":
     from cards import Cards
 
     cards = Cards(sys.argv[1])
-    crops = Crops(torch.from_numpy(np.array(cards.images[128])).to(DEVICE))
+    crops = Crops(torch.from_numpy(np.array(cards.images[128])).to(DEVICE), backs=backs(), people=people(sys.argv[1]))
     torch.manual_seed(int(sys.argv[3]) if len(sys.argv) > 3 else 0)
     which = torch.randint(len(cards.paths), (96,), device=DEVICE)
     start = time.time()
-    x, part, _ = crops.make(which)
+    x, part, _ = crops.make(which, fakes=24)
     torch.cuda.synchronize()
     print(time.time() - start)
     start = time.time()

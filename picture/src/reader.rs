@@ -5,8 +5,10 @@
 //! change for a new card.
 
 use crate::crop::{HEIGHT, Mask, SQUARE, SQUARES, WIDTH, evened};
-use crate::hash::HashIndex;
+use crate::hash::{self, HashIndex};
+use crate::matcher::SAME_LAYOUT;
 use crate::net::{Net, Values};
+use hocg_fan_sim_assets_model::CardRarity;
 use std::collections::HashMap;
 
 /// The parts of a card, and the numbers of each.
@@ -45,14 +47,28 @@ impl Codes {
 const OF_MARGIN: f32 = 0.8;
 const OF_SCORE: f32 = 0.33;
 const OF_SEEN: f32 = 0.82;
-const ALWAYS: f32 = -1.27;
+const ALWAYS: f32 = -1.6;
 const ENOUGH: f32 = 8.0;
+/// The most common print of a card is told instead of another one with the same artwork, unless it
+/// is this much less likely (in logarithms), e.g. when the logo of a promo is seen.
+const TIED: f32 = 4.0;
 
 /// An illustration it can tell.
 struct Known {
     code: Code,
     entry: usize,
     card: usize,
+    /// its most common print with the same artwork (it can be itself), and how much less likely it
+    /// can be
+    common: usize,
+    tied: f32,
+}
+
+/// The print to tell for the one that a card looks the most like, from the scores of all of them.
+fn print_of<'a>(known: &'a [Known], scores: &[f32], best: usize) -> &'a Known {
+    let of = &known[best];
+    let is_tied = scores[of.common] > scores[best] - of.tied;
+    &known[if is_tied { of.common } else { best }]
 }
 
 /// The network, and the cards it can tell.
@@ -69,7 +85,7 @@ pub(crate) struct Reader {
 pub(crate) struct Scores {
     /// by card: the score of its illustration that looks the most like it
     pub of: Vec<f32>,
-    /// this illustration, in the hash index
+    /// this illustration, or a more common print of it, in the hash index
     pub entries: Vec<u32>,
 }
 
@@ -100,7 +116,26 @@ impl Reader {
                 card += 1;
             }
             let code = codes.0.get(&e.key).copied();
-            known.extend(code.map(|code| Known { code, entry, card }));
+            known.extend(code.map(|code| Known {
+                code,
+                entry,
+                card,
+                common: known.len(),
+                // (a foil has the same image: only what it is written in can differ)
+                tied: match e.rarity {
+                    CardRarity::Special => f32::INFINITY,
+                    _ => TIED,
+                },
+            }));
+        }
+        for i in 0..known.len() {
+            let entry = |i: usize| &entries[known[i].entry];
+            let from = known.partition_point(|of| of.card < known[i].card);
+            let common = (from..known.len())
+                .take_while(|&k| known[k].card == known[i].card)
+                .filter(|&k| hash::dist(&entry(i).hash, &entry(k).hash) <= SAME_LAYOUT)
+                .min_by_key(|&k| (&entry(k).rarity, k));
+            known[i].common = common.unwrap_or(i);
         }
         Some(Self {
             net,
@@ -145,11 +180,7 @@ impl Reader {
                 }
             }
         }
-        let mut scores = Scores {
-            of: vec![f32::MIN; self.cards],
-            entries: vec![0; self.cards],
-        };
-        for known in &self.known {
+        let score = |known: &Known| {
             let mut sums = [0.0f32; 4];
             for (tables, bytes) in
                 (tables.as_chunks::<4>().0.iter()).zip(known.code.as_chunks::<4>().0)
@@ -158,10 +189,17 @@ impl Reader {
                     sums[i] += tables[i][usize::from(bytes[i])];
                 }
             }
-            let score = sums.iter().sum::<f32>();
-            if score > scores.of[known.card] {
-                scores.of[known.card] = score;
-                scores.entries[known.card] = known.entry as u32;
+            sums.iter().sum::<f32>()
+        };
+        let each: Vec<f32> = self.known.iter().map(score).collect();
+        let mut scores = Scores {
+            of: vec![f32::MIN; self.cards],
+            entries: vec![0; self.cards],
+        };
+        for (i, known) in self.known.iter().enumerate() {
+            if each[i] > scores.of[known.card] {
+                scores.of[known.card] = each[i];
+                scores.entries[known.card] = print_of(&self.known, &each, i).entry as u32;
             }
         }
         scores
@@ -197,6 +235,27 @@ mod tests {
     use super::*;
     use hocg_fan_sim_assets_model::CardsDatabase;
     use hocg_fan_sim_assets_model::recognition::RecognitionTable;
+
+    #[test]
+    fn tells_the_common_print_unless_another_one_is_clear() {
+        // a common, its foil and a promo with a logo, then a parallel with another artwork
+        let known = [(0, TIED), (0, f32::INFINITY), (0, TIED), (3, TIED)];
+        let known: Vec<_> = (known.into_iter().enumerate())
+            .map(|(entry, (common, tied))| Known {
+                code: [0; BYTES],
+                entry,
+                card: 0,
+                common,
+                tied,
+            })
+            .collect();
+        let told = |scores: [f32; 4], best| print_of(&known, &scores, best).entry;
+        assert_eq!(told([10.0, 9.0, 8.0, 0.0], 0), 0);
+        assert_eq!(told([10.0, 30.0, 8.0, 0.0], 1), 0);
+        assert_eq!(told([10.0, 9.0, 13.0, 0.0], 2), 0);
+        assert_eq!(told([10.0, 9.0, 15.0, 0.0], 2), 2);
+        assert_eq!(told([10.0, 9.0, 8.0, 10.5], 3), 3);
+    }
 
     /// Tells the cards of a file of cuts (see `see_pictures`):
     /// `READER=<weights> CODES=<codes> CUTS=<file> HOCG_CARDS_JSON=<hocg_cards.json>`

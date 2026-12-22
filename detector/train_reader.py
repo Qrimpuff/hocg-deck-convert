@@ -2,6 +2,8 @@
 
     python train_reader.py <cards folder> <out.pt> <steps> [start.pt]
 
+It goes on from where it was when it is run again (`<out.pt>.state`), and stops by itself after `HOURS`.
+
 The cards of the newest sets are kept out of it, to know how it does with cards it never saw: `ALL=1`
 trains it with them too.
 """
@@ -10,7 +12,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from cards import Cards
-from crops import DEVICE, Crops, chance, pick
+from crops import DEVICE, Crops, backs, chance, people, pick
 from reader import HEIGHT, WIDTH, Reader
 
 BATCH = 256
@@ -23,6 +25,8 @@ LOOK_FOR = 250
 NEW = ("hBP10", "hSD20", "hSD21")
 # how many times more often the cheers are seen, and the ones without an artwork of their own
 CHEERS, BASIC_CHEERS = 2.0, 8.0
+# how many of a batch are not cards: parts of the pictures and cloth, and what can be taken for a card
+PARTS_OF, FAKES = 12, 20
 # how much of a card is seen, to tell how it does with each
 PARTS = (0.03, 0.12, 0.3, 0.6, 2)
 
@@ -120,7 +124,7 @@ def main():
     cards = Cards(folder)
     known = Known(cards)
     basic = known.basic_cheers()
-    crops = Crops(torch.from_numpy(np.array(cards.images[128])).to(DEVICE), cheers=basic)
+    crops = Crops(torch.from_numpy(np.array(cards.images[128])).to(DEVICE), cheers=basic, backs=backs(), people=people(folder))
     total = len(cards.paths)
     seen = torch.arange(total, device=DEVICE)
     new = seen[known.is_new]
@@ -141,21 +145,32 @@ def main():
     scaler = torch.amp.GradScaler()
     allowed = torch.zeros(total, dtype=torch.bool, device=DEVICE)
     allowed[old] = True
+    parts = dict(model=model, best=best, optimizer=optimizer, schedule=schedule, scaler=scaler)
+    first, state = 1, out + ".state"
+    if os.path.exists(state):
+        saved = torch.load(state)
+        for name, part in parts.items():
+            part.load_state_dict(saved[name])
+        first = saved["step"] + 1
+        torch.manual_seed(first)
+        print("from step", first, flush=True)
+    hours = float(os.environ.get("HOURS", "1000"))
     near = closest(best.module, crops, known, allowed)
     start, sums = time.time(), 0
     # (the cheers are in all the decks, and are made of metal)
     often = torch.tensor([CHEERS if n.startswith("hY") else 1.0 for n in known.names], device=DEVICE)
     often[basic] = BASIC_CHEERS
-    for step in range(1, steps + 1):
+    for step in range(first, steps + 1):
         which = old[torch.multinomial(often[old], BATCH, replacement=True)]
-        x, part, corners = crops.make(which)
+        x, part, corners = crops.make(which, FAKES)
         # some are not of a card: a part of one, much larger (like a playmat)
-        others = BATCH // 16
+        others = PARTS_OF
         top, left = np.random.randint(0, HEIGHT // 2), np.random.randint(0, WIDTH // 2)
         tall = np.random.randint(HEIGHT // 4, HEIGHT // 2)
-        zoomed = F.interpolate(x[:others, :3, top : top + tall, left : left + tall * 8 // 11], (HEIGHT, WIDTH), mode="bilinear")
+        zoomed = F.interpolate(x[FAKES : FAKES + others, :3, top : top + tall, left : left + tall * 8 // 11], (HEIGHT, WIDTH), mode="bilinear")
         zoomed[: others // 2] = crops.texture(others // 2)
-        x = torch.cat([torch.cat([zoomed, x[-others:, 3:]], 1), x[others:]])
+        x = torch.cat([x[:FAKES], torch.cat([zoomed, x[-others:, 3:]], 1), x[FAKES + others :]])
+        others += FAKES
         # some are upside down: they are read again the other way up, not like this
         turned = chance(BATCH, 0.1)
         turned[:others] = False
@@ -200,6 +215,15 @@ def main():
             print("  known:", test(best.module, crops, known, old), flush=True)
             print("  new:  ", test(best.module, crops, known, new), flush=True)
             torch.save({"model": best.module.state_dict(), "shape": model.shape}, out)
+            if step % 6000 == 0:
+                torch.save({"model": best.module.state_dict(), "shape": model.shape}, out.replace(".pt", f"_{step}.pt"))
+        stop = time.time() - start > hours * 3600
+        if stop or step % 1000 == 0:
+            torch.save({name: part.state_dict() for name, part in parts.items()} | {"step": step}, state + "_")
+            os.replace(state + "_", state)
+        if stop:
+            print("stopped at step", step, flush=True)
+            return
 
 
 if __name__ == "__main__":

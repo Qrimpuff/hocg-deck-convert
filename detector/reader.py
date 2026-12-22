@@ -46,7 +46,7 @@ def evened(x):
 
 
 class Reader(nn.Module):
-    def __init__(self, c=(32, 64, 128, 256), n=(2, 4, 6), kernels=(3, 5, 5), dims=DIMS):
+    def __init__(self, c=(32, 64, 144, 320), n=(3, 6, 8), kernels=(3, 5, 5), dims=DIMS):
         super().__init__()
         self.shape = dict(c=c, n=n, kernels=kernels, dims=dims)
         self.stem = nn.Sequential(*conv(4, c[0], 3, 2), nn.ReLU())
