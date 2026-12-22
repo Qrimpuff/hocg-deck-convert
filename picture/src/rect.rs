@@ -48,6 +48,17 @@ impl Rect {
         }
     }
 
+    /// A part of it: left, top, width, height, from 0 to 1 (about, when it is turned).
+    pub fn part(&self, [x, y, w, h]: [f32; 4]) -> Rect {
+        Rect {
+            x: self.x + self.w * x,
+            y: self.y + self.h * y,
+            w: self.w * w,
+            h: self.h * h,
+            a: self.a,
+        }
+    }
+
     fn area(&self) -> f32 {
         self.w * self.h
     }
@@ -66,6 +77,11 @@ impl Rect {
     /// Fraction of the smaller rectangle covered by the other.
     pub fn overlap(&self, o: &Rect) -> f32 {
         self.intersection(o) / self.area().min(o.area())
+    }
+
+    /// Fraction of this rectangle covered by the other.
+    pub fn covered_by(&self, o: &Rect) -> f32 {
+        self.intersection(o) / self.area()
     }
 
     /// The same for rectangles turned very differently (about).

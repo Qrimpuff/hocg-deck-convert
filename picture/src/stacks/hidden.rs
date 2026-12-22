@@ -174,11 +174,13 @@ pub(super) fn hidden(
 
 /// How much of the strip after a card is compared with the table past its ends, and how much
 /// alike they are when the strip is the table: their light, and how much more contrast it has.
-/// (without its lightest part: the side of another card can be in it)
+/// (without its lightest and darkest parts: the side of another card can be in it, and the shadow
+/// of this one)
 pub(super) const TABLE_STRIP: i32 = 14;
 const TABLE_LIGHT: f32 = 10.0;
 const TABLE_CONTRAST: (f32, f32) = (1.5, 6.0);
 const LIGHTEST: f32 = 0.2;
+const DARKEST: f32 = 0.15;
 
 /// Whether the strip after `edge` looks like the table past both ends of the card, where nothing
 /// is: there is no card there.
@@ -197,7 +199,8 @@ pub(super) fn is_table(view: &View, edge: &[i32; BLOCKS], width: i32) -> bool {
             return None;
         }
         lights.sort_by(f32::total_cmp);
-        lights.truncate(((1.0 - LIGHTEST) * lights.len() as f32).ceil() as usize);
+        let part = |of: f32| (of * lights.len() as f32) as usize;
+        let lights = &lights[part(DARKEST)..lights.len() - part(LIGHTEST)];
         let n = lights.len() as f32;
         let mean = lights.iter().sum::<f32>() / n;
         let spread = lights.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / n;

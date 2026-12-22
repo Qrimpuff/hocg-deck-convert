@@ -883,7 +883,15 @@ fn counters(reader: &Reader, img: &RgbImage, cards: &[Rect], labels: &mut [Optio
 /// cards that can be added). The copies of a card have the same `id`.
 pub fn amounts(img: &RgbImage, cards: &[Rect], ids: &[usize]) -> Vec<Option<u32>> {
     let reader = Reader::new();
-    if let Some(labels) = styled(&reader, img, cards, ids) {
+    if let Some(mut labels) = styled(&reader, img, cards, ids) {
+        // (the cheers can have another size, with their label at another place: nothing else next
+        // to a card looks like a number of two digits)
+        if labels.contains(&None) {
+            let others = amounts_with(&reader, img, cards, false);
+            for (label, other) in labels.iter_mut().zip(others) {
+                *label = label.or(other.filter(|n| *n >= 10));
+            }
+        }
         return labels;
     }
     let light = amounts_with(&reader, img, cards, false);

@@ -1180,8 +1180,13 @@ mod tests {
         };
         // a card alone, and one with a copy under it at its left
         let cards = [card((300, 100), 0), card((600, 100), 1)];
-        let picture = table(&[(300, 100, 0), (575, 100, 2), (600, 100, 1)]);
+        let mut picture = table(&[(300, 100, 0), (575, 100, 2), (600, 100, 1)]);
         assert!(is_table(&picture, &cards, 0));
         assert!(!is_table(&picture, &cards, 1));
+        // (the shadow of the card is on the table)
+        for (x, y) in (100..100 + H as u32).flat_map(|y| (296..300).map(move |x| (x, y))) {
+            picture.put_pixel(x, y, Rgb([15; 3]));
+        }
+        assert!(is_table(&picture, &cards, 0));
     }
 }

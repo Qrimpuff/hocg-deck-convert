@@ -90,6 +90,12 @@ const MIN_WIDTH: f32 = 40.0;
 /// How much what can be seen of an uncertain copy at the end of a stack must look like the same
 /// part of the card on top (from -1 to 1): the table between two stacks looks like any card.
 const LIKE_TOP: f32 = 0.4;
+/// The same for a copy next to a card that can be seen whole, to be sure that it is one.
+const LIKE_WHOLE: f32 = 0.85;
+/// How far a card of a row can be from the same one found before.
+const SAME_PLACE: f32 = 0.1;
+/// The most copies of a card that are followed.
+const MOST_COPIES: usize = 19;
 
 /// Where a card looks like some artwork.
 #[derive(Debug, Clone, Copy)]
@@ -849,23 +855,27 @@ impl Shingles {
         if let Some(next) = self.next_in_row(&row) {
             row.extend(self.rows.remove(next));
         }
+        drop_hidden(&mut row, found);
         let shingled = overlapping(&view, &row);
         if !shingled && self.rows.is_empty() {
             return false;
         }
         drop_far(&mut row);
         settle(&view, &mut row, &below);
+        drop_hidden(&mut row, found);
         drop_unlike(&view, &mut row, &below);
         drop_lone_cheers(&mut row, |cell| is_cheer(matcher, cell));
-        while row.last().is_some_and(|c| !c.sure) {
-            row.pop();
-        }
         // (around cards that are just close to each other, not much is recovered)
-        let (sure, unknown): (Vec<_>, Vec<_>) = row.iter().partition(|c| c.sure);
+        let end = row.iter().rposition(|c| c.sure).map_or(0, |last| last + 1);
+        let (sure, unknown): (Vec<_>, Vec<_>) = row[..end].iter().partition(|c| c.sure);
         let new = sure.iter().filter(|c| !c.found).count();
         let is_first = self.rows.is_empty();
         if sure.len() < MIN_DIFFERENT || is_first && new < unknown.len().max(1) {
             return false;
+        }
+        follow_whole(integral, matcher, &mut row, found);
+        while row.last().is_some_and(|c| !c.sure) {
+            row.pop();
         }
         for cell in row.iter_mut().filter(|c| c.sure && !c.found) {
             // (the colors of the cheers)
@@ -1148,6 +1158,11 @@ impl Shingles {
                 }
             }
             for Stack { cells, is_whole } in stacks(&row, self.cw) {
+                // (it is fanned the other way, when a card under the first one can be seen whole)
+                let is_seen_whole = |i: usize| on[i].is_some_and(|on| found[on].is_whole());
+                if cells.clone().skip(1).any(is_seen_whole) {
+                    continue;
+                }
                 let (top, copies) = (cells.start, cells.len() as u32 - 1);
                 let is_whole = is_whole
                     || row.get(cells.end).is_some_and(|next| {
@@ -1175,7 +1190,8 @@ impl Shingles {
                     (f.under, f.shingled) = (i > top, i > top || is_whole);
                     if i == top {
                         f.copies = copies;
-                        f.beside = i.checked_sub(1).and_then(|i| beside(&f.rect, &row[i]));
+                        f.beside = (i.checked_sub(1).filter(|_| !f.is_whole()))
+                            .and_then(|i| beside(&f.rect, &row[i]));
                     }
                 }
             }
@@ -1501,6 +1517,103 @@ fn drop_unlike(view: &View, row: &mut [Cell], below: &[Rect]) {
             for cell in &mut row[at] {
                 (cell.sure, cell.alone) = (false, false);
             }
+        }
+    }
+}
+
+/// Follows the copies fanned out from under the cards that can be seen whole: what can be seen of
+/// each one looks the same as that part of the card, which tells more than its artwork (e.g. a side
+/// without a drawing).
+fn follow_whole(integral: &Integral, matcher: &Matcher, row: &mut Vec<Cell>, found: &[Found]) {
+    let mut i = 0;
+    while i + 1 < row.len() {
+        let top = i;
+        i += 1;
+        let r = &row[top].rect;
+        let whole = (found.iter())
+            .filter(|f| center_dist(&f.rect, r) < SAME_PLACE * r.w)
+            .find(|f| f.is_whole());
+        let Some(whole) = whole.filter(|_| row[top].sure) else {
+            continue;
+        };
+        let look = Look {
+            card: (matcher.artworks()).card(&matcher.index.entries[whole.entry].card_number),
+            entry: whole.entry,
+            ..row[top].looks[0]
+        };
+        let whole = whole.rect;
+        // where a copy looks the most like it, about at this place
+        let copy = |x: f32, over: &Rect| {
+            let like = |shift: f32| {
+                let r = Rect {
+                    x: x + shift * whole.w,
+                    ..whole
+                };
+                Some((strip_likeness(integral, &whole, &r, over)?, r))
+            };
+            let tries = [-0.03, -0.015, 0.0, 0.015, 0.03].into_iter();
+            let best = (tries.filter_map(like)).max_by(|a, b| a.0.total_cmp(&b.0));
+            best.filter(|best| best.0 >= LIKE_WHOLE).map(|(_, r)| r)
+        };
+        let next = &row[top + 1];
+        let Some(first) = copy(next.rect.x, &row[top].hides).filter(|_| !next.found) else {
+            continue;
+        };
+        // (up to the next card found)
+        let step = first.x - whole.x;
+        let end = row[top + 1..].iter().find(|c| c.found);
+        let is_before_end =
+            |r: &Rect| end.is_none_or(|end| (end.rect.x - r.x) * step.signum() > 0.5 * step.abs());
+        let mut copies = vec![first];
+        while copies.len() < MOST_COPIES
+            && let last = copies[copies.len() - 1]
+            && let Some(next) = copy(last.x + step, &last)
+            && is_before_end(&next)
+        {
+            copies.push(next);
+        }
+        let last = copies[copies.len() - 1];
+        let replaced = (row[top + 1..].iter())
+            .take_while(|c| !c.found && (c.rect.x - last.x) * step.signum() < 0.5 * step.abs())
+            .count();
+        let count = copies.len();
+        // (the ones recognized before are kept)
+        let known: Vec<Cell> = (row.drain(top + 1..top + 1 + replaced))
+            .filter(|c| c.sure && c.looks[0].card == look.card)
+            .collect();
+        let copies = copies.into_iter().map(|rect| {
+            let is_there = |c: &&Cell| (c.rect.x - rect.x).abs() < 0.5 * step.abs();
+            known.iter().find(is_there).cloned().unwrap_or(Cell {
+                rect,
+                hides: rect,
+                looks: vec![Look { rect, ..look }],
+                found: false,
+                sure: true,
+                alone: false,
+                all: true,
+                like: true,
+                placed: true,
+                uncertain: false,
+            })
+        });
+        row.splice(top + 1..top + 1, copies.collect::<Vec<_>>());
+        i += count;
+    }
+}
+
+/// Drops the cards that would be seen where there is another one that nothing is over (the ones of
+/// the rows below are not looked at there).
+fn drop_hidden(row: &mut [Cell], found: &[Found]) {
+    for i in 0..row.len() {
+        let r = &row[i].rect;
+        let beside = i.checked_sub(1).and_then(|over| beside(r, &row[over]));
+        let seen = beside.unwrap_or(*r).part([0.0, WINDOW[1], 1.0, WINDOW[3]]);
+        let is_hidden = found.iter().any(|f| {
+            let is_below = f.rect.y > r.y + 0.2 * r.h;
+            !is_below && center_dist(&f.rect, r) >= 0.25 * r.w && f.hides(&seen)
+        });
+        if is_hidden && !row[i].found {
+            (row[i].sure, row[i].alone) = (false, false);
         }
     }
 }
@@ -1866,6 +1979,75 @@ mod tests {
             &noise[..3],
         );
         assert!(other[1][1] > 0.99, "{other:?}");
+    }
+
+    /// A cell with a card at its place.
+    fn cell(x: i32, art: usize, sure: bool) -> Cell {
+        let rect = rect(x, 50);
+        let look = Look {
+            entry: art,
+            card: art,
+            rect,
+            certainty: 9.0,
+            score: 9.0,
+            cells: 20,
+        };
+        Cell {
+            rect,
+            hides: in_sleeve(&rect),
+            looks: vec![look],
+            found: false,
+            sure,
+            alone: sure,
+            all: true,
+            like: true,
+            placed: true,
+            uncertain: false,
+        }
+    }
+
+    #[test]
+    fn the_copies_of_a_card_seen_whole_are_followed() {
+        // 3 copies under a card at its left, then another card
+        let cards = [
+            (40, 50, 7),
+            (190, 50, 1),
+            (220, 50, 1),
+            (250, 50, 1),
+            (280, 50, 1),
+        ];
+        let integral = Integral::new(&picture(500, 300, &cards));
+        let matcher = matcher(10);
+        let mut top = cell(280, 1, true);
+        top.found = true;
+        // (the first copy looks like another card, and the last one was not seen)
+        let row = vec![
+            top,
+            cell(250, 4, true),
+            cell(222, 1, true),
+            cell(40, 7, true),
+        ];
+        let follow = |found: &[Found]| {
+            let mut row = row.clone();
+            follow_whole(&integral, &matcher, &mut row, found);
+            let cards = row.iter().map(|c| (c.rect.x as i32, c.looks[0].entry));
+            cards.collect::<Vec<_>>()
+        };
+        // (the ones recognized before are kept)
+        let copies = [(280, 1), (250, 1), (222, 1), (190, 1), (40, 7)];
+        assert_eq!(follow(&[found(cards[4])]), copies);
+        // (only from a card that nothing is over)
+        let mut covered = found(cards[4]);
+        covered.uncertain = true;
+        assert_eq!(follow(&[covered]).len(), row.len());
+    }
+
+    #[test]
+    fn nothing_is_seen_over_a_card_seen_whole() {
+        let mut row = vec![cell(100, 1, true), cell(150, 2, true), cell(400, 3, true)];
+        drop_hidden(&mut row, &[found((100, 50, 1)), found((230, 50, 5))]);
+        // (the first one is the card itself, and the last one is apart)
+        assert_eq!([0, 1, 2].map(|i: usize| row[i].sure), [true, false, true]);
     }
 
     #[test]

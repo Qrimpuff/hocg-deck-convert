@@ -240,8 +240,9 @@ const FANNED_HEIGHT: f32 = 0.1;
 
 /// Marks as under the cards next to them the uncertain cards that are parts of the copies fanned
 /// out from under one (a few of their sides can look like a card): the same card about over a
-/// sure one, in its row. (they are counted with it)
-fn mark_fanned(found: &mut [Found]) {
+/// sure one, in its row, or another printing of one that can be seen whole. (they are counted with
+/// it)
+fn mark_fanned(found: &mut [Found], is_same: impl Fn(usize, usize) -> bool) {
     let center = |r: &Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
     let mut fanned = vec![false; found.len()];
     loop {
@@ -257,7 +258,7 @@ fn mark_fanned(found: &mut [Found]) {
                     let o = &found[j];
                     let (ox, oy) = center(&o.rect);
                     let step = (fx - ox).abs() / o.rect.w;
-                    o.entry == f.entry
+                    (o.entry == f.entry || o.is_whole() && is_same(o.entry, f.entry))
                         && !o.under
                         && (!o.uncertain || fanned[j])
                         && (o.rect.a - f.rect.a).abs() < 5.0
@@ -791,7 +792,7 @@ impl Search {
                     }
                     // (the fans of a deck list are copies of the card found at their start)
                     if self.in_columns {
-                        self.finish_found();
+                        self.finish_found(m);
                     } else if !self.looked_alone && self.found.iter().all(|f| f.uncertain) {
                         self.enter_alone(m);
                         return false;
@@ -805,9 +806,11 @@ impl Search {
                 let max_scale = if self.in_columns { 1.65 } else { 1.0 / 0.75 };
                 let conflicts = |f: &Found| {
                     let cn = &m.index.entries[f.entry].card_number;
+                    let artwork = f.rect.part(hocg_fan_sim_assets_model::art_hash::WINDOW);
                     // (an artwork across cards found, mostly on them, is parts of them)
                     let (on, cards) = on_cards(&self.found, &f.rect);
                     (cards >= 2 && on > STRADDLE)
+                        || self.found.iter().any(|o| o.hides(&artwork))
                         || self.found.iter().any(|o| {
                             let overlap = o.rect.overlap(&f.rect);
                             if self.in_columns || &m.index.entries[o.entry].card_number == cn {
@@ -905,7 +908,7 @@ impl Search {
                     matcher: m,
                 };
                 if foils.step(&view, &mut self.found) {
-                    self.finish_found();
+                    self.finish_found(m);
                     return true;
                 }
             }
@@ -951,7 +954,7 @@ impl Search {
         self.stage = Stage::Askew(Box::new(Askew::new(m, sizes)));
     }
 
-    fn finish_found(&mut self) {
+    fn finish_found(&mut self, m: &Matcher) {
         let outlines = std::mem::take(&mut self.outlines);
         // (nothing is wrong with a screenshot, but a photo can be of cards in columns)
         let is_photo = self.edges.flatness() < SCREENSHOT_FLATNESS;
@@ -959,7 +962,8 @@ impl Search {
             self.unread = unread(&self.img, &outlines, &self.found);
         }
         if is_photo && !self.in_columns {
-            mark_fanned(&mut self.found);
+            let card = |entry: usize| &m.index.entries[entry].card_number;
+            mark_fanned(&mut self.found, |a, b| card(a) == card(b));
         }
         // (the copies under a card are counted with it)
         self.found.retain(|f| !f.under);
@@ -1104,14 +1108,23 @@ mod tests {
             doubtful(335.0, 1),
             doubtful(600.0, 0),
         ];
-        mark_fanned(&mut row);
+        mark_fanned(&mut row, |a, b| a == b);
         let under: Vec<bool> = row.iter().map(|f| f.under).collect();
         assert_eq!(under, [false, true, true, false, false]);
 
         // (an uncertain card is not a part of the copies under another uncertain one)
         let mut alone = vec![doubtful(0.0, 0), doubtful(105.0, 0)];
-        mark_fanned(&mut alone);
+        mark_fanned(&mut alone, |a, b| a == b);
         assert!(alone.iter().all(|f| !f.under));
+
+        // (another printing is one of them, only under a card that nothing is over)
+        for (dist, is_under) in [(50, true), (200, false)] {
+            let mut top = found(0.0, 0.0, 100.0);
+            top.dist = dist;
+            let mut row = vec![top, doubtful(105.0, 1)];
+            mark_fanned(&mut row, |_, _| true);
+            assert_eq!(row[1].under, is_under);
+        }
     }
 
     #[test]

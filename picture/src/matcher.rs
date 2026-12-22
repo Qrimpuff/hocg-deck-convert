@@ -107,6 +107,23 @@ pub struct Found {
     pub(crate) beside: Option<Rect>,
 }
 
+/// A card this close to its illustration can be seen whole: nothing is over it.
+const WHOLE: u32 = 90;
+/// How much of what can be seen of another card can be on it.
+const ON_WHOLE: f32 = 0.4;
+
+impl Found {
+    /// Whether nothing is over it.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.dist <= WHOLE && !self.uncertain && self.covered.is_none()
+    }
+
+    /// Whether what would be seen of another card is on this one, that nothing is over.
+    pub(crate) fn hides(&self, seen: &Rect) -> bool {
+        self.is_whole() && seen.covered_by(&self.rect) > ON_WHOLE
+    }
+}
+
 /// Finds the cards of a picture.
 pub struct Matcher {
     pub index: HashIndex,
