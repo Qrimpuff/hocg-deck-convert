@@ -129,6 +129,8 @@ pub struct Search {
     looked_alone: bool,
     /// cards turned any way were looked for in the picture before, turned sideways
     looked_askew: bool,
+    /// the cards were found by the networks
+    is_seen: bool,
     stage: Stage,
     found: Vec<Found>,
     /// the outlines of what could be a card
@@ -326,6 +328,7 @@ impl Search {
             alone: false,
             looked_alone: false,
             looked_askew: false,
+            is_seen: false,
             stage,
             found: vec![],
             outlines: vec![],
@@ -340,6 +343,26 @@ impl Search {
 
     pub fn image(&self) -> &RgbImage {
         &self.img
+    }
+
+    /// Whether the picture has the noise of a camera.
+    pub(crate) fn is_noisy(&self) -> bool {
+        self.edges.flatness() < SCREENSHOT_FLATNESS
+    }
+
+    /// With the cards of a photo found another way, and where the ones not recognized are: the
+    /// search is done.
+    pub(crate) fn with_found(
+        mut self,
+        m: &Matcher,
+        found: Vec<Found>,
+        unread: Vec<Outline>,
+    ) -> Self {
+        self.found = found;
+        self.outlines = unread;
+        self.is_seen = true;
+        self.finish_found(m);
+        self
     }
 
     /// The cards are on a table, not in a deck list.
@@ -961,7 +984,7 @@ impl Search {
         if is_photo {
             self.unread = unread(&self.img, &outlines, &self.found);
         }
-        if is_photo && !self.in_columns {
+        if is_photo && !self.in_columns && !self.is_seen {
             let card = |entry: usize| &m.index.entries[entry].card_number;
             mark_fanned(&mut self.found, |a, b| card(a) == card(b));
         }

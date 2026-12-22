@@ -39,6 +39,9 @@ struct DroppedPicture {
 /// service worker, which then has its own copy).
 const RECOGNITION_TIMEOUT: u32 = 7000;
 
+/// The same for the networks, which are larger.
+const NETWORKS_TIMEOUT: u32 = 15000;
+
 static PENDING_PICTURE: GlobalSignal<Option<DroppedPicture>> = Signal::global(|| None);
 static CACHED_LIBRARY: GlobalSignal<Option<CachedLibrary>> = Signal::global(|| None);
 static PICTURE_IMPORT_MODE: GlobalSignal<ImportMode> = Signal::global(|| ImportMode::Replace);
@@ -86,11 +89,14 @@ async fn load_library(db: Signal<CardsDatabase>) -> Library {
     if let Some(cached) = cached {
         return cached.library;
     }
-    let recognition = load_recognition().await.unwrap_or_default();
+    let (recognition, networks) = futures::join!(load_recognition(), load_networks());
     // (the database can be a newer one now)
     let db = db.peek();
-    let library = Library::with_recognition(&db, &recognition);
-    if library.has_recognition() {
+    let mut library = Library::with_recognition(&db, &recognition.unwrap_or_default());
+    if let Some((networks, codes)) = networks {
+        library = library.with_networks(&networks, &codes);
+    }
+    if library.has_recognition() && library.has_networks() {
         *CACHED_LIBRARY.write() = Some(CachedLibrary {
             db: db_fingerprint(&db),
             library: library.clone(),
@@ -109,6 +115,23 @@ async fn load_recognition() -> Option<RecognitionTable> {
     let timeout = TimeoutFuture::new(RECOGNITION_TIMEOUT);
     match select(Box::pin(load), timeout).await {
         Either::Left((table, _)) => table,
+        Either::Right(_) => None,
+    }
+}
+
+/// The networks that find the cards of photos, and the codes of the cards, `None` if they can't be
+/// loaded soon: the photos are read without them.
+async fn load_networks() -> Option<(Vec<u8>, Vec<u8>)> {
+    let origin = web_sys::window()?.location().origin().ok()?;
+    let load = async |name: &str| {
+        let url = format!("{origin}/hocg-deck-convert/assets/{name}");
+        let response = reqwest::get(url).await.ok()?.error_for_status().ok()?;
+        Some(response.bytes().await.ok()?.to_vec())
+    };
+    let load = futures::future::join(load("networks.bin"), load("codes.bin"));
+    let timeout = TimeoutFuture::new(NETWORKS_TIMEOUT);
+    match select(Box::pin(load), timeout).await {
+        Either::Left(((networks, codes), _)) => Some((networks?, codes?)),
         Either::Right(_) => None,
     }
 }
@@ -1602,8 +1625,13 @@ mod tests {
         .unwrap();
         let recognition = std::fs::read(std::env::var("HOCG_RECOGNITION").unwrap()).unwrap();
         let recognition = RecognitionTable::parse(&recognition).unwrap();
-        let library = Library::with_recognition(&db, &recognition);
+        let mut library = Library::with_recognition(&db, &recognition);
         let dir = std::path::PathBuf::from(std::env::var("PICTURES_DIR").unwrap());
+        // (the networks for photos)
+        let read = |name: &str| Some(std::fs::read(std::env::var(name).ok()?).unwrap());
+        if let (Some(networks), Some(codes)) = (read("NETWORKS"), read("CODES")) {
+            library = library.with_networks(&networks, &codes);
+        }
         let expected: std::collections::HashMap<String, u32> =
             std::fs::read_to_string(dir.join("expected.txt"))
                 .unwrap_or_default()

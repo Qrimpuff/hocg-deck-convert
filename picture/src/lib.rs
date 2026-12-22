@@ -11,7 +11,9 @@
 mod around;
 mod art;
 mod askew;
+mod counter;
 mod covered;
+mod crop;
 mod edges;
 mod field;
 mod foil;
@@ -20,12 +22,18 @@ mod hash;
 mod integral;
 mod keystone;
 mod labels;
+mod locate;
 mod matcher;
+mod net;
 mod outlines;
 mod partial;
+mod photo;
+mod placer;
+mod plane;
 mod problems;
 mod progress;
 mod quad;
+mod reader;
 mod rect;
 mod search;
 mod segments;
@@ -41,8 +49,10 @@ use hocg_fan_sim_assets_model::recognition::RecognitionTable;
 pub use image::RgbImage;
 use image::{GrayImage, imageops};
 use matcher::{Found, Matcher};
+use photo::Networks;
 pub use problems::Problem;
 use progress::{Progress, Work};
+use quad::Quad;
 use rect::Rect;
 use search::Search;
 pub use shrink::Shrink;
@@ -96,6 +106,7 @@ struct MissedCard {
 #[derive(Clone)]
 pub struct Library {
     matcher: Arc<Matcher>,
+    nets: Option<Arc<Networks>>,
 }
 
 impl Library {
@@ -104,6 +115,7 @@ impl Library {
     pub fn with_recognition(db: &CardsDatabase, recognition: &RecognitionTable) -> Self {
         Self {
             matcher: Arc::new(Matcher::new(hash::HashIndex::new(db, recognition))),
+            nets: None,
         }
     }
 
@@ -112,10 +124,24 @@ impl Library {
     pub fn has_recognition(&self) -> bool {
         !self.matcher.index.arts.is_empty()
     }
+
+    /// With the networks that find the cards of photos, tell which ones they are from the codes of
+    /// the cards, and count their copies (made by `detector/`), if they are ones.
+    pub fn with_networks(mut self, networks: &[u8], codes: &[u8]) -> Self {
+        self.nets = Networks::parse(networks, codes, &self.matcher.index).map(Arc::new);
+        self
+    }
+
+    /// Whether it has the networks.
+    pub fn has_networks(&self) -> bool {
+        self.nets.is_some()
+    }
 }
 
 /// What is done before the search of the cards.
 enum Prepared {
+    /// the picture can be a photo that the networks read
+    AsTaken,
     Nothing,
     /// the tilt of the picture is measured, if it is tilted (with near-upright edges kept for
     /// keystone if the picture wasn't tilted)
@@ -157,6 +183,10 @@ const SCREENSHOT_DIST: u32 = 80;
 /// [`Work`]).
 const STACKS_WORK: f32 = 2.4;
 const SEARCH_WORK: f32 = 2.5;
+
+/// What the networks do is a part of the work of its own, with this much left after it.
+const PHOTO_PART: u32 = u32::MAX - 1;
+const AFTER_PHOTO: f32 = 0.05;
 
 /// Whether the cards found might have copies stacked under them (unlabelled and not a full
 /// copy-by-copy grid).
@@ -270,6 +300,11 @@ struct Searched {
 /// ```
 pub struct Reading {
     matcher: Arc<Matcher>,
+    nets: Option<Arc<Networks>>,
+    /// the network looks at the photo, before any search
+    photo: Option<Box<photo::Photo>>,
+    /// it found the cards
+    is_seen: bool,
     /// the size of the picture
     size: (u32, u32),
     /// how light the picture is, to tell what is wrong with it
@@ -319,12 +354,15 @@ impl Reading {
     pub fn with_library(picture: RgbImage, library: Library) -> Self {
         Self {
             matcher: library.matcher,
+            nets: library.nets,
+            photo: None,
+            is_seen: false,
             size: picture.dimensions(),
             light: imageops::grayscale(&picture),
             pre_turn: Turn::Upright,
             pre_size: picture.dimensions(),
             picture,
-            prepared: Prepared::Nothing,
+            prepared: Prepared::AsTaken,
             straightened: None,
             keystone: None,
             view: 0,
@@ -350,8 +388,24 @@ impl Reading {
 
     /// Does a step of the reading. Returns `true` when it is done.
     pub fn step(&mut self) -> bool {
+        if let (Some(photo), Some(nets)) = (&mut self.photo, &self.nets) {
+            if photo.step(nets) {
+                self.see();
+            }
+            return false;
+        }
         if !matches!(self.prepared, Prepared::Search) {
             match std::mem::replace(&mut self.prepared, Prepared::Search) {
+                Prepared::AsTaken => {
+                    if self.nets.is_some() {
+                        self.search = Search::new(self.picture.clone());
+                        if self.search.is_noisy() {
+                            let photo = photo::Photo::new(&self.picture, photo::LONGEST);
+                            self.photo = Some(Box::new(photo));
+                        }
+                    }
+                    self.prepared = Prepared::Nothing;
+                }
                 Prepared::Nothing => {
                     let (w, h) = self.picture.dimensions();
                     let mut samples = keystone::Samples::new(w, h);
@@ -398,7 +452,11 @@ impl Reading {
                     self.prepared = Prepared::Above;
                 }
                 Prepared::Above => {
-                    self.search = Search::new(self.picture.clone());
+                    // (it is already there if it is searched as it was taken)
+                    let is_same = self.straightened.is_none() && self.above.is_none();
+                    if self.nets.is_none() || !is_same {
+                        self.search = Search::new(self.picture.clone());
+                    }
                     self.prepared = Prepared::Search;
                 }
                 Prepared::Search => unreachable!(),
@@ -425,8 +483,8 @@ impl Reading {
         let search = std::mem::replace(&mut self.search, Search::new(RgbImage::new(0, 0)));
         let searched = self.chosen.take().expect("checked is_some");
         let found = search.found();
-        let is_read =
-            found.len() >= SIDEWAYS_CARDS || searched.turn == Turn::Upright && !found.is_empty();
+        let is_read = found.len() >= SIDEWAYS_CARDS
+            || (searched.turn == Turn::Upright || self.is_seen) && !found.is_empty();
         if !is_read && let Some(mut next) = self.empty.pop() {
             next.search.without_askew();
             self.choose(next);
@@ -451,8 +509,13 @@ impl Reading {
                     })
                     .collect(),
             );
+            if self.is_seen {
+                for (card, entry) in cards.iter_mut().zip(&entries) {
+                    card.stacked = 1 + entry.copies;
+                }
+            }
             let stack_input: Option<StackInput> =
-                may_have_stacks(&cards).then(|| (search.into_image(), entries));
+                (!self.is_seen && may_have_stacks(&cards)).then(|| (search.into_image(), entries));
             for card in &mut cards {
                 place_in_picture(
                     (&mut card.rect, &mut card.angle),
@@ -501,6 +564,56 @@ impl Reading {
             self.finish();
         }
         self.done
+    }
+
+    /// Keeps the cards that the network found in the photo, if any: there is no need to search it.
+    fn see(&mut self) {
+        let Some(photo) = self.photo.take() else {
+            return;
+        };
+        let mut found = photo.found();
+        if found.is_empty() {
+            return;
+        }
+        let mut unread = photo.unread();
+        // (the picture is turned the way most of its cards are read)
+        let turned = |f: &Found, from: f32| {
+            ((f.rect.a - from + 540.0).rem_euclid(360.0) - 180.0).abs() < 45.0
+        };
+        let count = |from: f32| found.iter().filter(|f| turned(f, from)).count();
+        let (upright, right, left) = (count(0.0) + count(180.0), count(-90.0), count(90.0));
+        self.turn = match right.max(left) {
+            most if most <= upright => Turn::Upright,
+            most if most == right => Turn::Right,
+            _ => Turn::Left,
+        };
+        let picture = std::mem::take(&mut self.picture);
+        let size = picture.dimensions();
+        if self.turn != Turn::Upright {
+            for f in &mut found {
+                f.rect = turn_rect(&f.rect, self.turn, size);
+                f.covered = f.covered.map(|r| turn_rect(&r, self.turn, size));
+            }
+            for outline in &mut unread {
+                outline.quad = Quad::of_rect(&turn_rect(&outline.quad.rect(), self.turn, size));
+            }
+            self.search = Search::new(match self.turn {
+                Turn::Right => imageops::rotate90(&picture),
+                _ => imageops::rotate270(&picture),
+            });
+        }
+        let search = std::mem::replace(&mut self.search, Search::new(RgbImage::new(0, 0)));
+        self.search = search.with_found(&self.matcher, found, unread);
+        self.prepared = Prepared::Search;
+        self.is_seen = true;
+        self.chosen = Some(Searched {
+            turn: self.turn,
+            size,
+            above: None,
+            pre_turn: Turn::Upright,
+            pre_size: size,
+            as_taken: false,
+        });
     }
 
     /// Keeps the best of the searches of the cards that can be seen well, then searches the
@@ -709,8 +822,16 @@ impl Reading {
         if self.done {
             return 1.0;
         }
+        if let (Some(photo), Some(nets)) = (&self.photo, &self.nets) {
+            return self.progress.at(Work {
+                part: PHOTO_PART,
+                done: photo.progress(nets),
+                length: 1.0,
+                next: AFTER_PHOTO,
+            });
+        }
         if !matches!(self.prepared, Prepared::Search) {
-            return 0.0;
+            return self.progress.shown();
         }
         let work = if let Some((stacks, _)) = &self.stacks {
             Work {
@@ -741,7 +862,7 @@ impl Reading {
 
     /// Which stage the reading is currently in.
     pub fn phase(&self) -> Phase {
-        if self.stacks.is_some() {
+        if self.is_counting_copies() {
             Phase::CountingCopies
         } else if let Some(phase) = self.search.recovery_phase() {
             phase
@@ -766,7 +887,7 @@ impl Reading {
 
     /// The copies stacked under the cards found are being counted.
     pub fn is_counting_copies(&self) -> bool {
-        self.stacks.is_some()
+        self.stacks.is_some() || self.photo.as_ref().is_some_and(|photo| photo.is_counting())
     }
 
     /// What is wrong with the picture, if some of its cards were likely not recognized (when done).
@@ -788,9 +909,9 @@ impl Reading {
 }
 
 /// Whether what was read next to the cards are labels: in a sharp photo, the texts of some cards
-/// can look like them.
-fn are_labels(labels: &[Option<u32>], is_photo: bool) -> bool {
-    let labelled = labels.iter().flatten().count() as f32;
+/// can look like them, and the cards partly under others have none.
+fn are_labels(labels: &[Option<u32>], covered: usize, is_photo: bool) -> bool {
+    let labelled = labels.iter().flatten().count().saturating_sub(covered) as f32;
     !is_photo || labelled >= LABELLED * labels.len() as f32
 }
 
@@ -842,7 +963,8 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
     if is_upright && !searched.as_taken && rects.len() > 1 {
         let ids: Vec<_> = found.iter().map(|f| f.entry).collect();
         let labels = labels::amounts(search.image(), &rects, &ids);
-        if are_labels(&labels, search.is_photo()) {
+        let covered = found.iter().filter(|f| f.covered.is_some()).count();
+        if are_labels(&labels, covered, search.is_photo()) {
             amounts = labels;
         }
     }
@@ -901,6 +1023,22 @@ fn place_in_picture(
     *rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
 }
 
+/// A card of a picture of this size, once it is turned.
+fn turn_rect(r: &Rect, turn: Turn, (w, h): (u32, u32)) -> Rect {
+    let (x, y) = r.at(0.0, 0.0);
+    let (x, y, a) = match turn {
+        Turn::Upright => (x, y, r.a),
+        Turn::Right => (h as f32 - y, x, r.a + 90.0),
+        Turn::Left => (y, w as f32 - x, r.a - 90.0),
+    };
+    Rect {
+        x: x - r.w / 2.0,
+        y: y - r.h / 2.0,
+        a: (a + 540.0).rem_euclid(360.0) - 180.0,
+        ..*r
+    }
+}
+
 /// A rectangle of the turned picture, in the `w` x `h` picture: a pixel (x, y) is turned right
 /// to (h - 1 - y, x), and left to (y, w - 1 - x).
 fn unturn([x, y, rw, rh]: [f32; 4], turn: Turn, w: f32, h: f32) -> [f32; 4] {
@@ -920,10 +1058,12 @@ mod tests {
         let labels = |read: usize| -> Vec<Option<u32>> {
             (0..19).map(|i| (i < read).then_some(7)).collect()
         };
-        assert!(!are_labels(&labels(13), true));
+        assert!(!are_labels(&labels(13), 0, true));
         // a deck list with a textured background, and its oshi without a label
-        assert!(are_labels(&labels(18), true));
-        assert!(are_labels(&labels(6), false));
+        assert!(are_labels(&labels(18), 0, true));
+        assert!(are_labels(&labels(6), 0, false));
+        // cards fanned out in a row
+        assert!(!are_labels(&labels(18), 11, true));
     }
 
     #[test]

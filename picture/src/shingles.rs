@@ -1859,6 +1859,7 @@ mod tests {
             });
             Entry {
                 card_number: format!("{art:03}"),
+                key: 0,
                 illustration_idx: 0,
                 rarity: CardRarity::Common,
                 hash: hasher.hash(&Integral::new(&card).crop(&rect(0, 0))),
