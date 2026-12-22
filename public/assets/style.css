@@ -839,3 +839,201 @@
     background-color: #ff922b;
     color: #1f2937;
 }
+
+.picture-source-tabs {
+    margin-bottom: 0.75rem;
+}
+
+.picture-source-tabs .buttons {
+    width: 100%;
+    flex-wrap: nowrap;
+}
+
+.picture-source-tabs .button {
+    flex: 1 1 0;
+    margin-bottom: 0;
+}
+
+.live-camera {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    align-items: center;
+}
+
+/* the shape of the video, or of the screen until the camera is started */
+.live-camera-view {
+    --live-camera-ratio: 9 / 16;
+    position: relative;
+    display: block;
+    width: min(100%, calc(55vh * var(--live-camera-ratio)));
+    aspect-ratio: var(--live-camera-ratio);
+    overflow: hidden;
+    line-height: 0;
+    background-color: #0a0a0a;
+    border-radius: var(--bulma-radius-large, 0.5rem);
+}
+
+@media (orientation: landscape) {
+    .live-camera-view {
+        --live-camera-ratio: 16 / 9;
+    }
+}
+
+.live-camera-view video {
+    width: 100%;
+    height: 100%;
+}
+
+.live-camera-start {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    color: #fff;
+    font-size: 1rem;
+    font-weight: 600;
+    line-height: 1.5;
+    cursor: pointer;
+}
+
+/* (where the frame is in the video: see `frame_in`) */
+.live-camera-start .live-camera-frame {
+    height: min(80%, 85% * 88 / 63 * var(--live-camera-ratio));
+    aspect-ratio: 63 / 88;
+}
+
+/* the video outside the frame is blurred: the screen may be shared */
+.live-camera-blur {
+    position: absolute;
+    inset: 0;
+    background-color: #0a0a0a;
+    pointer-events: none;
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .live-camera-blur {
+        background-color: rgba(10, 10, 10, 0.5);
+        -webkit-backdrop-filter: blur(24px);
+        backdrop-filter: blur(24px);
+    }
+}
+
+.live-camera-frame {
+    position: absolute;
+    border: 3px dashed rgba(255, 255, 255, 0.85);
+    border-radius: 5%;
+    pointer-events: none;
+    transition: border-color 140ms ease;
+}
+
+.live-camera-frame.is-found {
+    border: 3px solid #48c78e;
+}
+
+/* a card is seen, but not recognized for sure */
+.live-camera-frame.is-maybe {
+    border: 3px dashed #ff9f43;
+}
+
+.live-camera-status {
+    position: absolute;
+    left: 50%;
+    bottom: 0.5rem;
+    transform: translateX(-50%);
+    padding: 0.25rem 0.65rem;
+    border-radius: 9999px;
+    background-color: rgba(10, 10, 10, 0.72);
+    color: #fff;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+.live-camera-status.is-found {
+    background-color: rgba(46, 160, 107, 0.92);
+}
+
+.live-camera-status.is-maybe {
+    background-color: rgba(230, 134, 30, 0.92);
+}
+
+.live-camera-cards {
+    width: 100%;
+    min-width: 0;
+}
+
+.live-camera-error {
+    padding: 0.75rem;
+    border: 1px solid var(--bulma-border);
+    border-radius: var(--bulma-radius, 0.375rem);
+    background-color: var(--bulma-scheme-main-bis);
+}
+
+.live-camera-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.live-camera-card {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    padding: 0.4rem 0.5rem;
+    border: 1.5px solid var(--bulma-border);
+    border-radius: var(--bulma-radius, 0.375rem);
+    background-color: var(--bulma-scheme-main-bis);
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.live-camera-card.is-found {
+    border-color: #48c78e;
+}
+
+.live-camera-card-details {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 0.65rem;
+    min-width: 0;
+    color: inherit;
+    border-radius: 4px;
+}
+
+.live-camera-card-details:hover {
+    opacity: 0.85;
+}
+
+.live-camera-card img {
+    width: 3rem;
+    height: auto;
+    flex-shrink: 0;
+}
+
+.live-camera-card-name {
+    flex: 1;
+    min-width: 0;
+    line-height: 1.25;
+}
+
+.live-camera-card-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    font-size: 0.75rem;
+    color: var(--bulma-text-weak);
+    margin-top: 0.1rem;
+}
+
+.live-camera-in-deck {
+    height: 1.25rem;
+    padding: 0 0.45rem;
+    font-size: 0.7rem;
+    font-weight: 600;
+}
