@@ -75,6 +75,9 @@ const SECTION_ART_SCAN: (f32, f32) = (0.06, 3000.0);
 /// A picture at least this flat is likely a screenshot: most photos are much less, but not all
 /// (e.g. with a dark or overexposed table), so the cards found have to tell too.
 const SCREENSHOT_FLATNESS: f32 = 0.2;
+/// A picture that flat is a photo anyway when less than this much of what is nearly flat is
+/// perfectly flat.
+const SCREENSHOT_EVENNESS: f32 = 0.6;
 /// With no card found (e.g. a close-up of a card), its artwork is looked for with windows of the
 /// largest card the picture can show, and smaller: (scale, step in card sizes, at most this many
 /// windows).
@@ -347,7 +350,7 @@ impl Search {
 
     /// Whether the picture has the noise of a camera.
     pub(crate) fn is_noisy(&self) -> bool {
-        self.edges.flatness() < SCREENSHOT_FLATNESS
+        self.edges.flatness() < SCREENSHOT_FLATNESS || self.edges.evenness() < SCREENSHOT_EVENNESS
     }
 
     /// With the cards of a photo found another way, and where the ones not recognized are: the
@@ -367,7 +370,7 @@ impl Search {
 
     /// The cards are on a table, not in a deck list.
     pub fn is_photo(&self) -> bool {
-        !self.in_columns && self.edges.flatness() < SCREENSHOT_FLATNESS
+        !self.in_columns && (self.is_seen || self.edges.flatness() < SCREENSHOT_FLATNESS)
     }
 
     pub fn integral(&self) -> &Integral {
@@ -980,7 +983,7 @@ impl Search {
     fn finish_found(&mut self, m: &Matcher) {
         let outlines = std::mem::take(&mut self.outlines);
         // (nothing is wrong with a screenshot, but a photo can be of cards in columns)
-        let is_photo = self.edges.flatness() < SCREENSHOT_FLATNESS;
+        let is_photo = self.is_seen || self.edges.flatness() < SCREENSHOT_FLATNESS;
         if is_photo {
             self.unread = unread(&self.img, &outlines, &self.found);
         }

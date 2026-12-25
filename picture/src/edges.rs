@@ -22,10 +22,14 @@ pub struct Edges {
     /// with a pixel more around the picture
     near: Vec<u8>,
     flatness: f32,
+    evenness: f32,
 }
 
 const NEAR_VERTICAL: u8 = 1;
 const NEAR_HORIZONTAL: u8 = 2;
+
+/// The colors of what is nearly flat change at most this much.
+const NEARLY_FLAT: u8 = 4;
 
 fn diff(a: &[u8], b: &[u8]) -> u8 {
     a[0].abs_diff(b[0])
@@ -67,8 +71,13 @@ impl Edges {
                 }
             }
         }
-        let flat = (gx.iter().zip(&gy)).filter(|&(&gx, &gy)| gx == 0 && gy == 0);
-        let flatness = flat.count() as f32 / gx.len().max(1) as f32;
+        let up_to = |most: u8| {
+            let flat = (gx.iter().zip(&gy)).filter(|&(&gx, &gy)| gx.max(gy) <= most);
+            flat.count() as f32
+        };
+        let flat = up_to(0);
+        let flatness = flat / gx.len().max(1) as f32;
+        let evenness = flat / up_to(NEARLY_FLAT).max(1.0);
         Self {
             w,
             h,
@@ -76,6 +85,7 @@ impl Edges {
             gy,
             near,
             flatness,
+            evenness,
         }
     }
 
@@ -83,6 +93,12 @@ impl Edges {
     /// and the noise of a camera never is.
     pub(crate) fn flatness(&self) -> f32 {
         self.flatness
+    }
+
+    /// How much of what is nearly flat is perfectly flat: a dark or overexposed table can be flat
+    /// in a photo, but there is always some noise around it.
+    pub(crate) fn evenness(&self) -> f32 {
+        self.evenness
     }
 
     /// How much of a vertical line through each column of `at` is on an edge, between two rows
@@ -614,6 +630,21 @@ mod tests {
         let flatness = |flat| Edges::new(&picture(flat)).flatness();
         assert!((0.45..0.55).contains(&flatness(100)), "{}", flatness(100));
         assert!(flatness(0) < 0.1, "{}", flatness(0));
+    }
+
+    #[test]
+    fn a_dark_table_is_not_even() {
+        // half of the table is black, and the noise is faint on the rest, or there is none
+        let picture = |noise: u32| {
+            RgbImage::from_fn(200, 100, |x, y| {
+                let noise = (x * 7 + y * 13 + x * y % 11) % noise;
+                image::Rgb([if x < 60 { 0 } else { 8 + noise as u8 }; 3])
+            })
+        };
+        let (photo, screenshot) = (Edges::new(&picture(4)), Edges::new(&picture(1)));
+        assert!(photo.flatness() > 0.2, "{}", photo.flatness());
+        assert!(photo.evenness() < 0.6, "{}", photo.evenness());
+        assert!(screenshot.evenness() > 0.9, "{}", screenshot.evenness());
     }
 
     #[test]
