@@ -38,6 +38,10 @@ impl Progress {
         self.shown = self.shown.max(now);
         self.shown
     }
+
+    pub(crate) fn shown(&self) -> f32 {
+        self.shown
+    }
 }
 
 #[cfg(test)]

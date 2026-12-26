@@ -1184,6 +1184,7 @@ impl Shingles {
                             copies: 0,
                             under: false,
                             beside: None,
+                            stack: None,
                         });
                         found.len() - 1
                     });
@@ -1859,6 +1860,7 @@ mod tests {
             });
             Entry {
                 card_number: format!("{art:03}"),
+                img_hash: String::new(),
                 illustration_idx: 0,
                 rarity: CardRarity::Common,
                 hash: hasher.hash(&Integral::new(&card).crop(&rect(0, 0))),
@@ -1888,6 +1890,7 @@ mod tests {
             copies: 0,
             under: false,
             beside: None,
+            stack: None,
         }
     }
 

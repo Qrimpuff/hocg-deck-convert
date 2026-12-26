@@ -29,6 +29,8 @@ pub struct Entry {
     pub illustration_idx: usize,
     pub rarity: CardRarity,
     pub hash: ImgHash,
+    /// the same as it is written, to look it up in the files of the assets
+    pub(crate) img_hash: String,
     /// average CMY color stored in `img_hash` (`CYM=RRGGBB`), if present
     pub color: Option<[u8; 3]>,
     /// the hash of its artwork, if it is known
@@ -73,6 +75,7 @@ impl HashIndex {
                     illustration_idx,
                     rarity: illust.rarity.clone(),
                     hash: ImgHash::parse(&illust.img_hash)?,
+                    img_hash: illust.img_hash.clone(),
                     color: parse_cym(&illust.img_hash),
                     art: recognition.map(|hashes| hashes.art),
                     whole: recognition.map(|hashes| hashes.whole.into()),

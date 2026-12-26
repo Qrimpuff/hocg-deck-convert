@@ -395,6 +395,7 @@ mod tests {
             card_number: String::new(),
             illustration_idx: 0,
             rect: [x as f32, y as f32, CARD.0 as f32, CARD.1 as f32],
+            seen: [x as f32, y as f32, CARD.0 as f32, CARD.1 as f32],
             angle: 0.0,
             amount: None,
             stacked,

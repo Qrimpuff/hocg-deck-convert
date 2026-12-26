@@ -11,6 +11,7 @@ use futures::future::{Either, select};
 use gloo::events::{EventListener, EventListenerOptions};
 use gloo::timers::future::TimeoutFuture;
 use hocg_deck_convert_picture::{FoundCard, Library, Phase, Problem, Reading, RgbImage, Shrink};
+use hocg_fan_sim_assets_model::card_codes::{self, CardCodes};
 use hocg_fan_sim_assets_model::recognition::{self, RecognitionTable};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
@@ -38,6 +39,9 @@ struct DroppedPicture {
 /// How long to wait for the published [`recognition`] hashes, in milliseconds (longer than the
 /// service worker, which then has its own copy).
 const RECOGNITION_TIMEOUT: u32 = 7000;
+
+/// The same for the networks and their codes, which are larger.
+const NETWORKS_TIMEOUT: u32 = 15000;
 
 static PENDING_PICTURE: GlobalSignal<Option<DroppedPicture>> = Signal::global(|| None);
 static CACHED_LIBRARY: GlobalSignal<Option<CachedLibrary>> = Signal::global(|| None);
@@ -69,46 +73,90 @@ fn db_fingerprint(db: &CardsDatabase) -> u64 {
     acc ^ count.wrapping_mul(0x9e3779b97f4a7c15)
 }
 
-/// A [`Library`] with the published hashes to recognize the cards in photos, and the
-/// [`db_fingerprint`] it is for.
+/// What is loaded to read pictures: the published hashes to recognize the cards in photos, the
+/// networks that find them, and the published codes of the cards for these networks.
+#[derive(Clone, Default)]
+struct Loaded {
+    recognition: Option<RecognitionTable>,
+    networks: Option<Vec<u8>>,
+    codes: Option<CardCodes>,
+}
+
+/// A [`Library`], the [`db_fingerprint`] it is for, and what was loaded for it while something is
+/// missing.
 #[derive(Clone)]
 struct CachedLibrary {
     db: u64,
     library: Library,
+    incomplete: Option<Loaded>,
 }
 
-/// The library for the card database, with the published hashes to recognize the cards in photos,
-/// loaded the first time. When they can't be, it doesn't have any, and it is tried again for the
-/// next picture.
+/// The library for the card database, with all that recognizes cards, loaded the first time. What
+/// can't be loaded is tried again for the next picture: photos can be read with the hashes or with
+/// the networks and their codes.
 async fn load_library(db: Signal<CardsDatabase>) -> Library {
     let cached = CACHED_LIBRARY.peek().clone();
     let cached = cached.filter(|cached| cached.db == db_fingerprint(&db.peek()));
-    if let Some(cached) = cached {
-        return cached.library;
-    }
-    let recognition = load_recognition().await.unwrap_or_default();
+    let loaded = match cached {
+        Some(cached) if cached.incomplete.is_none() => return cached.library,
+        cached => (cached.and_then(|cached| cached.incomplete)).unwrap_or_default(),
+    };
+    let origin = web_sys::window().and_then(|window| window.location().origin().ok());
+    let networks = format!(
+        "{}/hocg-deck-convert/assets/networks.bin",
+        origin.unwrap_or_default()
+    );
+    let recognition = format!("{HOCG_ASSETS_URL}/{}", recognition::FILE_NAME);
+    let codes = format!("{HOCG_ASSETS_URL}/{}", card_codes::FILE_NAME);
+    let (recognition, networks, codes) = futures::join!(
+        or_load(
+            loaded.recognition,
+            recognition,
+            RECOGNITION_TIMEOUT,
+            RecognitionTable::parse,
+        ),
+        or_load(loaded.networks, networks, NETWORKS_TIMEOUT, |bytes| {
+            Some(bytes.to_vec())
+        }),
+        or_load(loaded.codes, codes, NETWORKS_TIMEOUT, CardCodes::parse),
+    );
     // (the database can be a newer one now)
     let db = db.peek();
-    let library = Library::with_recognition(&db, &recognition);
-    if library.has_recognition() {
-        *CACHED_LIBRARY.write() = Some(CachedLibrary {
-            db: db_fingerprint(&db),
-            library: library.clone(),
-        });
+    let none = RecognitionTable::default();
+    let mut library = Library::with_recognition(&db, recognition.as_ref().unwrap_or(&none));
+    if let (Some(networks), Some(codes)) = (&networks, &codes) {
+        library = library.with_networks(networks, codes);
     }
+    let is_complete = recognition.is_some() && networks.is_some() && codes.is_some();
+    *CACHED_LIBRARY.write() = Some(CachedLibrary {
+        db: db_fingerprint(&db),
+        library: library.clone(),
+        incomplete: (!is_complete).then_some(Loaded {
+            recognition,
+            networks,
+            codes,
+        }),
+    });
     library
 }
 
-/// The published hashes to recognize the cards in photos, `None` if they can't be loaded soon.
-async fn load_recognition() -> Option<RecognitionTable> {
+/// What was already loaded, or what is at this address, `None` if it can't be loaded before the
+/// timeout (in milliseconds).
+async fn or_load<T>(
+    loaded: Option<T>,
+    url: String,
+    timeout: u32,
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    if loaded.is_some() {
+        return loaded;
+    }
     let load = async {
-        let url = format!("{HOCG_ASSETS_URL}/{}", recognition::FILE_NAME);
         let response = reqwest::get(url).await.ok()?.error_for_status().ok()?;
-        RecognitionTable::parse(&response.bytes().await.ok()?)
+        parse(&response.bytes().await.ok()?)
     };
-    let timeout = TimeoutFuture::new(RECOGNITION_TIMEOUT);
-    match select(Box::pin(load), timeout).await {
-        Either::Left((table, _)) => table,
+    match select(Box::pin(load), TimeoutFuture::new(timeout)).await {
+        Either::Left((loaded, _)) => loaded,
         Either::Right(_) => None,
     }
 }
@@ -266,10 +314,10 @@ const PARTIAL: &str = "Some cards may be missing or wrong, because some card dat
 /// A card found in a picture.
 #[derive(Debug, Clone, PartialEq)]
 struct PictureCard {
-    /// where the card is, in percent of the picture: left, top, width, height (before it is
-    /// turned)
+    /// where the card and its copies are seen, in percent of the picture: left, top, width, height
+    /// (before it is turned)
     area: [f32; 4],
-    /// how much the card is turned clockwise, in degrees
+    /// how much this is turned clockwise, in degrees
     angle: f32,
     card: CommonCard,
     /// its number of copies could not be read: it counts as 1
@@ -299,6 +347,8 @@ struct Shown {
     summary: String,
     /// the hashes to recognize the cards in photos couldn't be loaded
     is_partial: bool,
+    /// whether all that is counted is known, to darken the rest
+    darkened: bool,
     /// whether this picture was added onto an existing deck rather than replacing it
     added: bool,
 }
@@ -348,6 +398,32 @@ fn area_style([left, top, width, height]: [f32; 4], angle: f32) -> String {
     format!(
         "left: {left:.2}%; top: {top:.2}%; width: {width:.2}%; height: {height:.2}%; transform: rotate({angle:.1}deg);"
     )
+}
+
+/// Tells the picture shown how much the page is zoomed in, for the marks over it to stay as small.
+fn follow_zoom() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let zoom = window.visual_viewport().map_or(1.0, |v| v.scale().max(1.0));
+    let picture = (window.document())
+        .and_then(|d| d.query_selector(".picture-preview").ok().flatten())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+    if let Some(picture) = picture {
+        let _ = (picture.style()).set_property("--picture-zoom", &format!("{zoom:.2}"));
+    }
+}
+
+/// The same rectangle, turned at most an eighth of a turn: what is written on it is the right way
+/// up.
+fn upright([x, y, w, h]: [f32; 4], angle: f32) -> ([f32; 4], f32) {
+    let quarters = (angle / 90.0).round();
+    let turned = angle - quarters * 90.0;
+    if quarters % 2.0 == 0.0 {
+        ([x, y, w, h], turned)
+    } else {
+        ([x + (w - h) / 2.0, y + (h - w) / 2.0, h, w], turned)
+    }
 }
 
 /// Deduplicated flagged cards (`uncertain || unsure`) in photo order, merging flags across
@@ -540,9 +616,10 @@ fn to_import(found: &[FoundCard], (w, h): (u32, u32), db: &CardsDatabase) -> Pic
                 });
                 card.amount = f.stacked.clamp(1, allowed.max(4));
             }
+            let (area, angle) = upright(f.seen, f.angle);
             PictureCard {
-                area: in_percent(f.rect),
-                angle: f.angle,
+                area: in_percent(area),
+                angle,
                 card,
                 unsure: section_labelled && f.amount.is_none() && !is_oshi,
                 uncertain: f.uncertain,
@@ -774,9 +851,9 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 };
                 let mut problems = vec![];
                 let mut is_partial = false;
+                let mut darkened = false;
                 let imported = match picture {
                     Ok((picture, library)) => {
-                        is_partial = !library.has_recognition();
                         let size = picture.dimensions();
                         let mut reading = Reading::with_library(picture, library);
                         // a little at a time, so the page stays responsive
@@ -801,6 +878,8 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             }
                         }
                         problems = reading.problems().to_vec();
+                        darkened = reading.are_copies_seen();
+                        is_partial = reading.lacks_recognition();
                         if reading.needs_recognition() {
                             Err(NO_RECOGNITION.to_string())
                         } else {
@@ -851,6 +930,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             problems,
                             summary,
                             is_partial,
+                            darkened,
                             added,
                         });
                     }
@@ -900,6 +980,13 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         });
         *paste_listener.write() = Some(listener);
     });
+    // the picture is zoomed in to check the cards
+    let mut zoom_listener = use_signal(|| None::<EventListener>);
+    use_hook(move || {
+        let viewport = web_sys::window().and_then(|w| w.visual_viewport());
+        *zoom_listener.write() =
+            viewport.map(|v| EventListener::new(&v, "resize", |_| follow_zoom()));
+    });
     use_drop(move || {
         if let Some(url) = picture_url.write().take() {
             let _ = web_sys::Url::revoke_object_url(&url);
@@ -929,6 +1016,9 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
             (&r.cards[..], &r.problems[..], &r.summary, r.added)
         });
     let is_partial = shown.as_ref().is_some_and(|r| r.is_partial);
+    let darkened = shown
+        .as_ref()
+        .is_some_and(|r| r.darkened && !r.cards.is_empty());
     let live_cards = sync_live_cards(cards, &common_deck.read(), added);
     let db_ref = db.read();
     let active_cards: Vec<PictureCard> = live_cards.iter().map(|(c, _)| c.clone()).collect();
@@ -1162,8 +1252,18 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
 
         if let Some(url) = picture_url.read().as_ref() {
             div { class: "field",
-                div { class: "picture-preview",
+                div {
+                    class: "picture-preview",
+                    onmounted: |_| follow_zoom(),
                     img { src: "{url}", alt: "Imported picture" }
+                    // what is not counted is darker
+                    if darkened {
+                        div { class: "picture-shade",
+                            for (i, (c, _)) in live_cards.iter().enumerate().filter(|(_, (_, removed))| !removed) {
+                                span { key: "{i}", style: area_style(c.area, c.angle) }
+                            }
+                        }
+                    }
                     for (i, (c, removed)) in live_cards.iter().enumerate() {
                         {
                             let card = c.card.clone();
@@ -1206,7 +1306,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                     },
                                     if !removed {
                                         span {
-                                            class: "tag is-rounded",
+                                            class: "tag",
                                             class: if c.unsure {
                                                 "is-warning"
                                             } else if c.uncertain {
@@ -1217,7 +1317,8 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                                             if c.unsure {
                                                 "?"
                                             } else {
-                                                "×{c.card.amount}"
+                                                span { class: "picture-card-times", "×" }
+                                                "{c.card.amount}"
                                             }
                                         }
                                     }
@@ -1227,7 +1328,12 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     }
                 }
                 if !cards.is_empty() {
-                    p { class: "help mt-1", "Tap any highlighted card to inspect or adjust copies." }
+                    p { class: "help mt-1",
+                        "Tap any highlighted card to inspect or adjust copies."
+                        if darkened {
+                            " Darkened cards are not counted."
+                        }
+                    }
                 }
             }
         }
@@ -1250,6 +1356,7 @@ mod tests {
             card_number: card_number.into(),
             illustration_idx,
             rect: [0.0, 0.0, 10.0, 14.0],
+            seen: [0.0, 0.0, 10.0, 14.0],
             angle: 0.0,
             amount,
             stacked: 1,
@@ -1464,6 +1571,25 @@ mod tests {
     }
 
     #[test]
+    fn what_is_seen_of_a_card_is_shown_the_right_way_up() {
+        let db = fixture_db();
+        let area = |seen, angle| {
+            let card = FoundCard {
+                seen,
+                angle,
+                ..found("hBP01-021", 0, None)
+            };
+            let card = to_import(&[card], (100, 200), &db).cards.remove(0);
+            (card.area.map(f32::round), card.angle.round())
+        };
+        let seen = [10.0, 20.0, 20.0, 40.0];
+        assert_eq!(area(seen, -3.0), ([10.0, 10.0, 20.0, 20.0], -3.0));
+        // upside down, and sideways
+        assert_eq!(area(seen, 178.0), ([10.0, 10.0, 20.0, 20.0], -2.0));
+        assert_eq!(area(seen, -88.0), ([0.0, 15.0, 40.0, 10.0], 2.0));
+    }
+
+    #[test]
     fn nav_cards_deduplicates_in_photo_order() {
         let db = fixture_db();
         let imported = to_import(
@@ -1585,6 +1711,15 @@ mod tests {
         shrink.finish()
     }
 
+    #[test]
+    fn the_service_worker_knows_the_published_files() {
+        let worker = include_str!("../../../public/sw.js");
+        for name in [recognition::FILE_NAME, card_codes::FILE_NAME] {
+            let url = format!("'https://qrimpuff.github.io/hocg-fan-sim-assets/{name}'");
+            assert!(worker.contains(&url), "{name}");
+        }
+    }
+
     /// Reads the pictures of a folder, and prints what is found in each:
     /// `PICTURES_DIR=<folder> HOCG_CARDS_JSON=<hocg_cards.json> HOCG_RECOGNITION=<hocg_recognition_v1.bin> cargo test read_pictures -- --ignored --nocapture`
     ///
@@ -1602,8 +1737,13 @@ mod tests {
         .unwrap();
         let recognition = std::fs::read(std::env::var("HOCG_RECOGNITION").unwrap()).unwrap();
         let recognition = RecognitionTable::parse(&recognition).unwrap();
-        let library = Library::with_recognition(&db, &recognition);
+        let mut library = Library::with_recognition(&db, &recognition);
         let dir = std::path::PathBuf::from(std::env::var("PICTURES_DIR").unwrap());
+        // (the networks for photos)
+        let read = |name: &str| Some(std::fs::read(std::env::var(name).ok()?).unwrap());
+        if let (Some(networks), Some(codes)) = (read("NETWORKS"), read("CODES")) {
+            library = library.with_networks(&networks, &CardCodes::parse(&codes).unwrap());
+        }
         let expected: std::collections::HashMap<String, u32> =
             std::fs::read_to_string(dir.join("expected.txt"))
                 .unwrap_or_default()
@@ -1649,11 +1789,13 @@ mod tests {
             );
             if reading.needs_recognition() {
                 println!("  ! {NO_RECOGNITION}");
+            } else if reading.lacks_recognition() {
+                println!("  ! {PARTIAL}");
             }
             for problem in reading.problems() {
                 println!("  ! {}", problem_text(*problem).1);
             }
-            for c in &imported.cards {
+            for (c, card) in imported.cards.iter().zip(reading.cards()) {
                 let amount = if c.unsure {
                     "?".into()
                 } else {
@@ -1662,8 +1804,8 @@ mod tests {
                 let flag = if c.uncertain { " ~" } else { "" };
                 println!(
                     "  {:>5.1},{:>5.1} x{amount:<2} {} #{}{flag}",
-                    c.area[0],
-                    c.area[1],
+                    card.rect[0] / size.0 as f32 * 100.0,
+                    card.rect[1] / size.1 as f32 * 100.0,
                     c.card.card_number,
                     c.card.illustration_idx.unwrap_or_default()
                 );
