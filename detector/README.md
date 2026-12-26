@@ -37,7 +37,12 @@ python export_counter.py weights/counter.pt counter.bin
 python pack.py finder.bin placer.bin reader.bin counter.bin ../public/assets/networks.bin
 ```
 
-The codes only go with the reader they were made with.
+The codes only go with the reader they were made with. The assets CLI (hocg-fan-sim-assets) makes them
+too, for the published cards. It needs the weights of a new reader, and a new version of its file:
+
+```sh
+python export_coder.py weights/reader.pt <hocg-fan-sim-assets>/cli/src/card_code.bin
+```
 
 The training of the reader also needs to know what is in front on each artwork, once: `python people.py
 <cards folder>`. A larger reader learns much faster from a smaller one than from nothing: `widen.py` makes
