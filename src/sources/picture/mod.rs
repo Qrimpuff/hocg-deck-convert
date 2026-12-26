@@ -40,7 +40,7 @@ struct DroppedPicture {
 /// service worker, which then has its own copy).
 const RECOGNITION_TIMEOUT: u32 = 7000;
 
-/// The same for the networks, which are larger.
+/// The same for the networks and their codes, which are larger.
 const NETWORKS_TIMEOUT: u32 = 15000;
 
 static PENDING_PICTURE: GlobalSignal<Option<DroppedPicture>> = Signal::global(|| None);
@@ -73,68 +73,90 @@ fn db_fingerprint(db: &CardsDatabase) -> u64 {
     acc ^ count.wrapping_mul(0x9e3779b97f4a7c15)
 }
 
-/// A [`Library`] with the published hashes to recognize the cards in photos, and the
-/// [`db_fingerprint`] it is for.
+/// What is loaded to read pictures: the published hashes to recognize the cards in photos, the
+/// networks that find them, and the published codes of the cards for these networks.
+#[derive(Clone, Default)]
+struct Loaded {
+    recognition: Option<RecognitionTable>,
+    networks: Option<Vec<u8>>,
+    codes: Option<CardCodes>,
+}
+
+/// A [`Library`], the [`db_fingerprint`] it is for, and what was loaded for it while something is
+/// missing.
 #[derive(Clone)]
 struct CachedLibrary {
     db: u64,
     library: Library,
+    incomplete: Option<Loaded>,
 }
 
-/// The library for the card database, with the published hashes to recognize the cards in photos,
-/// loaded the first time. When they can't be, it doesn't have any, and it is tried again for the
-/// next picture.
+/// The library for the card database, with all that recognizes cards, loaded the first time. What
+/// can't be loaded is tried again for the next picture: photos can be read with the hashes or with
+/// the networks and their codes.
 async fn load_library(db: Signal<CardsDatabase>) -> Library {
     let cached = CACHED_LIBRARY.peek().clone();
     let cached = cached.filter(|cached| cached.db == db_fingerprint(&db.peek()));
-    if let Some(cached) = cached {
-        return cached.library;
-    }
-    let (recognition, networks) = futures::join!(load_recognition(), load_networks());
+    let loaded = match cached {
+        Some(cached) if cached.incomplete.is_none() => return cached.library,
+        cached => (cached.and_then(|cached| cached.incomplete)).unwrap_or_default(),
+    };
+    let origin = web_sys::window().and_then(|window| window.location().origin().ok());
+    let networks = format!(
+        "{}/hocg-deck-convert/assets/networks.bin",
+        origin.unwrap_or_default()
+    );
+    let recognition = format!("{HOCG_ASSETS_URL}/{}", recognition::FILE_NAME);
+    let codes = format!("{HOCG_ASSETS_URL}/{}", card_codes::FILE_NAME);
+    let (recognition, networks, codes) = futures::join!(
+        or_load(
+            loaded.recognition,
+            recognition,
+            RECOGNITION_TIMEOUT,
+            RecognitionTable::parse,
+        ),
+        or_load(loaded.networks, networks, NETWORKS_TIMEOUT, |bytes| {
+            Some(bytes.to_vec())
+        }),
+        or_load(loaded.codes, codes, NETWORKS_TIMEOUT, CardCodes::parse),
+    );
     // (the database can be a newer one now)
     let db = db.peek();
-    let mut library = Library::with_recognition(&db, &recognition.unwrap_or_default());
-    if let Some((networks, codes)) = networks {
-        library = library.with_networks(&networks, &codes);
+    let none = RecognitionTable::default();
+    let mut library = Library::with_recognition(&db, recognition.as_ref().unwrap_or(&none));
+    if let (Some(networks), Some(codes)) = (&networks, &codes) {
+        library = library.with_networks(networks, codes);
     }
-    if library.has_recognition() && library.has_networks() {
-        *CACHED_LIBRARY.write() = Some(CachedLibrary {
-            db: db_fingerprint(&db),
-            library: library.clone(),
-        });
-    }
+    let is_complete = recognition.is_some() && networks.is_some() && codes.is_some();
+    *CACHED_LIBRARY.write() = Some(CachedLibrary {
+        db: db_fingerprint(&db),
+        library: library.clone(),
+        incomplete: (!is_complete).then_some(Loaded {
+            recognition,
+            networks,
+            codes,
+        }),
+    });
     library
 }
 
-/// The published hashes to recognize the cards in photos, `None` if they can't be loaded soon.
-async fn load_recognition() -> Option<RecognitionTable> {
-    let load = async {
-        let url = format!("{HOCG_ASSETS_URL}/{}", recognition::FILE_NAME);
-        let response = reqwest::get(url).await.ok()?.error_for_status().ok()?;
-        RecognitionTable::parse(&response.bytes().await.ok()?)
-    };
-    let timeout = TimeoutFuture::new(RECOGNITION_TIMEOUT);
-    match select(Box::pin(load), timeout).await {
-        Either::Left((table, _)) => table,
-        Either::Right(_) => None,
+/// What was already loaded, or what is at this address, `None` if it can't be loaded before the
+/// timeout (in milliseconds).
+async fn or_load<T>(
+    loaded: Option<T>,
+    url: String,
+    timeout: u32,
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    if loaded.is_some() {
+        return loaded;
     }
-}
-
-/// The networks that find the cards of photos, and the published codes of the cards, `None` if they
-/// can't be loaded soon: the photos are read without them.
-async fn load_networks() -> Option<(Vec<u8>, CardCodes)> {
-    let origin = web_sys::window()?.location().origin().ok()?;
-    let load = async |url: String| {
+    let load = async {
         let response = reqwest::get(url).await.ok()?.error_for_status().ok()?;
-        Some(response.bytes().await.ok()?.to_vec())
+        parse(&response.bytes().await.ok()?)
     };
-    let load = futures::future::join(
-        load(format!("{origin}/hocg-deck-convert/assets/networks.bin")),
-        load(format!("{HOCG_ASSETS_URL}/{}", card_codes::FILE_NAME)),
-    );
-    let timeout = TimeoutFuture::new(NETWORKS_TIMEOUT);
-    match select(Box::pin(load), timeout).await {
-        Either::Left(((networks, codes), _)) => Some((networks?, CardCodes::parse(&codes?)?)),
+    match select(Box::pin(load), TimeoutFuture::new(timeout)).await {
+        Either::Left((loaded, _)) => loaded,
         Either::Right(_) => None,
     }
 }
@@ -832,7 +854,6 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 let mut darkened = false;
                 let imported = match picture {
                     Ok((picture, library)) => {
-                        is_partial = !library.has_recognition();
                         let size = picture.dimensions();
                         let mut reading = Reading::with_library(picture, library);
                         // a little at a time, so the page stays responsive
@@ -858,6 +879,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                         }
                         problems = reading.problems().to_vec();
                         darkened = reading.are_copies_seen();
+                        is_partial = reading.lacks_recognition();
                         if reading.needs_recognition() {
                             Err(NO_RECOGNITION.to_string())
                         } else {
@@ -1767,6 +1789,8 @@ mod tests {
             );
             if reading.needs_recognition() {
                 println!("  ! {NO_RECOGNITION}");
+            } else if reading.lacks_recognition() {
+                println!("  ! {PARTIAL}");
             }
             for problem in reading.problems() {
                 println!("  ! {}", problem_text(*problem).1);

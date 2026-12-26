@@ -124,7 +124,7 @@ impl Library {
     }
 
     /// Whether it has the hashes to recognize the cards in photos. Without them, only the cards of
-    /// screenshots are (see [`Reading::needs_recognition`]).
+    /// screenshots are, and the ones that the networks find (see [`Reading::needs_recognition`]).
     pub fn has_recognition(&self) -> bool {
         !self.matcher.index.arts.is_empty()
     }
@@ -898,11 +898,17 @@ impl Reading {
         &self.problems
     }
 
-    /// The library doesn't have the hashes to recognize the cards in photos, and this picture needs
-    /// them (when done): most of its cards are likely missing, and some of the ones found are wrong.
-    /// The cards of a sharp screenshot can be told without them, but a few can still be missing.
+    /// The library doesn't have the hashes to recognize the cards in photos, and this picture was
+    /// searched without them (when done): some of its cards can be missing. The networks don't use
+    /// them.
+    pub fn lacks_recognition(&self) -> bool {
+        self.matcher.index.arts.is_empty() && !self.is_seen
+    }
+
+    /// The same for a picture that needs them: most of its cards are likely missing, and some of the
+    /// ones found are wrong. The cards of a sharp screenshot can be told without them.
     pub fn needs_recognition(&self) -> bool {
-        self.matcher.index.arts.is_empty() && !self.is_sharp
+        self.lacks_recognition() && !self.is_sharp
     }
 
     /// The cards in the picture, row by row (when done).
@@ -1212,6 +1218,9 @@ mod tests {
             let mut reading = Reading::with_library(picture, library);
             while !reading.step() {}
             assert_eq!(reading.needs_recognition(), !has_recognition);
+            // (the networks don't use them)
+            reading.is_seen = true;
+            assert!(!reading.needs_recognition());
         }
     }
 }
