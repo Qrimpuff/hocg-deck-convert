@@ -45,6 +45,7 @@ mod unread;
 mod whole;
 
 use hocg_fan_sim_assets_model::CardsDatabase;
+use hocg_fan_sim_assets_model::card_codes::CardCodes;
 use hocg_fan_sim_assets_model::recognition::RecognitionTable;
 pub use image::RgbImage;
 use image::{GrayImage, imageops};
@@ -128,9 +129,10 @@ impl Library {
         !self.matcher.index.arts.is_empty()
     }
 
-    /// With the networks that find the cards of photos, tell which ones they are from the codes of
-    /// the cards, and count their copies (made by `detector/`), if they are ones.
-    pub fn with_networks(mut self, networks: &[u8], codes: &[u8]) -> Self {
+    /// With the networks that find the cards of photos, tell which ones they are, and count their
+    /// copies (made by `detector/`), if they are ones, and the codes published with the card database
+    /// to tell the cards.
+    pub fn with_networks(mut self, networks: &[u8], codes: &CardCodes) -> Self {
         self.nets = Networks::parse(networks, codes, &self.matcher.index).map(Arc::new);
         self
     }

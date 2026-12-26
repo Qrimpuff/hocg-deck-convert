@@ -13,6 +13,7 @@ use crate::plane::Plane;
 use crate::quad::Quad;
 use crate::reader::{Reader, Scores, Told};
 use crate::rect::{CARD_RATIO, Rect};
+use hocg_fan_sim_assets_model::card_codes::CardCodes;
 use image::RgbImage;
 use image::imageops::{self, FilterType};
 use std::collections::HashMap;
@@ -108,9 +109,9 @@ pub(crate) struct Networks {
 const MAGIC: &[u8] = b"HCN1";
 
 impl Networks {
-    /// From the file made by `detector/pack.py` and the codes of the cards, `None` if they are
-    /// something else.
-    pub(crate) fn parse(networks: &[u8], codes: &[u8], index: &HashIndex) -> Option<Self> {
+    /// From the file made by `detector/pack.py` and the codes of the cards, `None` if they can't be
+    /// used.
+    pub(crate) fn parse(networks: &[u8], codes: &CardCodes, index: &HashIndex) -> Option<Self> {
         let mut rest = networks.strip_prefix(MAGIC)?;
         let mut next = || {
             let (length, after) = rest.split_first_chunk::<4>()?;
@@ -1126,6 +1127,7 @@ mod tests {
         let read = |name: &str| std::fs::read(var(name)).unwrap();
         let db: CardsDatabase = serde_json::from_slice(&read("HOCG_CARDS_JSON")).unwrap();
         let index = HashIndex::new(&db, &RecognitionTable::default());
+        let codes = CardCodes::parse(&read("CODES")).unwrap();
         let dump = std::env::var("DUMP").ok();
         let longest = [("LONGEST", LONGEST[0]), ("CLOSER", LONGEST[1])]
             .map(|(name, size)| std::env::var(name).map_or(size, |v| v.parse().unwrap()));
@@ -1133,7 +1135,7 @@ mod tests {
         let nets = Networks {
             finder: Net::parse(&read("NET")).unwrap(),
             placer: Placer::parse(&read("PLACER")).unwrap(),
-            reader: Reader::new(&read("READER"), &read("CODES"), &index).unwrap(),
+            reader: Reader::new(&read("READER"), &codes, &index).unwrap(),
             counter: Counter::parse(&read("COUNTER")).unwrap(),
         };
         let mut paths: Vec<_> = (std::fs::read_dir(var("PICTURES_DIR")).unwrap())

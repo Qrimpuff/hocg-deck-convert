@@ -11,6 +11,7 @@ use futures::future::{Either, select};
 use gloo::events::{EventListener, EventListenerOptions};
 use gloo::timers::future::TimeoutFuture;
 use hocg_deck_convert_picture::{FoundCard, Library, Phase, Problem, Reading, RgbImage, Shrink};
+use hocg_fan_sim_assets_model::card_codes::{self, CardCodes};
 use hocg_fan_sim_assets_model::recognition::{self, RecognitionTable};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
@@ -119,19 +120,21 @@ async fn load_recognition() -> Option<RecognitionTable> {
     }
 }
 
-/// The networks that find the cards of photos, and the codes of the cards, `None` if they can't be
-/// loaded soon: the photos are read without them.
-async fn load_networks() -> Option<(Vec<u8>, Vec<u8>)> {
+/// The networks that find the cards of photos, and the published codes of the cards, `None` if they
+/// can't be loaded soon: the photos are read without them.
+async fn load_networks() -> Option<(Vec<u8>, CardCodes)> {
     let origin = web_sys::window()?.location().origin().ok()?;
-    let load = async |name: &str| {
-        let url = format!("{origin}/hocg-deck-convert/assets/{name}");
+    let load = async |url: String| {
         let response = reqwest::get(url).await.ok()?.error_for_status().ok()?;
         Some(response.bytes().await.ok()?.to_vec())
     };
-    let load = futures::future::join(load("networks.bin"), load("codes.bin"));
+    let load = futures::future::join(
+        load(format!("{origin}/hocg-deck-convert/assets/networks.bin")),
+        load(format!("{HOCG_ASSETS_URL}/{}", card_codes::FILE_NAME)),
+    );
     let timeout = TimeoutFuture::new(NETWORKS_TIMEOUT);
     match select(Box::pin(load), timeout).await {
-        Either::Left(((networks, codes), _)) => Some((networks?, codes?)),
+        Either::Left(((networks, codes), _)) => Some((networks?, CardCodes::parse(&codes?)?)),
         Either::Right(_) => None,
     }
 }
@@ -1686,6 +1689,15 @@ mod tests {
         shrink.finish()
     }
 
+    #[test]
+    fn the_service_worker_knows_the_published_files() {
+        let worker = include_str!("../../../public/sw.js");
+        for name in [recognition::FILE_NAME, card_codes::FILE_NAME] {
+            let url = format!("'https://qrimpuff.github.io/hocg-fan-sim-assets/{name}'");
+            assert!(worker.contains(&url), "{name}");
+        }
+    }
+
     /// Reads the pictures of a folder, and prints what is found in each:
     /// `PICTURES_DIR=<folder> HOCG_CARDS_JSON=<hocg_cards.json> HOCG_RECOGNITION=<hocg_recognition_v1.bin> cargo test read_pictures -- --ignored --nocapture`
     ///
@@ -1708,7 +1720,7 @@ mod tests {
         // (the networks for photos)
         let read = |name: &str| Some(std::fs::read(std::env::var(name).ok()?).unwrap());
         if let (Some(networks), Some(codes)) = (read("NETWORKS"), read("CODES")) {
-            library = library.with_networks(&networks, &codes);
+            library = library.with_networks(&networks, &CardCodes::parse(&codes).unwrap());
         }
         let expected: std::collections::HashMap<String, u32> =
             std::fs::read_to_string(dir.join("expected.txt"))

@@ -1,44 +1,23 @@
 //! Tells which card is seen with a small neural network (made by `detector/reader.py`): what each
 //! part of a card looks like, compared with the same part of all the cards.
 //!
-//! The codes of the cards are in a file of their own, made from their images: the network does not
-//! change for a new card.
+//! The codes of the cards are published with the card database, made from their images: the network
+//! does not change for a new card.
 
 use crate::crop::{HEIGHT, Mask, SQUARE, SQUARES, WIDTH, evened};
 use crate::hash::{self, HashIndex};
 use crate::matcher::SAME_LAYOUT;
 use crate::net::{Net, Values};
 use hocg_fan_sim_assets_model::CardRarity;
-use std::collections::HashMap;
+use hocg_fan_sim_assets_model::card_codes::{CODE, CardCode, CardCodes};
 
 /// The parts of a card, and the numbers of each.
 const PARTS: (usize, usize) = (WIDTH / 16, HEIGHT / 16);
 const DIMS: usize = 32;
-const BYTES: usize = PARTS.0 * PARTS.1 * DIMS / 8;
 /// The squares along a part.
 const ALONG: usize = 16 / SQUARE;
-/// A record of the file of the codes: the key of an `img_hash` (see the recognition file of the
-/// assets), then the code.
-const RECORD: usize = 8 + BYTES;
-
-/// A code is a bit for each number, the ones of a part together.
-type Code = [u8; BYTES];
-
-/// The codes of the cards, from the file made by `detector/export_reader.py`.
-pub(crate) struct Codes(HashMap<u64, Code>);
-
-impl Codes {
-    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
-        let (records, rest) = bytes.as_chunks::<RECORD>();
-        let records = records.iter().map(|record| {
-            let (key, code) = record.split_first_chunk::<8>()?;
-            Some((u64::from_le_bytes(*key), code.try_into().ok()?))
-        });
-        rest.is_empty()
-            .then(|| records.collect::<Option<_>>())?
-            .map(Self)
-    }
-}
+/// The numbers are bits in a code, the ones of a part together.
+const _: () = assert!(PARTS.0 * PARTS.1 * DIMS / 8 == CODE);
 
 /// How sure it is that a card is the one it looks the most like (in logarithms): from how much more
 /// than the next one, how much more than what is not a card, and how much of it is seen (from the
@@ -55,7 +34,7 @@ const TIED: f32 = 4.0;
 
 /// An illustration it can tell.
 struct Known {
-    code: Code,
+    code: CardCode,
     entry: usize,
     card: usize,
     /// its most common print with the same artwork (it can be itself), and how much less likely it
@@ -101,10 +80,10 @@ pub(crate) struct Told {
 }
 
 impl Reader {
-    /// From the weights and the codes, `None` if they are something else.
-    pub(crate) fn new(weights: &[u8], codes: &[u8], index: &HashIndex) -> Option<Self> {
+    /// From the weights and the codes, `None` if the weights are something else, or if no card has a
+    /// code.
+    pub(crate) fn new(weights: &[u8], codes: &CardCodes, index: &HashIndex) -> Option<Self> {
         let (net, none) = Net::parse_reader(weights)?;
-        let codes = Codes::parse(codes)?;
         if net.outputs() != DIMS {
             return None;
         }
@@ -115,7 +94,7 @@ impl Reader {
             if entry > 0 && e.card_number != entries[entry - 1].card_number {
                 card += 1;
             }
-            let code = codes.0.get(&e.key).copied();
+            let code = codes.get(&e.img_hash).copied();
             known.extend(code.map(|code| Known {
                 code,
                 entry,
@@ -127,6 +106,9 @@ impl Reader {
                     _ => TIED,
                 },
             }));
+        }
+        if known.is_empty() {
+            return None;
         }
         for i in 0..known.len() {
             let entry = |i: usize| &entries[known[i].entry];
@@ -170,7 +152,7 @@ impl Reader {
 
     fn compare(&self, looks: &[f32]) -> Scores {
         // what each byte of a code adds, for all of its values
-        let mut tables = vec![[0.0f32; 256]; BYTES];
+        let mut tables = vec![[0.0f32; 256]; CODE];
         for (table, looks) in tables.iter_mut().zip(looks.as_chunks::<8>().0) {
             table[0] = -looks.iter().sum::<f32>();
             for (bit, look) in looks.iter().enumerate() {
@@ -242,7 +224,7 @@ mod tests {
         let known = [(0, TIED), (0, f32::INFINITY), (0, TIED), (3, TIED)];
         let known: Vec<_> = (known.into_iter().enumerate())
             .map(|(entry, (common, tied))| Known {
-                code: [0; BYTES],
+                code: [0; CODE],
                 entry,
                 card: 0,
                 common,
@@ -265,7 +247,8 @@ mod tests {
         let read = |name: &str| std::fs::read(std::env::var(name).unwrap()).unwrap();
         let db: CardsDatabase = serde_json::from_slice(&read("HOCG_CARDS_JSON")).unwrap();
         let index = HashIndex::new(&db, &RecognitionTable::default());
-        let reader = Reader::new(&read("READER"), &read("CODES"), &index).unwrap();
+        let codes = CardCodes::parse(&read("CODES")).unwrap();
+        let reader = Reader::new(&read("READER"), &codes, &index).unwrap();
         println!("{} codes of {} cards", reader.known.len(), reader.cards);
         let cuts = read("CUTS");
         let start = std::time::Instant::now();

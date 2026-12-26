@@ -841,7 +841,7 @@ pub(crate) mod tests {
     ) -> Entry {
         Entry {
             card_number: card_number.into(),
-            key: 0,
+            img_hash: String::new(),
             illustration_idx,
             rarity,
             hash,

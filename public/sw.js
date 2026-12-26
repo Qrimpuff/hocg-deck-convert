@@ -19,8 +19,9 @@ const QNAS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_qnas.js
 // Hashes to recognize the cards in photos. The page only loads them to import a picture (network
 // first, see the fetch handler), and the offline download gets them with the card images.
 const RECOGNITION_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_recognition_v1.bin';
-// The networks that find the cards of photos, and the codes to tell which ones they are.
-const NETWORK_URLS = [BASE_PATH + '/assets/networks.bin', BASE_PATH + '/assets/codes.bin'];
+// The networks that find the cards of photos, and the published codes to tell which ones they are.
+const CARD_CODES_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_card_codes_v1.bin';
+const NETWORK_URLS = [BASE_PATH + '/assets/networks.bin', CARD_CODES_URL];
 
 // Databases served from the cache and checked for updates in the background, with the message
 // that tells the pages to load a newer one. The product catalog and the Q&As are optional: while
@@ -47,7 +48,6 @@ const ASSETS = [
   BASE_PATH + '/assets/arts_yellow.png',
   BASE_PATH + '/assets/card-back.webp',
   BASE_PATH + '/assets/cheer-back.webp',
-  BASE_PATH + '/assets/codes.bin',
   BASE_PATH + '/assets/favicon-16x16.png',
   BASE_PATH + '/assets/favicon-32x32.png',
   BASE_PATH + '/assets/image.png',
@@ -567,8 +567,9 @@ self.addEventListener('install', (event) => {
 
         await cacheAddAllBestEffort(cache, extractExternalScriptLinks(htmlText));
 
-        // Best-effort cache of the cross-origin databases (avoid failing SW install if offline/CORS).
-        await cacheAddAllBestEffort(cache, Array.from(DATABASES.keys()));
+        // Best-effort cache of the cross-origin databases (avoid failing SW install if offline/CORS),
+        // and of the codes that the networks need.
+        await cacheAddAllBestEffort(cache, [...DATABASES.keys(), CARD_CODES_URL]);
 
         // Best-effort cache of any external stylesheets (and their referenced assets) from index.html.
         try {
