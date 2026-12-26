@@ -497,8 +497,8 @@ async function serveDatabase(event, url) {
   return response;
 }
 
-// Keeps the hashes to recognize cards up to date, for the offline download. Optional: the app has
-// older ones built in.
+// Keeps the hashes to recognize cards up to date, for the offline download. Optional: without them,
+// only photos of cards can't be imported.
 async function cacheRecognition() {
   try {
     const response = await fetch(RECOGNITION_URL);

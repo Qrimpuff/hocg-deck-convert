@@ -99,17 +99,18 @@ pub struct Library {
 }
 
 impl Library {
-    /// With the hashes built in to recognize the cards in photos: the cards newer than this crate
-    /// don't have any.
-    pub fn new(db: &CardsDatabase) -> Self {
-        Self::with_recognition(db, &RecognitionTable::default())
-    }
-
-    /// With the hashes to recognize the cards in photos published with the card database.
+    /// With the hashes to recognize the cards in photos published with the card database (empty
+    /// when they can't be loaded: see [`Self::has_recognition`]).
     pub fn with_recognition(db: &CardsDatabase, recognition: &RecognitionTable) -> Self {
         Self {
             matcher: Arc::new(Matcher::new(hash::HashIndex::new(db, recognition))),
         }
+    }
+
+    /// Whether it has the hashes to recognize the cards in photos. Without them, only the cards of
+    /// screenshots are (see [`Reading::needs_recognition`]).
+    pub fn has_recognition(&self) -> bool {
+        !self.matcher.index.arts.is_empty()
     }
 }
 
@@ -147,6 +148,10 @@ const UNSTACKED_CARDS: usize = 40;
 /// What looks like a photo is the list of a deck builder when at least this much of its cards have
 /// a label.
 const LABELLED: f32 = 0.85;
+
+/// Without the hashes to recognize the cards in photos, the cards found are likely right when they
+/// are at most this far from their illustrations, on average, and certain: in photos, they are not.
+const SCREENSHOT_DIST: u32 = 80;
 
 /// How long the count of the stacks, and a search of the cards that can be seen well, are (see
 /// [`Work`]).
@@ -258,7 +263,8 @@ struct Searched {
 /// page can stay responsive between steps.
 ///
 /// ```ignore
-/// let mut reading = Reading::new(picture, &db);
+/// let library = Library::with_recognition(&db, &recognition);
+/// let mut reading = Reading::with_library(picture, library);
 /// while !reading.step() {}
 /// let cards = reading.cards();
 /// ```
@@ -299,6 +305,8 @@ pub struct Reading {
     missed: Vec<MissedCard>,
     /// it is a photo, and what makes its uncertain cards hard to read
     is_photo: bool,
+    /// all the cards found look a lot like their illustrations
+    is_sharp: bool,
     doubts: Vec<Problem>,
     problems: Vec<Problem>,
     done: bool,
@@ -308,10 +316,6 @@ pub struct Reading {
 }
 
 impl Reading {
-    pub fn new(picture: RgbImage, db: &CardsDatabase) -> Self {
-        Self::with_library(picture, Library::new(db))
-    }
-
     pub fn with_library(picture: RgbImage, library: Library) -> Self {
         Self {
             matcher: library.matcher,
@@ -335,6 +339,7 @@ impl Reading {
             cards: vec![],
             missed: vec![],
             is_photo: false,
+            is_sharp: false,
             doubts: vec![],
             problems: vec![],
             done: false,
@@ -430,6 +435,9 @@ impl Reading {
         if is_read {
             let unread = search.unread().to_vec();
             self.is_photo = search.is_photo();
+            let far: u32 = found.iter().map(|f| f.dist).sum();
+            self.is_sharp =
+                far <= SCREENSHOT_DIST * found.len() as u32 && found.iter().all(|f| !f.uncertain);
             self.doubts = search.doubts().iter().copied().flatten().collect();
             let (mut cards, entries) = in_deck(
                 found_cards(&self.matcher, &search, &searched),
@@ -766,6 +774,13 @@ impl Reading {
         &self.problems
     }
 
+    /// The library doesn't have the hashes to recognize the cards in photos, and this picture needs
+    /// them (when done): most of its cards are likely missing, and some of the ones found are wrong.
+    /// The cards of a sharp screenshot can be told without them, but a few can still be missing.
+    pub fn needs_recognition(&self) -> bool {
+        self.matcher.index.arts.is_empty() && !self.is_sharp
+    }
+
     /// The cards in the picture, row by row (when done).
     pub fn cards(&self) -> &[FoundCard] {
         &self.cards
@@ -896,14 +911,6 @@ fn unturn([x, y, rw, rh]: [f32; 4], turn: Turn, w: f32, h: f32) -> [f32; 4] {
     }
 }
 
-/// The cards in a picture, row by row, all at once. Reading a picture takes about a second for
-/// a screenshot of 1000 x 1000 pixels: larger pictures should be reduced first.
-pub fn read(picture: &RgbImage, db: &CardsDatabase) -> Vec<FoundCard> {
-    let mut reading = Reading::new(picture.clone(), db);
-    while !reading.step() {}
-    reading.cards().to_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,12 +1013,45 @@ mod tests {
     #[test]
     fn reading_with_shared_library_finishes() {
         let db = CardsDatabase::new();
-        let library = Library::new(&db);
+        let library = Library::with_recognition(&db, &RecognitionTable::default());
         let picture = RgbImage::from_pixel(40, 30, image::Rgb([128; 3]));
         let mut reading = Reading::with_library(picture, library.clone());
         assert!(!reading.is_adjusting_angle());
         while !reading.step() {}
         assert!(reading.cards().is_empty());
         assert_eq!(reading.progress(), 1.0);
+    }
+
+    #[test]
+    fn photos_need_the_hashes_to_recognize_cards() {
+        use hocg_fan_sim_assets_model::recognition::{self, RecognitionHashes};
+        use hocg_fan_sim_assets_model::{Card, CardIllustration};
+
+        let img_hash = format!("v3|H32={}|CYM=102030", "A".repeat(91));
+        let illustration = CardIllustration {
+            card_number: "hBP01-001".into(),
+            img_hash: img_hash.clone(),
+            ..Default::default()
+        };
+        let card = Card {
+            card_number: "hBP01-001".into(),
+            illustrations: vec![illustration],
+            ..Default::default()
+        };
+        let db = CardsDatabase::from_iter([("hBP01-001".into(), card)]);
+        let art = matcher::tests::blocks(630, 880, 1);
+        let hashes = RecognitionHashes::of_image(630, 880, art.as_raw());
+        let file = recognition::to_bytes([("hBP01-001", &*img_hash, hashes)]);
+
+        for (file, has_recognition) in [(&file[..], true), (&[], false)] {
+            let recognition = RecognitionTable::parse(file).unwrap();
+            let library = Library::with_recognition(&db, &recognition);
+            assert_eq!(library.has_recognition(), has_recognition);
+            // no card is found
+            let picture = RgbImage::from_pixel(40, 30, image::Rgb([128; 3]));
+            let mut reading = Reading::with_library(picture, library);
+            while !reading.step() {}
+            assert_eq!(reading.needs_recognition(), !has_recognition);
+        }
     }
 }

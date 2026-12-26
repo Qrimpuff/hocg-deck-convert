@@ -12,10 +12,6 @@ use hocg_fan_sim_assets_model::{ArtHash, CardRarity, CardType, CardsDatabase, Im
 #[cfg(test)]
 use image::RgbImage;
 
-/// The file of the hashes to recognize cards in photos of the assets, when it can't be loaded (to
-/// update it, copy the published one).
-pub(crate) const BUILT_IN: &[u8] = include_bytes!("hocg_recognition_v1.bin");
-
 /// Size a card is reduced to before hashing.
 pub const WORK_W: u32 = 68;
 pub const WORK_H: u32 = 96;
@@ -55,10 +51,9 @@ pub struct HashIndex {
 }
 
 impl HashIndex {
-    /// With the hashes to recognize the cards in photos, or the ones built in for the cards that
-    /// don't have any.
+    /// With the hashes to recognize the cards in photos: the cards that don't have any are only
+    /// recognized in screenshots.
     pub fn new(db: &CardsDatabase, recognition: &RecognitionTable) -> Self {
-        let built_in = RecognitionTable::parse(BUILT_IN).unwrap_or_default();
         let mut entries: Vec<Entry> = db
             .values()
             .flat_map(|card| {
@@ -72,8 +67,7 @@ impl HashIndex {
                     // (a photo can be older than a restriction)
                     _ => max.japanese.max(max.english).unwrap_or(u32::MAX).max(4),
                 };
-                let recognition =
-                    (recognition.get(&illust.img_hash)).or_else(|| built_in.get(&illust.img_hash));
+                let recognition = recognition.get(&illust.img_hash);
                 Some(Entry {
                     card_number: illust.card_number.clone(),
                     illustration_idx,

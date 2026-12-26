@@ -69,39 +69,33 @@ fn db_fingerprint(db: &CardsDatabase) -> u64 {
     acc ^ count.wrapping_mul(0x9e3779b97f4a7c15)
 }
 
-/// A [`Library`], the [`db_fingerprint`] it is for, and whether it has the published hashes to
-/// recognize the cards in photos (or only the ones built in).
+/// A [`Library`] with the published hashes to recognize the cards in photos, and the
+/// [`db_fingerprint`] it is for.
 #[derive(Clone)]
 struct CachedLibrary {
     db: u64,
-    is_published: bool,
     library: Library,
 }
 
 /// The library for the card database, with the published hashes to recognize the cards in photos,
-/// loaded the first time (the ones built in are used when they can't be, and it is tried again
-/// for the next picture).
+/// loaded the first time. When they can't be, it doesn't have any, and it is tried again for the
+/// next picture.
 async fn load_library(db: Signal<CardsDatabase>) -> Library {
     let cached = CACHED_LIBRARY.peek().clone();
     let cached = cached.filter(|cached| cached.db == db_fingerprint(&db.peek()));
-    if let Some(cached) = &cached
-        && cached.is_published
-    {
-        return cached.library.clone();
-    }
-    let published = load_recognition().await;
-    if let (Some(cached), None) = (cached, &published) {
+    if let Some(cached) = cached {
         return cached.library;
     }
-    let is_published = published.is_some();
+    let recognition = load_recognition().await.unwrap_or_default();
     // (the database can be a newer one now)
     let db = db.peek();
-    let library = Library::with_recognition(&db, &published.unwrap_or_default());
-    *CACHED_LIBRARY.write() = Some(CachedLibrary {
-        db: db_fingerprint(&db),
-        is_published,
-        library: library.clone(),
-    });
+    let library = Library::with_recognition(&db, &recognition);
+    if library.has_recognition() {
+        *CACHED_LIBRARY.write() = Some(CachedLibrary {
+            db: db_fingerprint(&db),
+            library: library.clone(),
+        });
+    }
     library
 }
 
@@ -262,6 +256,12 @@ const MAX_SIZE: u32 = 1600;
 
 const NO_CARDS: &str = "No cards found in this picture. Make sure card fronts are visible, \
      in focus, and free of glare.";
+/// Without the hashes to recognize the cards in photos: nothing is imported from a photo,
+const NO_RECOGNITION: &str = "Photos can't be recognized right now, because some card data \
+     couldn't be loaded. Check your connection, then try again.";
+/// and the cards of a screenshot that need them are not found.
+const PARTIAL: &str = "Some cards may be missing or wrong, because some card data couldn't be \
+     loaded. Check your connection, then try again.";
 
 /// A card found in a picture.
 #[derive(Debug, Clone, PartialEq)]
@@ -297,6 +297,8 @@ struct Shown {
     /// what makes the picture hard to read, if some cards can be missing
     problems: Vec<Problem>,
     summary: String,
+    /// the hashes to recognize the cards in photos couldn't be loaded
+    is_partial: bool,
     /// whether this picture was added onto an existing deck rather than replacing it
     added: bool,
 }
@@ -771,8 +773,10 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     picture.map(|picture| (picture, library))
                 };
                 let mut problems = vec![];
+                let mut is_partial = false;
                 let imported = match picture {
                     Ok((picture, library)) => {
+                        is_partial = !library.has_recognition();
                         let size = picture.dimensions();
                         let mut reading = Reading::with_library(picture, library);
                         // a little at a time, so the page stays responsive
@@ -797,7 +801,11 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             }
                         }
                         problems = reading.problems().to_vec();
-                        Ok(to_import(reading.cards(), size, &db.read()))
+                        if reading.needs_recognition() {
+                            Err(NO_RECOGNITION.to_string())
+                        } else {
+                            Ok(to_import(reading.cards(), size, &db.read()))
+                        }
                     }
                     Err(e) => Err(e),
                 };
@@ -842,6 +850,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                             cards: imported.cards,
                             problems,
                             summary,
+                            is_partial,
                             added,
                         });
                     }
@@ -919,6 +928,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         shown.as_ref().map_or((&[][..], &[][..], "", false), |r| {
             (&r.cards[..], &r.problems[..], &r.summary, r.added)
         });
+    let is_partial = shown.as_ref().is_some_and(|r| r.is_partial);
     let live_cards = sync_live_cards(cards, &common_deck.read(), added);
     let db_ref = db.read();
     let active_cards: Vec<PictureCard> = live_cards.iter().map(|(c, _)| c.clone()).collect();
@@ -1046,6 +1056,11 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
         }
         if !summary.is_empty() {
             p { class: "help is-success mb-2", "{summary}" }
+        }
+        if is_partial {
+            article { class: "message is-small is-warning picture-review",
+                div { class: "message-body", "{PARTIAL}" }
+            }
         }
 
         if !problems.is_empty() || !review_cards.is_empty() {
@@ -1571,7 +1586,9 @@ mod tests {
     }
 
     /// Reads the pictures of a folder, and prints what is found in each:
-    /// `PICTURES_DIR=<folder> HOCG_CARDS_JSON=<hocg_cards.json> cargo test read_pictures -- --ignored --nocapture`
+    /// `PICTURES_DIR=<folder> HOCG_CARDS_JSON=<hocg_cards.json> HOCG_RECOGNITION=<hocg_recognition_v1.bin> cargo test read_pictures -- --ignored --nocapture`
+    ///
+    /// (with an empty file for `HOCG_RECOGNITION`, they are read like when it can't be loaded)
     ///
     /// The folder can have an `expected.txt`, with the number of cards a picture shows (e.g. the
     /// counters of a deck builder: 50 + 20 + the oshi), a picture per line: `<file name> <cards>`.
@@ -1583,6 +1600,9 @@ mod tests {
             std::fs::File::open(std::env::var("HOCG_CARDS_JSON").unwrap()).unwrap(),
         )
         .unwrap();
+        let recognition = std::fs::read(std::env::var("HOCG_RECOGNITION").unwrap()).unwrap();
+        let recognition = RecognitionTable::parse(&recognition).unwrap();
+        let library = Library::with_recognition(&db, &recognition);
         let dir = std::path::PathBuf::from(std::env::var("PICTURES_DIR").unwrap());
         let expected: std::collections::HashMap<String, u32> =
             std::fs::read_to_string(dir.join("expected.txt"))
@@ -1605,7 +1625,7 @@ mod tests {
             };
             let start = std::time::Instant::now();
             let size = picture.dimensions();
-            let mut reading = Reading::new(picture, &db);
+            let mut reading = Reading::with_library(picture, library.clone());
             while !reading.step() {}
             let imported = to_import(reading.cards(), size, &db);
             let elapsed = start.elapsed();
@@ -1627,6 +1647,9 @@ mod tests {
                 "== {name} {} cards ({kind}, {total} copies{check}) in {elapsed:?}",
                 imported.cards.len(),
             );
+            if reading.needs_recognition() {
+                println!("  ! {NO_RECOGNITION}");
+            }
             for problem in reading.problems() {
                 println!("  ! {}", problem_text(*problem).1);
             }

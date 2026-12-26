@@ -246,7 +246,6 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hocg_fan_sim_assets_model::recognition;
     use image::RgbImage;
 
     #[test]
@@ -267,11 +266,24 @@ mod tests {
 
     #[test]
     fn the_closest_artwork_is_as_far_as_by_its_hash() {
-        let records = crate::hash::BUILT_IN
-            .as_chunks::<{ recognition::RECORD }>()
-            .0;
-        let arts: Vec<ArtHash> = (records.iter().take(41))
-            .filter_map(|record| ArtHash::from_bytes(&record[8..][..art_hash::BYTES]))
+        // artworks with more and more of their squares changed
+        let art = |seed: u32, changed: u32| {
+            let card = RgbImage::from_fn(630, 880, |x, y| {
+                let square = y / 80 * 8 + x / 80;
+                let seed = if square * 37 % 88 < changed { 99 } else { seed };
+                let light = ((square + 1) * (seed * 2 + 7)).wrapping_mul(2_654_435_761) >> 24;
+                image::Rgb([light as u8; 3])
+            });
+            ArtHash::of_image(630, 880, card.as_raw())
+        };
+        let circles = RgbImage::from_fn(630, 880, |x, y| {
+            let far = (x as f32 - 300.0).hypot(y as f32 - 400.0);
+            image::Rgb([(128.0 + 100.0 * (far / 25.0).sin()) as u8; 3])
+        });
+        let circles = ArtHash::of_image(630, 880, circles.as_raw());
+        let arts: Vec<ArtHash> = (0..40)
+            .map(|i| art(i % 4, i / 4 * 5))
+            .chain([art(0, 3), circles])
             .collect();
         let screen = Screen::new(&arts[..40]);
         for art in &arts {
@@ -280,5 +292,9 @@ mod tests {
             assert!(found == closest || closest > Some(300) && found > closest || found.is_none());
             assert!(found.is_some() || closest > Some(300));
         }
+        // (close, and not)
+        let closest = |art| (arts[..40].iter().map(|other| other.dist(art))).min();
+        assert!((1..=300).contains(&closest(&arts[40]).unwrap()));
+        assert!(closest(&arts[41]) > Some(300), "{:?}", closest(&arts[41]));
     }
 }
