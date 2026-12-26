@@ -92,6 +92,9 @@ const MIN_WIDTH: f32 = 40.0;
 const LIKE_TOP: f32 = 0.4;
 /// The same for a copy next to a card that can be seen whole, to be sure that it is one.
 const LIKE_WHOLE: f32 = 0.85;
+/// How certain the artwork of a card must be, with all its cells, to tell that nothing is over it.
+const SEEN_WHOLE: f32 = 14.0;
+const ALL_CELLS: usize = 48;
 /// How far a card of a row can be from the same one found before.
 const SAME_PLACE: f32 = 0.1;
 /// The most copies of a card that are followed.
@@ -866,11 +869,9 @@ impl Shingles {
         drop_unlike(&view, &mut row, &below);
         drop_lone_cheers(&mut row, |cell| is_cheer(matcher, cell));
         // (around cards that are just close to each other, not much is recovered)
-        let end = row.iter().rposition(|c| c.sure).map_or(0, |last| last + 1);
-        let (sure, unknown): (Vec<_>, Vec<_>) = row[..end].iter().partition(|c| c.sure);
-        let new = sure.iter().filter(|c| !c.found).count();
+        let sure = row.iter().filter(|c| c.sure).count();
         let is_first = self.rows.is_empty();
-        if sure.len() < MIN_DIFFERENT || is_first && new < unknown.len().max(1) {
+        if sure < MIN_DIFFERENT || is_first && !is_recovered(&row, found) {
             return false;
         }
         follow_whole(integral, matcher, &mut row, found);
@@ -1521,40 +1522,97 @@ fn drop_unlike(view: &View, row: &mut [Cell], below: &[Rect]) {
     }
 }
 
+/// Whether all the artwork of a card of a row can be seen, and is surely the one of a card.
+fn is_all_seen(cell: &Cell, card: usize) -> bool {
+    (cell.looks.first())
+        .is_some_and(|l| l.card == card && l.cells == ALL_CELLS && l.certainty >= SEEN_WHOLE)
+}
+
+/// Whether enough of a row was recovered, next to what was not. Some of its cards can be seen whole,
+/// and were found without it: at least about half as many others are needed too (an uncertain one
+/// only tells something as a copy of the card before it).
+fn is_recovered(row: &[Cell], found: &[Found]) -> bool {
+    let sure: Vec<&Cell> = row.iter().filter(|c| c.sure).collect();
+    let end = row.iter().rposition(|c| c.sure).map_or(0, |last| last + 1);
+    let unknown = end - sure.len();
+    let recovered = sure.iter().filter(|c| !c.found).count();
+    let is_whole = |c: &Cell| found_at(found, &c.rect).any(Found::is_whole);
+    let card = |c: &Cell| c.looks.first().map(|look| look.card);
+    let is_new = |i: &usize| {
+        let cell = sure[*i];
+        let is_copy = *i > 0 && card(sure[*i - 1]) == card(cell);
+        !cell.found && !is_whole(cell) && (!cell.uncertain || is_copy)
+    };
+    let new = (0..sure.len()).filter(is_new).count();
+    recovered >= unknown.max(1) && 2 * new > unknown
+}
+
+/// The cards found at the place of a card of a row.
+fn found_at<'a>(found: &'a [Found], r: &'a Rect) -> impl Iterator<Item = &'a Found> {
+    (found.iter()).filter(|f| center_dist(&f.rect, r) < SAME_PLACE * r.w)
+}
+
 /// Follows the copies fanned out from under the cards that can be seen whole: what can be seen of
 /// each one looks the same as that part of the card, which tells more than its artwork (e.g. a side
 /// without a drawing).
+///
+/// In a blurry photo, only the artwork can tell that nothing is over the top one: the cards next to
+/// it that were recognized as another one, with the ones next to them, are corrected, but none is
+/// added.
 fn follow_whole(integral: &Integral, matcher: &Matcher, row: &mut Vec<Cell>, found: &[Found]) {
     let mut i = 0;
     while i + 1 < row.len() {
         let top = i;
         i += 1;
         let r = &row[top].rect;
-        let whole = (found.iter())
-            .filter(|f| center_dist(&f.rect, r) < SAME_PLACE * r.w)
-            .find(|f| f.is_whole());
+        let artworks = matcher.artworks();
+        let card = |f: &Found| artworks.card(&matcher.index.entries[f.entry].card_number);
+        let is_seen = |f: &Found| {
+            let is_sure = !f.uncertain && f.covered.is_none();
+            is_sure && is_all_seen(&row[top], card(f))
+        };
+        let whole = found_at(found, r).find(|f| f.is_whole() || is_seen(f));
         let Some(whole) = whole.filter(|_| row[top].sure) else {
             continue;
         };
         let look = Look {
-            card: (matcher.artworks()).card(&matcher.index.entries[whole.entry].card_number),
+            card: card(whole),
             entry: whole.entry,
             ..row[top].looks[0]
         };
-        let whole = whole.rect;
+        let (whole, is_whole) = (whole.rect, whole.is_whole());
         // where a copy looks the most like it, about at this place
         let copy = |x: f32, over: &Rect| {
-            let like = |shift: f32| {
+            let like = |(dx, dy): (f32, f32)| {
                 let r = Rect {
-                    x: x + shift * whole.w,
+                    x: x + dx * whole.w,
+                    y: whole.y + dy * whole.w,
                     ..whole
                 };
                 Some((strip_likeness(integral, &whole, &r, over)?, r))
             };
-            let tries = [-0.03, -0.015, 0.0, 0.015, 0.03].into_iter();
+            // (cards laid by hand are not all at the same height)
+            let tries = (-4..=4).flat_map(|y| (-2..=2).map(move |x| (x, y)));
+            let tries = tries.map(|(x, y)| (x as f32 * 0.015, y as f32 * 0.02));
             let best = (tries.filter_map(like)).max_by(|a, b| a.0.total_cmp(&b.0));
             best.filter(|best| best.0 >= LIKE_WHOLE).map(|(_, r)| r)
         };
+        if !is_whole {
+            while let Some(cell) = row.get(i)
+                && cell.sure
+                && !cell.found
+                && !cell.alone
+                && let Some(rect) = copy(cell.rect.x, &row[i - 1].hides)
+            {
+                if cell.looks[0].card != look.card {
+                    row[i].rect = rect;
+                    row[i].looks = vec![Look { rect, ..look }];
+                    (row[i].all, row[i].uncertain) = (true, false);
+                }
+                i += 1;
+            }
+            continue;
+        }
         let next = &row[top + 1];
         let Some(first) = copy(next.rect.x, &row[top].hides).filter(|_| !next.found) else {
             continue;
@@ -2008,10 +2066,10 @@ mod tests {
 
     #[test]
     fn the_copies_of_a_card_seen_whole_are_followed() {
-        // 3 copies under a card at its left, then another card
+        // 3 copies under a card at its left (the last one a bit lower), then another card
         let cards = [
             (40, 50, 7),
-            (190, 50, 1),
+            (190, 57, 1),
             (220, 50, 1),
             (250, 50, 1),
             (280, 50, 1),
@@ -2040,6 +2098,63 @@ mod tests {
         let mut covered = found(cards[4]);
         covered.uncertain = true;
         assert_eq!(follow(&[covered]).len(), row.len());
+    }
+
+    #[test]
+    fn the_copies_of_a_card_of_a_blurry_photo_are_corrected() {
+        // 2 copies under a card at its left (the last one a bit lower), then the table
+        let cards = [(190, 57, 1), (220, 50, 1), (250, 50, 1)];
+        let integral = Integral::new(&picture(500, 300, &cards));
+        let matcher = matcher(10);
+        let mut top = cell(250, 1, true);
+        top.looks[0].cells = ALL_CELLS;
+        top.looks[0].certainty = 20.0;
+        let mut row = vec![top, cell(220, 4, true), cell(190, 4, true)];
+        row[1].alone = false;
+        row[2].alone = false;
+        row.push(cell(160, 4, false));
+        let mut blurry = found(cards[2]);
+        blurry.dist = 120;
+        let follow = |mut row: Vec<Cell>| {
+            follow_whole(&integral, &matcher, &mut row, &[blurry.clone()]);
+            row.iter().map(|c| c.looks[0].entry).collect::<Vec<_>>()
+        };
+        // (none is added)
+        assert_eq!(follow(row.clone()), [1, 1, 1, 4]);
+        // (a card that can be told alone is kept)
+        let mut alone = row.clone();
+        alone[1].alone = true;
+        assert_eq!(follow(alone), [1, 4, 4, 4]);
+        // (all of its artwork must be seen)
+        row[0].looks[0].cells = 40;
+        assert_eq!(follow(row), [1, 4, 4, 4]);
+    }
+
+    #[test]
+    fn cards_apart_do_not_make_a_row() {
+        // cards that can be seen whole, with things that look like others between them
+        let whole = [(40, 50, 1), (240, 50, 2), (440, 50, 3)].map(found);
+        let mut first = cell(40, 1, true);
+        first.found = true;
+        let mut other = cell(540, 8, true);
+        other.uncertain = true;
+        let mut row = vec![
+            first,
+            cell(140, 8, false),
+            cell(240, 2, true),
+            cell(340, 9, false),
+            cell(440, 3, true),
+            other,
+        ];
+        assert!(!is_recovered(&row, &whole));
+        // (nor with only one that looks like a copy)
+        let mut copy = cell(540, 3, true);
+        copy.uncertain = true;
+        row[5] = copy.clone();
+        assert!(!is_recovered(&row, &whole));
+        // (but the copies of a card can all be uncertain)
+        row.push(copy);
+        assert!(is_recovered(&row, &whole));
     }
 
     #[test]
