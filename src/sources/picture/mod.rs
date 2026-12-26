@@ -6,9 +6,13 @@
 
 mod camera;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use dioxus::logger::tracing::debug;
 use dioxus::prelude::*;
 use futures::StreamExt;
+use futures::channel::oneshot;
 use futures::future::{Either, select};
 use gloo::events::{EventListener, EventListenerOptions};
 use gloo::timers::future::TimeoutFuture;
@@ -93,15 +97,57 @@ struct CachedLibrary {
     incomplete: Option<Loaded>,
 }
 
-/// The library for the card database, with all that recognizes cards, loaded the first time. What
-/// can't be loaded is tried again for the next picture: photos can be read with the hashes or with
-/// the networks and their codes.
-async fn load_library(db: Signal<CardsDatabase>) -> Library {
-    load_library_inner(db, true).await
+thread_local! {
+    /// Waiters for an in-flight full [`load_library`] download, keyed by [`db_fingerprint`].
+    /// Prevents a second download of the networks and codes (~7 MB on first use) if the user
+    /// closes the camera, restarts it, or switches to picture import while they are still loading.
+    static IN_FLIGHT_LIBRARY: RefCell<HashMap<u64, Vec<oneshot::Sender<Library>>>> =
+        RefCell::new(HashMap::new());
 }
 
-/// The library for the live camera: only the published recognition hashes (never downloading or
-/// waiting for the photo networks), while reusing anything picture import already cached.
+/// The library for the card database, with all that recognizes cards, loaded the first time (about
+/// 7 MB for the networks, codes and hashes). What can't be loaded is tried again on a later use:
+/// photos can be read with the hashes or with the networks and their codes.
+async fn load_library(db: Signal<CardsDatabase>) -> Library {
+    let fp = db_fingerprint(&db.peek());
+    if let Some(cached) = CACHED_LIBRARY
+        .peek()
+        .clone()
+        .filter(|cached| cached.db == fp && cached.incomplete.is_none())
+    {
+        return cached.library;
+    }
+    let (tx, rx) = oneshot::channel();
+    let is_leader = IN_FLIGHT_LIBRARY.with(|slot| {
+        let mut map = slot.borrow_mut();
+        if let Some(waiters) = map.get_mut(&fp) {
+            waiters.push(tx);
+            false
+        } else {
+            map.insert(fp, vec![tx]);
+            true
+        }
+    });
+    if is_leader {
+        wasm_bindgen_futures::spawn_local(async move {
+            let library = load_library_inner(db, true).await;
+            let waiters = IN_FLIGHT_LIBRARY
+                .with(|slot| slot.borrow_mut().remove(&fp))
+                .unwrap_or_default();
+            for waiter in waiters {
+                let _ = waiter.send(library.clone());
+            }
+        });
+    }
+    match rx.await {
+        Ok(library) => library,
+        Err(_) => load_library_inner(db, true).await,
+    }
+}
+
+/// The library for the live camera on startup: only the published recognition hashes, so the
+/// camera becomes usable right away while the networks and codes (about 7 MB on first use) load
+/// in the background via [`load_library`]. Reuses anything picture import already cached.
 async fn load_camera_library(db: Signal<CardsDatabase>) -> Library {
     load_library_inner(db, false).await
 }
