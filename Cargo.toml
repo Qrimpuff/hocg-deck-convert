@@ -6,7 +6,11 @@ publish = false
 license = "MIT"
 edition = "2024"
 
+[workspace]
+members = ["picture"]
+
 [dependencies]
+hocg-deck-convert-picture = { path = "picture" }
 hocg-fan-sim-assets-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-assets" }
 hocg-fan-sim-prices-model = { git = "https://github.com/Qrimpuff/hocg-fan-sim-prices" }
 
@@ -15,7 +19,7 @@ bitflags = "2.13.2"
 dioxus = { version = "0.7.10", features = ["web", "router"] }
 dioxus-sdk-time = "0.7.0"
 futures = "0.3.34"
-gloo = "0.13.0"
+gloo = { version = "0.13.0", features = ["futures"] }
 icu_time = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # only the codecs the proxy sheets use: no default features, they bring every other format
 image = { version = "0.25.10", default-features = false, features = ["webp"] }
@@ -52,7 +56,30 @@ web-sys = { version = "0.3.107", features = [
     "MediaQueryList",
     "Cache",
     "CacheStorage",
+    "Blob",
+    "CanvasRenderingContext2d",
+    "ClipboardEvent",
+    "DataTransfer",
+    "DataTransferItem",
+    "DataTransferItemList",
+    "Document",
+    "DragEvent",
+    "File",
+    "FileList",
+    "HtmlCanvasElement",
+    "HtmlInputElement",
+    "ColorSpaceConversion",
+    "ImageBitmap",
+    "ImageBitmapOptions",
+    "ImageData",
+    "MessageChannel",
+    "MessagePort",
+    "Url",
 ] }
+
+[dev-dependencies]
+# to read test pictures
+image = { version = "0.25.10", default-features = false, features = ["webp", "png", "jpeg"] }
 
 [profile]
 
@@ -66,10 +93,31 @@ inherits = "dev"
 [profile.android-dev]
 inherits = "dev"
 
+# reading pictures is several times slower when optimized for size, for little size
+[profile.dev.package.hocg-deck-convert-picture]
+opt-level = 2
+
+[profile.dev.package.hocg-fan-sim-assets-model]
+opt-level = 2
+
+[profile.wasm-dev.package.hocg-deck-convert-picture]
+opt-level = 2
+
+[profile.wasm-dev.package.hocg-fan-sim-assets-model]
+opt-level = 2
+
+[profile.release.package.hocg-deck-convert-picture]
+opt-level = 3
+
+[profile.release.package.hocg-fan-sim-assets-model]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"
 debug = false
-lto = true
+# (with it, everything is optimized again for size at the end: the loops that read pictures would not
+# use SIMD, and take half as long again)
+lto = false
 codegen-units = 1
 panic = "abort"
 incremental = false
