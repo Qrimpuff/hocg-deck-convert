@@ -1,4 +1,4 @@
-//! Recognition of a card held in front of a camera, in a frame: the cards it looks like most,
+﻿//! Recognition of a card held in front of a camera, in a frame: the cards it looks like most,
 //! frame after frame.
 //!
 //! The card is where the frame is, more or less (a hand moves): the frame is moved onto the sides
@@ -12,11 +12,16 @@ use std::sync::Arc;
 use image::RgbImage;
 
 use crate::Library;
+use crate::crop::{Colors, INSIDE, MARGIN, Mask, SQUARES};
 use crate::edges::{Edges, hypotheses};
 use crate::hash;
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, ART_ACCEPT, Found, Matcher, SAME_LAYOUT};
-use crate::rect::Rect;
+use crate::photo::Networks;
+use crate::placer::AROUND;
+use crate::quad::Quad;
+use crate::reader::{Scores, Told};
+use crate::rect::{CARD_RATIO, Rect};
 
 /// The frames averaged.
 const FRAMES: usize = 5;
@@ -74,6 +79,29 @@ const SURE_FRAMES: usize = 2;
 /// Maximum averaged score penalty tolerated to prefer a more common printing of the same layout
 /// (scaled down at low scores, matching [`crate::matcher::common_margin`]).
 const COMMON_SCORE: f32 = 0.10;
+/// Iterative corner-placement tries for the placer network, stopping early when corners move less
+/// than `PLACER_FAR` card widths.
+const PLACER_TRIES: usize = 2;
+const PLACER_FAR: f32 = 0.1;
+/// Minimum reader confidence (`Told::chance`) and log-likelihood margin (`Told::margin`) to accept
+/// a network match as sure in live camera. Stricter than photo's `0.85` because live camera has no
+/// finder mask confirming that a card is present; at `chance >= 0.996` (`logit >= 5.52`),
+/// `Reader::tell` mathematically requires both a wide margin (`>= 6.5`, ~665x over #2) and a score
+/// strictly above the "not a card" baseline (`best - none >= +2.2`).
+const NET_SURE: f32 = 0.996;
+const NET_MARGIN: f32 = 6.5;
+/// Minimum reader confidence (`Told::chance`) to surface unconfirmed guesses from the network.
+const NET_SHOWN: f32 = 0.45;
+/// Minimum fraction of the placed card interior that must lie inside the captured frame.
+const NET_MIN_SEEN: f32 = 0.45;
+/// If placer's upside-down logit has magnitude below this and the first orientation wasn't sure,
+/// also check the opposite orientation.
+const FLIP_UNCERTAIN: f32 = 2.0;
+
+#[inline]
+fn is_net_sure(told: Told) -> bool {
+    told.chance >= NET_SURE && told.margin >= NET_MARGIN
+}
 
 /// Score tolerance for preferring a more common printing of the same layout at a given best score.
 #[inline]
@@ -98,17 +126,19 @@ type Frame = Vec<(usize, f32)>;
 
 /// Where a card was found in the last frame, and whether it was upside down (180 degrees).
 #[derive(Debug, Clone, Copy)]
-struct Last {
-    rect: Rect,
-    upside_down: bool,
+enum Last {
+    Hash { rect: Rect, upside_down: bool },
+    Net { quad: Quad, upside_down: bool },
 }
 
 /// The recognition of the card in a frame, frame after frame.
 pub struct Lens {
     matcher: Arc<Matcher>,
+    nets: Option<Arc<Networks>>,
     /// the guesses of the last frames, the latest first
     frames: VecDeque<Frame>,
-    /// the entries found by the matcher in the last frames (if not uncertain), the latest first
+    /// the entries found by the matcher or reader in the last frames (if not uncertain), the
+    /// latest first
     found: VecDeque<Option<usize>>,
     /// where the card was found in the last frame: looked at first (a card held still is
     /// found there right away)
@@ -116,14 +146,30 @@ pub struct Lens {
 }
 
 impl Lens {
-    /// Creates a lens reusing precomputed card hashes and lookup tables.
+    /// Creates a lens reusing precomputed card hashes and lookup tables (and networks, if loaded).
     pub fn with_library(library: Library) -> Self {
         Self {
             matcher: library.matcher,
+            nets: library.nets,
             frames: VecDeque::new(),
             found: VecDeque::new(),
             last: None,
         }
+    }
+
+    /// Upgrades (or replaces) the library used by this lens, e.g. once the neural networks finish
+    /// loading in the background. Preserves frame history when the hash matcher is unchanged.
+    pub fn set_library(&mut self, library: Library) {
+        if !Arc::ptr_eq(&self.matcher, &library.matcher) {
+            self.clear();
+            self.matcher = library.matcher;
+        }
+        self.nets = library.nets;
+    }
+
+    /// Whether this lens has the neural networks ready to fall back on when hashes are unsure.
+    pub fn has_networks(&self) -> bool {
+        self.nets.is_some()
     }
 
     /// Forgets the last frames (e.g. once a card is added, for the next one).
@@ -184,7 +230,10 @@ impl Lens {
                 .as_ref()
                 .is_some_and(|(f, close, _)| !f.uncertain && *close < GOOD)
         };
-        let prefer_flipped = self.last.is_some_and(|l| l.upside_down);
+        let prefer_flipped = match self.last {
+            Some(Last::Hash { upside_down, .. } | Last::Net { upside_down, .. }) => upside_down,
+            None => false,
+        };
         let orientations = if prefer_flipped {
             [true, false]
         } else {
@@ -219,13 +268,15 @@ impl Lens {
                 }
             }
         };
+        let mut colors: Option<Colors> = None;
+        let mut net_best: Option<NetResult> = None;
         for place in 0..6 {
             if is_good(&found) {
                 break;
             }
             if place == 0 {
-                if let Some(last) = self.last {
-                    try_rect(last.rect, last.upside_down, &mut flipped_img, &mut found);
+                if let Some(Last::Hash { rect, upside_down }) = self.last {
+                    try_rect(rect, upside_down, &mut flipped_img, &mut found);
                 }
                 continue;
             }
@@ -237,7 +288,34 @@ impl Lens {
                     snapped = Some(sides);
                     vec![sides, frame]
                 }
-                2 => off(&OFF),
+                2 => {
+                    // If the previous frame was matched by the networks (e.g. a tilted or foil
+                    // card held steady), try placer+reader at its quad right after Stage 1 hashes
+                    // so we confirm frame 2 fast without burning hash stages 2..5.
+                    if let Some(nets) = self.nets.as_deref()
+                        && let Some(Last::Net { quad, upside_down }) = self.last
+                        && !found.as_ref().is_some_and(|(f, _, _)| !f.uncertain)
+                    {
+                        let cols = colors.get_or_insert_with(|| Colors::new(picture));
+                        if let Some(res) =
+                            net_try(nets, cols, (pw, ph), frame_box, quad, Some(upside_down))
+                        {
+                            if is_net_sure(res.told) {
+                                let kept = net_frame(&res.scores, res.told);
+                                return (
+                                    kept,
+                                    Some(res.told.entry),
+                                    Some(Last::Net {
+                                        quad: res.quad,
+                                        upside_down: res.upside_down,
+                                    }),
+                                );
+                            }
+                            net_best = Some(res);
+                        }
+                    }
+                    off(&OFF)
+                }
                 3 => off(&FAR),
                 4 => {
                     let edges = edges.get_or_insert_with(|| Edges::new(picture));
@@ -293,12 +371,62 @@ impl Lens {
                 ))
             );
         }
+        let hash_sure = found
+            .as_ref()
+            .filter(|(f, _, _)| !f.uncertain)
+            .map(|(f, _, _)| f.entry);
+        // Only run the neural networks when hashes did not get a sure match.
+        if hash_sure.is_none()
+            && let Some(nets) = self.nets.as_deref()
+        {
+            let cols = colors.get_or_insert_with(|| Colors::new(picture));
+            // Only try `on_edges` as a second start when it's meaningfully smaller/shifted from
+            // `frame` (avoids burning extra CNN passes on empty frames).
+            let second_start = on_edges.filter(|r| {
+                let (cx, cy) = r.at(0.0, 0.0);
+                let (fx, fy) = frame.at(0.0, 0.0);
+                r.h < h * 0.85 || (cx - fx).hypot(cy - fy) > w * 0.15
+            });
+            for rect in [Some(frame), second_start].into_iter().flatten() {
+                if let Some(res) =
+                    net_try(nets, cols, (pw, ph), frame_box, Quad::of_rect(&rect), None)
+                    && net_best
+                        .as_ref()
+                        .is_none_or(|b| res.told.chance > b.told.chance)
+                {
+                    net_best = Some(res);
+                }
+                if net_best.as_ref().is_some_and(|r| is_net_sure(r.told)) {
+                    break;
+                }
+            }
+            if let Some(res) = net_best.as_ref()
+                && is_net_sure(res.told)
+            {
+                let kept = net_frame(&res.scores, res.told);
+                return (
+                    kept,
+                    Some(res.told.entry),
+                    Some(Last::Net {
+                        quad: res.quad,
+                        upside_down: res.upside_down,
+                    }),
+                );
+            }
+        }
         // the guesses: on the card found (in its orientation), or else on the sides found and the
         // likeliest card on edges (both upright and upside down)
-        let last = found.as_ref().map(|(f, _, upside_down)| Last {
-            rect: f.rect,
-            upside_down: *upside_down,
-        });
+        let last = match (&found, &net_best) {
+            (Some((f, _, upside_down)), _) => Some(Last::Hash {
+                rect: f.rect,
+                upside_down: *upside_down,
+            }),
+            (None, Some(res)) if res.told.chance >= NET_SHOWN => Some(Last::Net {
+                quad: res.quad,
+                upside_down: res.upside_down,
+            }),
+            _ => None,
+        };
         let hashes: Vec<_> = match &found {
             Some((f, _, upside_down)) => {
                 let target_img = if *upside_down {
@@ -325,9 +453,7 @@ impl Lens {
                     .collect()
             }
         };
-        let sure = found
-            .filter(|(f, _, _)| !f.uncertain)
-            .map(|(f, _, _)| f.entry);
+        let sure = hash_sure;
         let mut kept: Frame = Vec::with_capacity(KEPT + 1);
         let mut worst = f32::MAX;
         for (i, e) in entries.iter().enumerate() {
@@ -353,6 +479,12 @@ impl Lens {
                     worst = kept[KEPT - 1].1;
                 }
             }
+        }
+        if let Some(res) = net_best
+            && res.told.chance >= NET_SHOWN
+        {
+            let net_kept = net_frame(&res.scores, res.told);
+            kept = merge_frames(kept, net_kept);
         }
         (kept, sure, last)
     }
@@ -431,6 +563,166 @@ impl Lens {
             })
             .collect()
     }
+}
+
+/// Result of placing and reading a card with the neural networks.
+struct NetResult {
+    quad: Quad,
+    upside_down: bool,
+    scores: Scores,
+    told: Told,
+}
+
+/// Mask of the card interior (`(u, v) in 0..1`) that lies inside the picture `(pw, ph)`.
+fn quad_mask(quad: &Quad, (pw, ph): (f32, f32), margin: f32) -> Mask {
+    let places = quad.places();
+    let (w, h) = SQUARES;
+    let tall = 2.0 * margin * CARD_RATIO;
+    std::array::from_fn(|i| {
+        let u = ((i % w) as f32 + 0.5) / w as f32 * (1.0 + 2.0 * margin) - margin;
+        let v = ((i / w) as f32 + 0.5) / h as f32 * (1.0 + tall) - tall / 2.0;
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            return false;
+        }
+        let (x, y) = places.at(u, v);
+        (0.0..pw).contains(&x) && (0.0..ph).contains(&y)
+    })
+}
+
+/// Whether a quad placed by the network looks like a real card inside the frame (convex, right
+/// proportions, not tiny noise or a neighbor card).
+fn valid_quad(quad: &Quad, frame_box: [f32; 4]) -> bool {
+    let [a, b, c, d] = quad.0;
+    let cross = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| {
+        (q.0 - p.0) * (r.1 - q.1) - (q.1 - p.1) * (r.0 - q.0)
+    };
+    if cross(a, b, c) <= 0.0
+        || cross(b, c, d) <= 0.0
+        || cross(c, d, a) <= 0.0
+        || cross(d, a, b) <= 0.0
+    {
+        return false;
+    }
+    let far = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0).hypot(p.1 - q.1);
+    let (top, right, bottom, left) = (far(a, b), far(b, c), far(c, d), far(d, a));
+    if top.min(bottom) < 0.4 * top.max(bottom) || left.min(right) < 0.4 * left.max(right) {
+        return false;
+    }
+    let r = quad.rect();
+    let fh = frame_box[3];
+    let ratio = r.w / r.h.max(1.0);
+    in_frame(&r, frame_box)
+        && (SMALLEST * 0.85 * fh..=1.35 * fh).contains(&r.h)
+        && (0.45..=1.05).contains(&ratio)
+}
+
+/// Places a card from `start` with `placer` and reads it with `reader`.
+fn net_try(
+    nets: &Networks,
+    colors: &Colors,
+    size: (f32, f32),
+    frame_box: [f32; 4],
+    start: Quad,
+    hint_upside_down: Option<bool>,
+) -> Option<NetResult> {
+    let mut quad = start;
+    let mut ud_logit = 0.0f32;
+    for _ in 0..PLACER_TRIES {
+        let around = quad_mask(&quad, size, AROUND);
+        let cut = colors.cut(&quad, AROUND);
+        let (next, ud) = nets.placer.place(&cut, &around, &quad);
+        let away = next
+            .0
+            .iter()
+            .zip(&quad.0)
+            .map(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1))
+            .fold(0.0, f32::max);
+        let w = quad.rect().w.max(1.0);
+        quad = next;
+        ud_logit = ud;
+        if away <= PLACER_FAR * w {
+            break;
+        }
+    }
+    if !valid_quad(&quad, frame_box) {
+        return None;
+    }
+    let mask = quad_mask(&quad, size, MARGIN);
+    let seen = mask.iter().filter(|&&s| s).count() as f32 / INSIDE as f32;
+    if seen < NET_MIN_SEEN {
+        return None;
+    }
+    let cut = colors.cut(&quad, MARGIN);
+    let first_ud = match hint_upside_down {
+        Some(hint) if ud_logit.abs() < 0.5 => hint,
+        _ => ud_logit > 0.0,
+    };
+    let mut scores = nets.reader.look(&cut, &mask, first_ud);
+    let mut told = nets.reader.tell(&scores, seen);
+    let mut used_ud = first_ud;
+    if !is_net_sure(told) && ud_logit.abs() < FLIP_UNCERTAIN {
+        let alt_scores = nets.reader.look(&cut, &mask, !first_ud);
+        let alt_told = nets.reader.tell(&alt_scores, seen);
+        if alt_told.chance > told.chance {
+            scores = alt_scores;
+            told = alt_told;
+            used_ud = !first_ud;
+        }
+    }
+    Some(NetResult {
+        quad,
+        upside_down: used_ud,
+        scores,
+        told,
+    })
+}
+
+/// Converts reader log-scores into `Lens`'s distance-like `Frame` scale (0 = exact, < 1.3 = shown).
+fn net_frame(scores: &Scores, told: Told) -> Frame {
+    let best = scores.of[told.card];
+    let base = if is_net_sure(told) {
+        0.25 + 0.5 * (1.0 - told.chance)
+    } else if told.chance >= NET_SHOWN {
+        let t = ((told.chance - NET_SHOWN) / (NET_SURE - NET_SHOWN)).clamp(0.0, 1.0);
+        1.25 - 0.60 * t
+    } else {
+        1.45
+    };
+    let mut kept: Frame = Vec::with_capacity(KEPT + 1);
+    let mut worst = f32::MAX;
+    for (card, &score) in scores.of.iter().enumerate() {
+        if score == f32::MIN {
+            continue;
+        }
+        let s = (base + (best - score).max(0.0) * 0.08).min(ABSENT);
+        if s < worst || kept.len() < KEPT {
+            let entry = scores.entries[card] as usize;
+            let pos = kept.partition_point(|&(_, v)| v <= s);
+            kept.insert(pos, (entry, s));
+            if kept.len() > KEPT {
+                kept.pop();
+            }
+            if kept.len() == KEPT {
+                worst = kept[KEPT - 1].1;
+            }
+        }
+    }
+    kept
+}
+
+/// Merges two candidate lists, keeping the lower score for each entry and the top `KEPT` overall.
+fn merge_frames(mut a: Frame, b: Frame) -> Frame {
+    let mut by_entry: HashMap<usize, f32> = a.drain(..).collect();
+    for (entry, score) in b {
+        by_entry
+            .entry(entry)
+            .and_modify(|s| *s = s.min(score))
+            .or_insert(score);
+    }
+    let mut merged: Frame = by_entry.into_iter().collect();
+    merged.sort_by(|x, y| x.1.total_cmp(&y.1).then_with(|| x.0.cmp(&y.0)));
+    merged.truncate(KEPT);
+    merged
 }
 
 /// A card found must be in the frame (more or less): not another card beside it.
@@ -536,6 +828,7 @@ mod tests {
     fn test_lens(entries: Vec<Entry>) -> Lens {
         Lens {
             matcher: Arc::new(Matcher::new(test_index(entries))),
+            nets: None,
             frames: VecDeque::new(),
             found: VecDeque::new(),
             last: None,
@@ -762,7 +1055,13 @@ mod tests {
         let guesses = lens.look(&scene, frame_box, 3);
         assert_eq!(guesses[0].card_number, "OPP-001");
         assert!(guesses[0].sure);
-        assert!(lens.last.is_some_and(|l| l.upside_down));
+        assert!(matches!(
+            lens.last,
+            Some(Last::Hash {
+                upside_down: true,
+                ..
+            })
+        ));
 
         // Transition back to an upright card smoothly
         let mut upright_scene = RgbImage::from_pixel(325, 416, image::Rgb([30, 30, 35]));
@@ -771,7 +1070,13 @@ mod tests {
         let guesses = lens.look(&upright_scene, frame_box, 3);
         assert_eq!(guesses[0].card_number, "OWN-002");
         assert!(guesses[0].sure);
-        assert!(lens.last.is_some_and(|l| !l.upside_down));
+        assert!(matches!(
+            lens.last,
+            Some(Last::Hash {
+                upside_down: false,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -861,6 +1166,92 @@ mod tests {
         assert!(g[0].sure);
     }
 
+    #[test]
+    fn valid_quad_accepts_tilted_card_and_rejects_degenerate_quads() {
+        let frame = [50.0, 50.0, 229.0, 320.0];
+        // Upright card in frame
+        assert!(valid_quad(
+            &Quad::of_rect(&Rect::upright(50.0, 50.0, 229.0, 320.0)),
+            frame
+        ));
+        // 15-degree tilted card in frame
+        assert!(valid_quad(
+            &Quad::of_rect(&Rect {
+                a: 15.0,
+                ..Rect::upright(50.0, 50.0, 229.0, 320.0)
+            }),
+            frame
+        ));
+        // Self-intersecting / bow-tie quad
+        assert!(!valid_quad(
+            &Quad([(50.0, 50.0), (279.0, 370.0), (279.0, 50.0), (50.0, 370.0)]),
+            frame
+        ));
+        // Tiny collapsed quad (smaller than SMALLEST * 0.85 * frame height)
+        assert!(!valid_quad(
+            &Quad::of_rect(&Rect::upright(120.0, 140.0, 60.0, 84.0)),
+            frame
+        ));
+        // Wildly stretched non-card aspect ratio
+        assert!(!valid_quad(
+            &Quad::of_rect(&Rect::upright(50.0, 50.0, 300.0, 200.0)),
+            frame
+        ));
+    }
+
+    #[test]
+    fn net_frame_maps_sure_and_empty_reader_scores() {
+        let scores = Scores {
+            of: vec![12.0, 4.0, 2.0],
+            entries: vec![10, 20, 30],
+        };
+        let sure_told = Told {
+            card: 0,
+            entry: 10,
+            chance: 0.998,
+            margin: 8.0,
+        };
+        assert!(is_net_sure(sure_told));
+        let frame = net_frame(&scores, sure_told);
+        assert_eq!(frame[0].0, 10);
+        assert!(frame[0].1 < 0.3);
+        assert!(frame[1].1 > frame[0].1 + 0.5);
+
+        // Low-chance (empty/noise) reader output stays above camera's SHOWN (1.3) cutoff.
+        let empty_told = Told {
+            card: 0,
+            entry: 10,
+            chance: 0.15,
+            margin: 1.0,
+        };
+        assert!(!is_net_sure(empty_told));
+        let frame = net_frame(&scores, empty_told);
+        assert!(frame[0].1 > 1.3);
+    }
+
+    #[test]
+    fn set_library_preserves_history_when_matcher_shared_and_clears_when_replaced() {
+        use hocg_fan_sim_assets_model::CardsDatabase;
+        use hocg_fan_sim_assets_model::recognition::RecognitionTable;
+
+        let db = CardsDatabase::new();
+        let lib1 = Library::with_recognition(&db, &RecognitionTable::default());
+        let mut lens = Lens::with_library(lib1.clone());
+        assert!(!lens.has_networks());
+        lens.frames.push_front(vec![(0, 0.4)]);
+        lens.found.push_front(Some(0));
+
+        // Same Arc<Matcher> preserves frame history.
+        lens.set_library(lib1);
+        assert_eq!(lens.frames.len(), 1);
+
+        // Distinct Library clears frame history to avoid stale entry indices.
+        let lib2 = Library::with_recognition(&db, &RecognitionTable::default());
+        lens.set_library(lib2);
+        assert!(lens.frames.is_empty());
+        assert!(lens.found.is_empty());
+    }
+
     /// Looks at the cards found in the photos of folders, in frames a bit off them (as held in
     /// front of a camera), and prints how often the card is the best guess, or in the top 5:
     /// `LENS_DIRS=<folder>;<folder> HOCG_CARDS_JSON=<hocg_cards.json>
@@ -878,7 +1269,17 @@ mod tests {
         .unwrap();
         let rec_bytes = std::fs::read(std::env::var("HOCG_RECOGNITION").unwrap()).unwrap();
         let table = RecognitionTable::parse(&rec_bytes).unwrap();
-        let library = Library::with_recognition(&db, &table);
+        let mut library = Library::with_recognition(&db, &table);
+        if let (Ok(net_path), Ok(code_path)) = (
+            std::env::var("HOCG_NETWORKS"),
+            std::env::var("HOCG_CARD_CODES"),
+        ) {
+            let nets = std::fs::read(net_path).unwrap();
+            let codes_bytes = std::fs::read(code_path).unwrap();
+            let codes =
+                hocg_fan_sim_assets_model::card_codes::CardCodes::parse(&codes_bytes).unwrap();
+            library = library.with_networks(&nets, &codes);
+        }
         let mut lens = Lens::with_library(library.clone());
         // (dx, dy, scale) of the frame, by the size of the card: near, then far from the card
         let offsets = [

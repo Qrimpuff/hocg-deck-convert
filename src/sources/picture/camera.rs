@@ -11,14 +11,14 @@ use dioxus::prelude::*;
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use gloo::events::EventListener;
-use hocg_deck_convert_picture::{Guess, Lens, RgbImage};
+use hocg_deck_convert_picture::{Guess, Lens, Library, RgbImage};
 use serde::Serialize;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use super::{
-    CardsDatabase, CommonCard, DeckLike, DeckOrPile, ImageOptions, load_camera_library, pack_cards,
-    pause,
+    CardsDatabase, CommonCard, DeckLike, DeckOrPile, ImageOptions, load_camera_library,
+    load_library, pack_cards, pause,
 };
 use crate::components::card::{CardImageSource, CardImg};
 use crate::components::modal_popup::{Popup, show_popup};
@@ -689,7 +689,7 @@ fn StartedCamera(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>)
                     }
                     load_camera_library(db).await
                 });
-                if library.has_recognition() {
+                if library.has_recognition() || library.has_networks() {
                     break (camera, zoom, library);
                 }
                 // Neither hashes nor networks could be loaded: stop the camera, show a plain
@@ -706,6 +706,21 @@ fn StartedCamera(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>)
             };
             shown_zoom.set(zoom);
             let mut lens = Lens::with_library(library);
+            // Camera starts immediately with hashes; load the neural networks in the background
+            // and upgrade the lens once they arrive (if offline or slow, stay on hashes).
+            let mut net_upgrade: Option<futures::channel::oneshot::Receiver<Library>> =
+                if !lens.has_networks() {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let upgraded = load_library(db).await;
+                        if upgraded.has_networks() {
+                            let _ = tx.send(upgraded);
+                        }
+                    });
+                    Some(rx)
+                } else {
+                    None
+                };
             let Some((frame_canvas, context)) = canvas() else {
                 error.set("The camera can't be read.".into());
                 return;
@@ -720,6 +735,25 @@ fn StartedCamera(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>)
             // last resting luminance grid: `(video_w, video_h, zoom_bits, luma)`
             let mut last_motion: Option<(u32, u32, u32, [u8; MOTION_LEN])> = None;
             loop {
+                // Pick up the neural networks once they finish loading in the background.
+                if let Some(rx) = net_upgrade.as_mut() {
+                    match rx.try_recv() {
+                        Ok(Some(upgraded)) => {
+                            lens.set_library(upgraded);
+                            net_upgrade = None;
+                            // If resting without a match, wake once so a held foil/tilted card
+                            // is recognized right away without having to move it.
+                            if *seen.peek() != Some(true) {
+                                empty = 0;
+                                last_motion = None;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            net_upgrade = None;
+                        }
+                    }
+                }
                 // the camera stopped by the phone (e.g. used by another app): opened again
                 let ended = first_video_track(&camera).is_none_or(|track| {
                     js_sys::Reflect::get(&track, &"readyState".into())
