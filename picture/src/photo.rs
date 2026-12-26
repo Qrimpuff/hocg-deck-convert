@@ -101,8 +101,8 @@ const SIDES: [Side; 4] = [Side::Left, Side::Top, Side::Right, Side::Bottom];
 /// The networks.
 pub(crate) struct Networks {
     finder: Net,
-    placer: Placer,
-    reader: Reader,
+    pub(crate) placer: Placer,
+    pub(crate) reader: Reader,
     counter: Counter,
 }
 
