@@ -16,8 +16,11 @@ const PRICE_BASE_URL = 'https://qrimpuff.github.io/hocg-fan-sim-prices/';
 const CARDS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_cards.json';
 const PRODUCTS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_products.json';
 const QNAS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_qnas.json';
-// Hashes to recognize the cards in photos. The page only loads them to import a picture (network
-// first, see the fetch handler), and the offline download gets them with the card images.
+// What recognizes cards in pictures is large, and most visits don't need it. The page only loads it
+// to import a picture (network first, see the fetch handler, which keeps it for offline use), and
+// the offline download gets it with the card images.
+//
+// Hashes to recognize the cards in photos.
 const RECOGNITION_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_recognition_v1.bin';
 // The networks that find the cards of photos, and the published codes to tell which ones they are.
 const CARD_CODES_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_card_codes_v1.bin';
@@ -51,7 +54,6 @@ const ASSETS = [
   BASE_PATH + '/assets/favicon-16x16.png',
   BASE_PATH + '/assets/favicon-32x32.png',
   BASE_PATH + '/assets/image.png',
-  BASE_PATH + '/assets/networks.bin',
   BASE_PATH + '/assets/price_history.js',
   BASE_PATH + '/assets/site.webmanifest',
   BASE_PATH + '/assets/style.css',
@@ -503,9 +505,17 @@ async function serveDatabase(event, url) {
 
 // Keeps what recognizes cards up to date, for the offline download. Optional: photos can be read with
 // the hashes or with the networks.
+//
+// Runs on every page load with the offline download on, so a file is only downloaded again when a
+// HEAD request tells that its site was deployed since.
 async function cacheRecognition() {
   await Promise.all([RECOGNITION_URL, ...NETWORK_URLS].map(async (url) => {
     try {
+      const cached = await matchDatabase(url);
+      if (cached) {
+        const head = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+        if (!head.ok || isSameVersion(cached, head)) return;
+      }
       const response = await fetch(url);
       if (response.ok) await putIfChanged(CACHE_NAME, url, response);
     } catch (error) {
@@ -567,9 +577,8 @@ self.addEventListener('install', (event) => {
 
         await cacheAddAllBestEffort(cache, extractExternalScriptLinks(htmlText));
 
-        // Best-effort cache of the cross-origin databases (avoid failing SW install if offline/CORS),
-        // and of the codes that the networks need.
-        await cacheAddAllBestEffort(cache, [...DATABASES.keys(), CARD_CODES_URL]);
+        // Best-effort cache of the cross-origin databases (avoid failing SW install if offline/CORS).
+        await cacheAddAllBestEffort(cache, Array.from(DATABASES.keys()));
 
         // Best-effort cache of any external stylesheets (and their referenced assets) from index.html.
         try {

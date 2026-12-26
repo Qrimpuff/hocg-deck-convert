@@ -1718,6 +1718,9 @@ mod tests {
             let url = format!("'https://qrimpuff.github.io/hocg-fan-sim-assets/{name}'");
             assert!(worker.contains(&url), "{name}");
         }
+        // (and doesn't download them with the app)
+        let (_, app) = worker.split_once("const ASSETS = [").unwrap();
+        assert!(!app.split_once("];").unwrap().0.contains(".bin"));
     }
 
     /// Reads the pictures of a folder, and prints what is found in each:
