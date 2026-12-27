@@ -657,7 +657,7 @@ pub fn ImportPage() -> Element {
                         option {
                             value: "picture",
                             selected: *import_format.read() == Some(DeckType::Picture),
-                            "Picture (screenshot or photo)"
+                            "Picture or camera"
                         }
                         option {
                             value: "holoburi",
