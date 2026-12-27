@@ -12,3 +12,6 @@
 **/*.rs.bk
 
 .cargo/config.toml
+
+# Python, in detector/
+__pycache__/

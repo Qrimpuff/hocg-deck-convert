@@ -16,9 +16,15 @@ const PRICE_BASE_URL = 'https://qrimpuff.github.io/hocg-fan-sim-prices/';
 const CARDS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_cards.json';
 const PRODUCTS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_products.json';
 const QNAS_DB_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_qnas.json';
-// Hashes to recognize the cards in photos. The page only loads them to import a picture (network
-// first, see the fetch handler), and the offline download gets them with the card images.
+// What recognizes cards in pictures is large, and most visits don't need it. The page only loads it
+// to import a picture (network first, see the fetch handler, which keeps it for offline use), and
+// the offline download gets it with the card images.
+//
+// Hashes to recognize the cards in photos.
 const RECOGNITION_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_recognition_v1.bin';
+// The networks that find the cards of photos, and the published codes to tell which ones they are.
+const CARD_CODES_URL = 'https://qrimpuff.github.io/hocg-fan-sim-assets/hocg_card_codes_v1.bin';
+const NETWORK_URLS = [BASE_PATH + '/assets/networks.bin', CARD_CODES_URL];
 
 // Databases served from the cache and checked for updates in the background, with the message
 // that tells the pages to load a newer one. The product catalog and the Q&As are optional: while
@@ -497,15 +503,25 @@ async function serveDatabase(event, url) {
   return response;
 }
 
-// Keeps the hashes to recognize cards up to date, for the offline download. Optional: without them,
-// only photos of cards can't be imported.
+// Keeps what recognizes cards up to date, for the offline download. Optional: photos can be read with
+// the hashes or with the networks.
+//
+// Runs on every page load with the offline download on, so a file is only downloaded again when a
+// HEAD request tells that its site was deployed since.
 async function cacheRecognition() {
-  try {
-    const response = await fetch(RECOGNITION_URL);
-    if (response.ok) await putIfChanged(CACHE_NAME, RECOGNITION_URL, response);
-  } catch (error) {
-    console.warn('[SW] Failed to cache', RECOGNITION_URL, error);
-  }
+  await Promise.all([RECOGNITION_URL, ...NETWORK_URLS].map(async (url) => {
+    try {
+      const cached = await matchDatabase(url);
+      if (cached) {
+        const head = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+        if (!head.ok || isSameVersion(cached, head)) return;
+      }
+      const response = await fetch(url);
+      if (response.ok) await putIfChanged(CACHE_NAME, url, response);
+    } catch (error) {
+      console.warn('[SW] Failed to cache', url, error);
+    }
+  }));
 }
 
 // Image URLs of all the cards, for the offline download.

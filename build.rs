@@ -110,6 +110,10 @@ fn collect_files(dir: &Path, base: &Path, files: &mut Vec<String>) {
                 if name == "sw.js" || name == "pwa-loader.js" || name.starts_with(".") {
                     continue;
                 }
+                // Large, and only downloaded when needed (see `cacheRecognition` in sw.js)
+                if name == "networks.bin" {
+                    continue;
+                }
                 let rel_path = path
                     .strip_prefix(base)
                     .unwrap()

@@ -235,6 +235,7 @@ mod tests {
                 copies: 0,
                 under: false,
                 beside: None,
+                stack: None,
             })
             .into();
         assert_eq!(
@@ -255,6 +256,7 @@ mod tests {
             copies: 0,
             under: false,
             beside: None,
+            stack: None,
         }
     }
 

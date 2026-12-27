@@ -105,6 +105,8 @@ pub struct Found {
     pub(crate) under: bool,
     /// what can be seen of it next to the card over it, in a row
     pub(crate) beside: Option<Rect>,
+    /// what can be seen of it and of its copies, when they were counted with it
+    pub(crate) stack: Option<Rect>,
 }
 
 /// A card this close to its illustration can be seen whole: nothing is over it.
@@ -526,6 +528,7 @@ impl Matcher {
             copies: 0,
             under: false,
             beside: None,
+            stack: None,
         })
     }
 
@@ -713,6 +716,7 @@ impl Matcher {
             copies: 0,
             under: false,
             beside: None,
+            stack: None,
         })
     }
 
@@ -837,6 +841,7 @@ pub(crate) mod tests {
     ) -> Entry {
         Entry {
             card_number: card_number.into(),
+            img_hash: String::new(),
             illustration_idx,
             rarity,
             hash,
@@ -1056,6 +1061,7 @@ pub(crate) mod tests {
                 copies: 0,
                 under: false,
                 beside: None,
+                stack: None,
             })
             .collect();
         let chosen = m.printings(&integral, &found, &[false; 3]);

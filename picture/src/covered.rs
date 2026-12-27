@@ -915,6 +915,7 @@ impl Covered {
                     copies: 0,
                     under: false,
                     beside: None,
+                    stack: None,
                 }
             })
             .collect()
