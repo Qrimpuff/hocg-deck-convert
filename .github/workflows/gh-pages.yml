@@ -33,6 +33,8 @@ jobs:
       - name: Dioxus
         env:
           HOCG_CHANGELOG: ${{ runner.temp }}/changelog.jsonl
+          # Reads pictures faster. Needs Safari 16.4, Chrome 91 or Firefox 89.
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C target-feature=+simd128
         run: dx build --release && cp -r ./target/dx/hocg-deck-convert/release/web/public ./dist && cp ./dist/index.html ./dist/404.html
         
       - name: Deploy

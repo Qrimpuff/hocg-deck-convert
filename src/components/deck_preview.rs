@@ -4,13 +4,13 @@ use serde::Serialize;
 
 use crate::{
     AUTO_SAVE_DECK, CARDS_PRICES, CURRENT_PAGE, CardLanguage, CardType, FREE_BASIC_CHEERS,
-    PRICE_SERVICE, Page,
+    IMPORT_FORMAT, PRICE_SERVICE, Page,
     components::{
         card::{Card, CardNavList},
         tooltip::Tooltip,
     },
     settings::SETTINGS,
-    sources::{DeckLike, DeckOrPile, ImageOptions},
+    sources::{DeckLike, DeckOrPile, DeckType, ImageOptions},
     tracker::{EventType, TrackEvent, track_event},
 };
 
@@ -78,9 +78,17 @@ pub fn DeckPreview(
         *is_pile.write() ^= true;
     };
 
-    let mut is_details_edit = use_signal(|| *is_edit.read());
+    let is_picture_import =
+        || *CURRENT_PAGE.read() == Page::Import && *IMPORT_FORMAT.read() == Some(DeckType::Picture);
+    let mut is_card_edit = use_signal(|| *is_edit.read() || is_picture_import());
+    let mut is_details_edit = use_signal(|| {
+        *is_edit.read() || *CURRENT_PAGE.read() == Page::Export || is_picture_import()
+    });
     use_effect(move || {
-        is_details_edit.set(*is_edit.read() || *CURRENT_PAGE.read() == Page::Export);
+        let picture_import = is_picture_import();
+        is_card_edit.set(*is_edit.read() || picture_import);
+        is_details_edit
+            .set(*is_edit.read() || *CURRENT_PAGE.read() == Page::Export || picture_import);
     });
 
     // display order, used for popup navigation
@@ -132,7 +140,7 @@ pub fn DeckPreview(
                         image_options: *image_options.read(),
                         db,
                         common_deck,
-                        is_edit,
+                        is_edit: is_card_edit,
                         is_details_edit,
                         show_price,
                     }
@@ -150,7 +158,7 @@ pub fn DeckPreview(
                         image_options: *image_options.read(),
                         db,
                         common_deck,
-                        is_edit,
+                        is_edit: is_card_edit,
                         is_details_edit,
                         show_price,
                     }
@@ -168,7 +176,7 @@ pub fn DeckPreview(
                         image_options: *image_options.read(),
                         db,
                         common_deck,
-                        is_edit,
+                        is_edit: is_card_edit,
                         is_details_edit,
                         show_price,
                     }
@@ -212,7 +220,7 @@ pub fn DeckPreview(
                         image_options: *image_options.read(),
                         db,
                         common_deck,
-                        is_edit,
+                        is_edit: is_card_edit,
                         is_details_edit,
                         show_price,
                     }
