@@ -396,17 +396,24 @@ fn add_card(current: &DeckOrPile, card: CommonCard, db: &CardsDatabase) -> DeckO
     )
 }
 
-/// Tracks a card recognized by the camera (at most once a minute: the event is always the same).
-fn track_found() {
+/// Tracks the use of the camera, never which card (the same event at most once a minute).
+fn track_camera(action: &'static str, error: Option<String>) {
     #[derive(Serialize)]
     struct EventData {
         format: &'static str,
+        action: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     }
     impl TrackEvent for EventData {}
 
     track_event(
         EventType::Import("Camera".into()),
-        EventData { format: "Camera" },
+        EventData {
+            format: "Camera",
+            action,
+            error,
+        },
     );
 }
 
@@ -527,6 +534,7 @@ async fn acquire_camera(
                 return Some(camera);
             }
             Err(e) => {
+                track_camera("Start camera", Some(e.clone()));
                 error.set(e);
                 seen.set(None);
                 unsure.set(false);
@@ -723,7 +731,9 @@ fn StartedCamera(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>)
                     None
                 };
             let Some((frame_canvas, context)) = canvas() else {
-                error.set("The camera can't be read.".into());
+                let e = "The camera can't be read.";
+                track_camera("Start camera", Some(e.into()));
+                error.set(e.into());
                 return;
             };
             let motion_canvas = canvas();
@@ -750,8 +760,11 @@ fn StartedCamera(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>)
                             }
                         }
                         Ok(None) => {}
+                        // (the camera goes on with the hashes)
                         Err(_) => {
                             net_upgrade = None;
+                            let error = "The networks couldn't be loaded.";
+                            track_camera("Load networks", Some(error.into()));
                         }
                     }
                 }
@@ -833,7 +846,7 @@ fn StartedCamera(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>)
                     if *seen.peek() != now_seen {
                         seen.set(now_seen);
                         if now_seen == Some(true) {
-                            track_found();
+                            track_camera("Match card", None);
                         }
                     }
                     empty = if now_seen.is_none() { empty + 1 } else { 0 };
@@ -903,6 +916,7 @@ fn StartedCamera(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>)
         let deck = add_card(&common_deck.read(), card, &db.read());
         *common_deck.write() = deck;
         AUTO_SAVE_DECK.write().replace(common_deck.read().clone());
+        track_camera("Add card", None);
         if *last_added.peek() == guess.card_number {
             added += 1;
         } else {
