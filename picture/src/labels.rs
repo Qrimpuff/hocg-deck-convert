@@ -27,6 +27,11 @@ impl Glyph {
     fn area(&self) -> Rect {
         Rect::upright(self.x as f32, self.y as f32, self.w as f32, self.h as f32)
     }
+
+    /// How many pixels of a column it has.
+    fn ink(&self, x: usize) -> usize {
+        (0..self.h).filter(|&y| self.mask[y * self.w + x]).count()
+    }
 }
 
 /// How white a pixel is: a white glyph stands out on any color, even a bright one (e.g. cyan).
@@ -49,6 +54,8 @@ fn glyphs(img: &RgbImage, area: Rect, card_h: f32, dark: bool) -> Vec<Glyph> {
             threshold,
             dark,
             contrast: OUTLINED,
+            widest: DIGIT,
+            smallest: SMALL,
         })
         .map(|ink| glyphs_at(&patch, card_h, ink, &[]))
         .find(|glyphs| !glyphs.is_empty())
@@ -68,7 +75,20 @@ struct Ink {
     dark: bool,
     /// how dark the border of a light glyph is at most, compared with it
     contrast: f32,
+    /// how wide a glyph is at most, compared with its height
+    widest: f32,
+    /// the height of a light glyph at least, compared with its card
+    smallest: f32,
 }
+
+/// The smallest light digit,
+const SMALL: f32 = 0.04;
+/// or with the ones of the other cards to tell.
+const SMALLER: f32 = 0.025;
+/// The widest digit,
+const DIGIT: f32 = 1.5;
+/// or a whole number in a bold font, with characters that touch (e.g. "x20").
+const TOUCHING: f32 = 2.8;
 
 /// The lightness of an area of the picture.
 struct Patch {
@@ -130,6 +150,7 @@ impl Patch {
 /// can touch the white border of the next card), if there are some.
 fn glyphs_at(patch: &Patch, card_h: f32, ink: Ink, wall: &[bool]) -> Vec<Glyph> {
     let (threshold, dark_on_light, contrast_ratio) = (ink.threshold, ink.dark, ink.contrast);
+    let (widest, smallest) = (ink.widest, ink.smallest);
     let (x0, y0, w, h) = (patch.x, patch.y, patch.w, patch.h);
     if w <= 2 || h <= 2 {
         return vec![];
@@ -270,11 +291,15 @@ fn glyphs_at(patch: &Patch, card_h: f32, ink: Ink, wall: &[bool]) -> Vec<Glyph> 
     }
     // the size of a digit next to a card (dark-on-light pills can use smaller badge text, e.g. 7px
     // digits and 5px "x" on a 250px card)
-    let (min_ratio, min_px) = if dark_on_light { (0.018, 5) } else { (0.04, 6) };
+    let (min_ratio, min_px) = if dark_on_light {
+        (0.018, 5)
+    } else {
+        (smallest, 6)
+    };
     out.retain(|g| {
         (g.h as f32) >= card_h * min_ratio
             && (g.h as f32) <= card_h * 0.2
-            && g.w <= g.h * 3 / 2
+            && g.w as f32 <= g.h as f32 * widest
             && g.h >= min_px
     });
     out
@@ -335,18 +360,22 @@ struct Number {
     area: Rect,
 }
 
-/// The right corner of the cards the labels of a picture are next to.
+/// The corner of the cards the labels of a picture are next to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Corner {
-    Top,
-    Bottom,
+    TopRight,
+    BottomRight,
+    TopLeft,
+    BottomLeft,
 }
 
 impl Corner {
     fn of(self, card: &Rect) -> (f32, f32) {
         match self {
-            Corner::Top => (card.x + card.w, card.y),
-            Corner::Bottom => (card.x + card.w, card.y + card.h),
+            Corner::TopRight => (card.x + card.w, card.y),
+            Corner::BottomRight => (card.x + card.w, card.y + card.h),
+            Corner::TopLeft => (card.x, card.y),
+            Corner::BottomLeft => (card.x, card.y + card.h),
         }
     }
 }
@@ -371,6 +400,11 @@ impl Style {
         let (cx, cy) = (x + self.x, y + self.y);
         let w = self.h * 0.6;
         Rect::upright(cx - w / 2.0, cy - self.h / 2.0, w, self.h)
+    }
+
+    /// Whether the labels are on the left side of the cards (whatever corner they are placed from).
+    fn is_left(&self, card: &Rect) -> bool {
+        self.place(card).at(0.0, 0.0).0 < card.at(0.0, 0.0).0
     }
 
     /// The lightnesses to read it at.
@@ -495,6 +529,7 @@ fn numbers_in(
     area: Rect,
     (card, card_h): (usize, f32),
     (thresholds, dark): (&[u8], bool),
+    smallest: f32,
     walls: &[Rect],
 ) -> Vec<Number> {
     let patch = if dark {
@@ -512,6 +547,8 @@ fn numbers_in(
             threshold,
             dark,
             contrast: DIMMED,
+            widest: TOUCHING,
+            smallest,
         };
         let mut glyphs = glyphs_at(&patch, card_h, ink, &[]);
         if !dark && !walls.is_empty() {
@@ -577,7 +614,12 @@ fn style(cards: &[Rect], ids: &[usize], numbers: &[Number], dark: bool) -> Optio
     let mut best: Option<(f32, Style)> = None;
     for seed in numbers.iter().filter(|n| n.digits == 1 && n.sure > 0.15) {
         let (cx, cy) = seed.area.at(0.0, 0.0);
-        for corner in [Corner::Top, Corner::Bottom] {
+        for corner in [
+            Corner::TopRight,
+            Corner::BottomRight,
+            Corner::TopLeft,
+            Corner::BottomLeft,
+        ] {
             let (x, y) = corner.of(&cards[seed.card]);
             let style = Style {
                 corner,
@@ -600,6 +642,9 @@ fn style(cards: &[Rect], ids: &[usize], numbers: &[Number], dark: bool) -> Optio
     best
 }
 
+/// How much less sure a number on another card is the label of a card.
+const ON_ANOTHER: f32 = 0.7;
+
 /// Whether two cards have about the same size.
 fn same_size(a: &Rect, b: &Rect) -> bool {
     (a.w / b.w - 1.0).abs() < 0.12 && (a.h / b.h - 1.0).abs() < 0.12
@@ -609,13 +654,16 @@ fn same_size(a: &Rect, b: &Rect) -> bool {
 const SAME_STYLE: usize = 3;
 
 /// The labels of a picture, when they are all written the same way: next to most cards, or in a
-/// badge of the same color when the cards with a single copy don't have one.
+/// badge of the same color when the cards with a single copy don't have one. The digits have at
+/// least the height of the `smallest` (compared with a card): the ones written on the cards are
+/// small too, so the smaller ones must be in the same badge next to most cards.
 fn styled(
     reader: &Reader,
     img: &RgbImage,
     cards: &[Rect],
     ids: &[usize],
-) -> Option<Vec<Option<u32>>> {
+    smallest: f32,
+) -> Option<(Vec<Label>, bool)> {
     let line = middle(cards.iter().map(|c| c.h))?;
     let find = |dark| {
         let thresholds = if dark {
@@ -625,14 +673,23 @@ fn styled(
         };
         let mut numbers = vec![];
         for (i, r) in cards.iter().enumerate() {
-            for (top, bottom) in [(-0.18, 0.32), (0.7, 1.2)] {
+            for (top, bottom) in [(-0.28, 0.32), (0.7, 1.2)] {
                 let (y, h) = (r.y + r.h * top, r.h * (bottom - top));
-                let area = Rect::upright(r.x + r.w * 0.2, y, r.w * 1.2, h);
+                let area = Rect::upright(r.x - r.w * 0.2, y, r.w * 1.6, h);
                 let ink = (thresholds, dark);
-                numbers.extend(numbers_in(reader, img, area, (i, line), ink, &[]));
+                let found = numbers_in(reader, img, area, (i, line), ink, smallest, &[]);
+                numbers.extend(found);
             }
         }
         numbers.retain(|n| n.n > 0);
+        // (a label over a corner is also next to the card on this side)
+        for number in &mut numbers {
+            let (x, y) = number.area.at(0.0, 0.0);
+            let is_on = |card: &Rect| card.contains(x, y);
+            if !is_on(&cards[number.card]) && cards.iter().any(is_on) {
+                number.sure *= ON_ANOTHER;
+            }
+        }
         style(cards, ids, &numbers, dark)
     };
     let (_, style) = [false, true]
@@ -646,7 +703,7 @@ fn styled(
         let area = Rect::upright(x, y, place.w + style.h * 6.0, style.h * 3.0);
         let mut walls = cards.to_vec();
         walls.remove(i);
-        let mut numbers = numbers_in(reader, img, area, (i, line), style.ink(), &walls);
+        let mut numbers = numbers_in(reader, img, area, (i, line), style.ink(), smallest, &walls);
         numbers.retain(|n| n.n > 0);
         numbers
     };
@@ -666,6 +723,16 @@ fn styled(
     if written.len() * 2 < cards.len() && (badge.is_none() || written.len() * 4 < cards.len()) {
         return None;
     }
+    if written.len() * 2 < cards.len() {
+        // (the cards without a label have a single copy, and most of the others at most 4)
+        let usual = written.iter().filter(|(n, _)| (2..=4).contains(n)).count();
+        if smallest < SMALL || usual * 2 < written.len() {
+            return None;
+        }
+    }
+    if smallest < SMALL && badge.is_none() {
+        return None;
+    }
     let mut labels: Vec<Option<u32>> = read.iter().map(|r| r.map(|(n, _)| n)).collect();
     counters(reader, img, cards, &mut labels);
     if let Some(badge) = badge {
@@ -673,6 +740,12 @@ fn styled(
         let ones = written
             .iter()
             .any(|(n, digits)| *n == 1 && in_badge(digits));
+        let fans: Vec<Option<(u32, f32)>> = (0..cards.len())
+            .map(|i| {
+                let fan = || fan(reader, img, cards, i, &style, badge);
+                read[i].is_none().then(fan)?
+            })
+            .collect();
         for i in 0..cards.len() {
             // (a number without a badge is something else when some cards have no label)
             if !ones && read[i].is_some_and(|(_, digits)| !in_badge(&digits)) {
@@ -683,8 +756,154 @@ fn styled(
             }
             labels[i] = fanned(reader, img, cards, i, &style, badge).or((!ones).then_some(1));
         }
+        let mut labels: Vec<Label> = labels.into_iter().map(Label::Of).collect();
+        // (from the left, so the first card of a fan has the others)
+        let mut order: Vec<usize> = (0..cards.len()).collect();
+        order.sort_by(|&a, &b| cards[a].x.total_cmp(&cards[b].x));
+        for i in order {
+            let Some((n, end)) = fans[i].filter(|_| labels[i] != Label::Copy) else {
+                continue;
+            };
+            labels[i] = Label::Of(Some(n));
+            for (j, label) in labels.iter_mut().enumerate() {
+                let (first, card) = (&cards[i], &cards[j]);
+                let in_row = (card.y - first.y).abs() < first.h * 0.1;
+                let in_fan = card.x > first.x && card.x < end + first.w * 0.1;
+                if j != i && in_row && in_fan && same_size(first, card) {
+                    *label = Label::Copy;
+                }
+            }
+        }
+        let in_badges = written.len() * 2 >= cards.len() && fans.iter().any(Option::is_some);
+        return Some((labels, in_badges));
     }
-    Some(labels)
+    Some((labels.into_iter().map(Label::Of).collect(), false))
+}
+
+/// What is written next to a card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Label {
+    /// its number of copies, if it can be read
+    Of(Option<u32>),
+    /// it is one of the copies fanned under another card, that has their label
+    Copy,
+}
+
+/// The number of copies of a card fanned under it to its right, and where the last one is: the label
+/// is on it, and as many copies show their right side, evenly spaced. (Some of them can have been
+/// found as other cards.)
+fn fan(
+    reader: &Reader,
+    img: &RgbImage,
+    cards: &[Rect],
+    i: usize,
+    style: &Style,
+    badge: [u8; 3],
+) -> Option<(u32, f32)> {
+    let card = &cards[i];
+    let place = style.place(card);
+    if style.is_left(card) {
+        return None;
+    }
+    let end = (card.x + card.w * WIDEST_FAN).min(img.width() as f32);
+    let area = Rect::upright(place.x, place.y - place.h, end - place.x, place.h * 3.0);
+    let ink = style.ink();
+    let numbers = numbers_in(reader, img, area, (i, card.h), ink, SMALLER, &[]);
+    let shift = |area: &Rect| area.at(0.0, 0.0).0 - place.at(0.0, 0.0).0;
+    let mut ends: Vec<&Number> = (numbers.iter())
+        .filter(|number| {
+            let last = Rect {
+                x: card.x + shift(&number.area),
+                ..*card
+            };
+            last.x > card.x + style.h
+                && style.fits(&last, number)
+                && has_badge(img, &number.area, badge)
+        })
+        .collect();
+    // (the closest label)
+    let closest = ends.iter().map(|n| n.area.x).min_by(f32::total_cmp)?;
+    ends.retain(|n| n.area.x - closest < style.h * 2.0);
+    let (n, area) = label(&ends).filter(|(n, _)| *n > 1)?;
+    let shift = shift(&area);
+    is_even_fan(img, card, n, shift).then_some((n, card.x + shift))
+}
+
+/// How far to its right the copies of a card are fanned, at most (in card widths).
+const WIDEST_FAN: f32 = 14.0;
+
+/// Whether the right sides of `n` copies of a card are evenly spaced up to `shift` pixels to its
+/// right (not all of them are always shown, when there are many).
+fn is_even_fan(img: &RgbImage, card: &Rect, n: u32, shift: f32) -> bool {
+    let shown = std::iter::once(n).chain((MANY..n).rev());
+    // (where the last one is and the label is read within a few pixels)
+    shown.into_iter().any(|copies| {
+        [1.0, 0.98, 1.02, 0.96, 1.04, 0.94, 1.06]
+            .into_iter()
+            .map(|off| shift * off / (copies - 1) as f32)
+            .any(|step| are_copies(img, card, copies, step, copies < n))
+    })
+}
+
+/// How many copies of a fan are always shown.
+const MANY: u32 = 8;
+
+/// Whether most copies of a card (or `all` of them) are each `step` pixels to the right of the one
+/// before.
+fn are_copies(img: &RgbImage, card: &Rect, copies: u32, step: f32, all: bool) -> bool {
+    if step < 2.0 || step > card.w * 0.9 {
+        return false;
+    }
+    // (the middle of what is seen of a copy)
+    let w = (step * 0.6).min(card.w * 0.08);
+    let left = card.x + card.w - (step * 0.5).min(card.w * 0.07) - w / 2.0;
+    let (y, h) = (card.y + card.h * 0.2, card.h * 0.5);
+    let side = |x: f32| -> Option<Vec<[f32; 3]>> {
+        let (x, w) = (x.round().max(0.0) as u32, w.round().max(1.0) as u32);
+        let (y, h) = (y.max(0.0) as u32, h as u32);
+        if x + w > img.width() || y + h > img.height() {
+            return None;
+        }
+        let row = |y: u32| {
+            let mut sum = [0.0f32; 3];
+            for x in x..x + w {
+                let p = img.get_pixel(x, y).0;
+                (sum.iter_mut().zip(p)).for_each(|(s, v)| *s += f32::from(v) / w as f32);
+            }
+            sum
+        };
+        Some((y..y + h).map(row).collect())
+    };
+    let Some(own) = side(left) else {
+        return false;
+    };
+    let jitter = (step * 0.2).clamp(1.0, 4.0) as i32;
+    let is_copy = |k: &u32| {
+        let at = left + step * *k as f32;
+        (-jitter..=jitter)
+            .filter_map(|dx| side(at + dx as f32))
+            .any(|side| off(&own, &side) < SAME_COLORS)
+    };
+    // (the fan of another card can be further on the row)
+    if !is_copy(&1) {
+        return false;
+    }
+    let others = copies as usize - 1;
+    let same = (1..copies).filter(is_copy).count();
+    if all {
+        same == others
+    } else {
+        same * 4 >= others * 3
+    }
+}
+
+/// How far the colors of the sides of two copies of a card are, at most.
+const SAME_COLORS: f32 = 16.0;
+
+/// The mean difference between two series of colors.
+fn off(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
+    let differences = (a.iter().flatten().zip(b.iter().flatten())).map(|(a, b)| (a - b).abs());
+    differences.sum::<f32>() / (a.len() * 3).max(1) as f32
 }
 
 /// The pixels right around the digits of a label.
@@ -750,10 +969,13 @@ fn fanned(
     badge: [u8; 3],
 ) -> Option<u32> {
     let card = &cards[i];
+    if style.is_left(card) {
+        return None;
+    }
     let place = style.place(card);
     let end = next_on_row(cards, i).unwrap_or(img.width() as f32);
     let area = Rect::upright(place.x, place.y - place.h, end - place.x, place.h * 3.0);
-    let numbers = numbers_in(reader, img, area, (i, card.h), style.ink(), &[]);
+    let numbers = numbers_in(reader, img, area, (i, card.h), style.ink(), SMALLER, &[]);
     let mut best: Option<(f32, u32)> = None;
     for seed in &numbers {
         let shift = seed.area.at(0.0, 0.0).0 - place.at(0.0, 0.0).0;
@@ -787,22 +1009,27 @@ fn next_on_row(cards: &[Rect], i: usize) -> Option<f32> {
 /// Whether the right side of a card is also `shift` pixels to the right (about: within
 /// `jitter`).
 fn same_side(img: &RgbImage, card: &Rect, shift: f32, jitter: f32) -> bool {
-    let (x, y) = (card.x + card.w * 0.9, card.y + card.h * 0.25);
-    let (w, h) = (card.w * 0.08 + 2.0, card.h * 0.4 + 2.0);
-    // (a bit blurred: the copies are not on whole pixels)
-    let side = |dx: f32, dy: f32| {
-        let area = Rect::upright(x.round() + dx, y.round() + dy, w.round(), h.round());
-        Patch::new(img, area).blurred()
-    };
-    let card = side(0.0, 0.0);
-    let jitter = jitter.ceil() as i32;
-    let best = (-jitter..=jitter)
-        .flat_map(|dx| (-1..=1).map(move |dy| (shift.round() + dx as f32, dy as f32)))
-        .map(|(dx, dy)| side(dx, dy))
-        .filter(|side| side.len() == card.len())
-        .map(|side| correlation(&card, &side))
-        .fold(0.0, f32::max);
-    best > SAME_SIDE
+    // (the copies fanned under it can show less than the widest one)
+    [(0.9, 0.08), (0.95, 0.03)]
+        .into_iter()
+        .any(|(left, width)| {
+            let (x, y) = (card.x + card.w * left, card.y + card.h * 0.25);
+            let (w, h) = (card.w * width + 2.0, card.h * 0.4 + 2.0);
+            // (a bit blurred: the copies are not on whole pixels)
+            let side = |dx: f32, dy: f32| {
+                let area = Rect::upright(x.round() + dx, y.round() + dy, w.round(), h.round());
+                Patch::new(img, area).blurred()
+            };
+            let card = side(0.0, 0.0);
+            let jitter = jitter.ceil() as i32;
+            let best = (-jitter..=jitter)
+                .flat_map(|dx| (-1..=1).map(move |dy| (shift.round() + dx as f32, dy as f32)))
+                .map(|(dx, dy)| side(dx, dy))
+                .filter(|side| side.len() == card.len())
+                .map(|side| correlation(&card, &side))
+                .fold(0.0, f32::max);
+            best > SAME_SIDE
+        })
 }
 
 /// How much two copies of a card vary together, at least.
@@ -862,6 +1089,7 @@ fn counters(reader: &Reader, img: &RgbImage, cards: &[Rect], labels: &mut [Optio
                     area,
                     (i, area.h * 2.0),
                     (&LIGHT_INK, false),
+                    SMALL,
                     &[],
                 )
             })
@@ -881,27 +1109,41 @@ fn counters(reader: &Reader, img: &RgbImage, cards: &[Rect], labels: &mut [Optio
 
 /// The number of copies written next to each card, if it can be read (or 0 in a list of all the
 /// cards that can be added). The copies of a card have the same `id`.
-pub fn amounts(img: &RgbImage, cards: &[Rect], ids: &[usize]) -> Vec<Option<u32>> {
+///
+/// They are certainly labels when most are in the same badge, at the same place next to their card,
+/// and one of them is the number of copies seen under its card (also given).
+pub fn labels(img: &RgbImage, cards: &[Rect], ids: &[usize]) -> (Vec<Label>, bool) {
     let reader = Reader::new();
-    if let Some(mut labels) = styled(&reader, img, cards, ids) {
+    let styled = [SMALLER, SMALL]
+        .into_iter()
+        .find_map(|smallest| styled(&reader, img, cards, ids, smallest));
+    if let Some((mut labels, in_badges)) = styled {
         // (the cheers can have another size, with their label at another place: nothing else next
         // to a card looks like a number of two digits)
-        if labels.contains(&None) {
+        if labels.contains(&Label::Of(None)) {
             let others = amounts_with(&reader, img, cards, false);
             for (label, other) in labels.iter_mut().zip(others) {
-                *label = label.or(other.filter(|n| *n >= 10));
+                if *label == Label::Of(None) {
+                    *label = Label::Of(other.filter(|n| *n >= 10));
+                }
             }
         }
-        return labels;
+        return (labels, in_badges);
     }
-    let light = amounts_with(&reader, img, cards, false);
+    let amounts = plain(&reader, img, cards);
+    (amounts.into_iter().map(Label::Of).collect(), false)
+}
+
+/// The numbers closest to each card.
+fn plain(reader: &Reader, img: &RgbImage, cards: &[Rect]) -> Vec<Option<u32>> {
+    let light = amounts_with(reader, img, cards, false);
     let found_light = light.iter().filter(|a| a.is_some()).count();
     if found_light * 2 >= cards.len() {
         return light;
     }
     // Some deck builders draw dark text inside solid white pill badges (on most cards, not just
     // sporadic dark text on white card borders of an unlabelled 50-card grid).
-    let dark = amounts_with(&reader, img, cards, true);
+    let dark = amounts_with(reader, img, cards, true);
     let found_dark = dark.iter().filter(|a| a.is_some()).count();
     if found_dark >= 2
         && found_dark > found_light
@@ -1001,6 +1243,8 @@ fn amounts_with(reader: &Reader, img: &RgbImage, cards: &[Rect], dark: bool) -> 
             threshold: 200,
             dark,
             contrast: OUTLINED,
+            widest: DIGIT,
+            smallest: SMALL,
         };
         for (i, slot) in out.iter_mut().enumerate() {
             if slot.is_some() {
@@ -1084,6 +1328,8 @@ fn distance(a: &[u8; TW * TH], a_aspect: f32, b: &[u8; TW * TH], b_aspect: f32) 
 }
 
 const CHARS: &[u8] = b"0123456789x";
+/// How wide a glyph with three characters is at least, compared with its height.
+const THREE: f32 = 1.5;
 /// Size of the grid glyphs are compared on.
 const TW: usize = 10;
 const TH: usize = 14;
@@ -1189,30 +1435,55 @@ impl Reader {
         }
     }
 
-    /// The characters of a glyph: a wide glyph can be two characters that touch (e.g. "x1").
+    /// The characters of a glyph: a wide glyph can be a few characters that touch (e.g. "x1").
     fn chars(&self, g: &Glyph) -> Vec<Char> {
         let whole = self.classify(&g.mask, g.w, g.h);
-        if (g.w as f32) < g.h as f32 * 0.95 || (whole.ch == 'x' && whole.dist < 0.26) {
+        let ratio = g.w as f32 / g.h as f32;
+        if ratio < 0.95 || (whole.ch == 'x' && whole.dist < 0.26) {
             return vec![whole];
         }
-        // split at the column with the least ink, around the middle
-        let ink = |x: usize| (0..g.h).filter(|&y| g.mask[y * g.w + x]).count();
-        let Some(split) = (g.w * 3 / 10..g.w * 7 / 10).min_by_key(|&x| ink(x)) else {
-            return vec![whole];
-        };
-        let part = |x0: usize, x1: usize| {
-            let mask: Vec<bool> = (0..g.h)
-                .flat_map(|y| (x0..x1).map(move |x| g.mask[y * g.w + x]))
-                .collect();
-            let (mask, w, h) = crop_mask(&mask, x1 - x0, g.h);
-            self.classify(&mask, w, h)
-        };
-        let (left, right) = (part(0, split), part(split, g.w));
-        if (left.dist + right.dist) / 2.0 < whole.dist {
-            vec![left, right]
-        } else {
-            vec![whole]
+        let mean = |chars: &[Char]| chars.iter().map(|c| c.dist).sum::<f32>() / chars.len() as f32;
+        let two = self.split(g, 0, g.w);
+        let mut best = vec![whole];
+        if let Some(two) = two.filter(|two| mean(two) < mean(&best)) {
+            best = two.to_vec();
         }
+        // (the first of the three, then the two others)
+        if ratio > THREE {
+            let firsts = g.w / 5..g.w / 2;
+            let three = (firsts.filter(|&x| self.is_thin(g, x))).filter_map(|x| {
+                let others = self.split(g, x, g.w)?;
+                Some([self.part(g, 0, x), others[0], others[1]])
+            });
+            for three in three {
+                if mean(&three) < mean(&best) {
+                    best = three.to_vec();
+                }
+            }
+        }
+        best
+    }
+
+    /// A part of a glyph, from a column to another, as a character.
+    fn part(&self, g: &Glyph, x0: usize, x1: usize) -> Char {
+        let mask: Vec<bool> = (0..g.h)
+            .flat_map(|y| (x0..x1).map(move |x| g.mask[y * g.w + x]))
+            .collect();
+        let (mask, w, h) = crop_mask(&mask, x1 - x0, g.h);
+        self.classify(&mask, w, h)
+    }
+
+    /// Two characters that touch, from a column of a glyph to another: split at the one with the
+    /// least ink, around the middle.
+    fn split(&self, g: &Glyph, x0: usize, x1: usize) -> Option<[Char; 2]> {
+        let w = x1 - x0;
+        let split = (x0 + w * 3 / 10..x0 + w * 7 / 10).min_by_key(|&x| g.ink(x))?;
+        (split > x0).then(|| [self.part(g, x0, split), self.part(g, split, x1)])
+    }
+
+    /// Whether a column has less ink than most of the glyph: two characters can touch there.
+    fn is_thin(&self, g: &Glyph, x: usize) -> bool {
+        g.ink(x) * 2 <= g.h
     }
 
     /// The characters of a word.
@@ -1283,6 +1554,15 @@ fn crop_mask(mask: &[bool], w: usize, h: usize) -> (Vec<bool>, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The numbers of copies written next to the cards, if none is a copy of another one.
+    fn amounts(img: &RgbImage, cards: &[Rect], ids: &[usize]) -> Vec<Option<u32>> {
+        let of = |label| match label {
+            Label::Of(n) => n,
+            Label::Copy => panic!("a card is not a copy"),
+        };
+        labels(img, cards, ids).0.into_iter().map(of).collect()
+    }
 
     fn c(ch: char, dist: f32) -> Char {
         Char {

@@ -69,6 +69,18 @@ impl Rect {
         if ix <= 0.0 || iy <= 0.0 { 0.0 } else { ix * iy }
     }
 
+    /// The same place in a picture this many times larger.
+    pub fn scaled(&self, by: f32) -> Rect {
+        let [x, y, w, h] = [self.x, self.y, self.w, self.h].map(|v| v * by);
+        Rect {
+            x,
+            y,
+            w,
+            h,
+            a: self.a,
+        }
+    }
+
     pub fn iou(&self, o: &Rect) -> f32 {
         let i = self.intersection(o);
         i / (self.area() + o.area() - i)

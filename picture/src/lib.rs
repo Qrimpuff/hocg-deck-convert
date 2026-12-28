@@ -50,6 +50,7 @@ use hocg_fan_sim_assets_model::card_codes::CardCodes;
 use hocg_fan_sim_assets_model::recognition::RecognitionTable;
 pub use image::RgbImage;
 use image::{GrayImage, imageops};
+use labels::Label;
 use matcher::{Found, Matcher};
 use photo::Networks;
 pub use problems::Problem;
@@ -57,7 +58,7 @@ use progress::{Progress, Work};
 use quad::Quad;
 use rect::Rect;
 use search::Search;
-pub use shrink::Shrink;
+pub use shrink::{Shrink, longest_of_details, longest_to_read};
 use stacks::{Card, Stacks};
 use std::sync::Arc;
 
@@ -319,6 +320,8 @@ pub struct Reading {
     light: GrayImage,
     /// the picture, straightened when it is tilted
     picture: RgbImage,
+    /// the picture as it was taken, less reduced, to read what is written small
+    details: Option<RgbImage>,
     /// what is done before the search (a step each)
     prepared: Prepared,
     /// how the picture is straightened, and its tilt
@@ -370,6 +373,7 @@ impl Reading {
             pre_turn: Turn::Upright,
             pre_size: picture.dimensions(),
             picture,
+            details: None,
             prepared: Prepared::AsTaken,
             straightened: None,
             keystone: None,
@@ -392,6 +396,13 @@ impl Reading {
             searches: 0,
             progress: Progress::default(),
         }
+    }
+
+    /// With the same picture, less reduced: the numbers of copies can be too small to be read on the
+    /// other one.
+    pub fn with_details(mut self, details: Option<RgbImage>) -> Self {
+        self.details = details;
+        self
     }
 
     /// Does a step of the reading. Returns `true` when it is done.
@@ -505,9 +516,15 @@ impl Reading {
             self.is_sharp =
                 far <= SCREENSHOT_DIST * found.len() as u32 && found.iter().all(|f| !f.uncertain);
             self.doubts = search.doubts().iter().copied().flatten().collect();
+            let (cards, kept) = found_cards(
+                &self.matcher,
+                &search,
+                &searched,
+                self.details_of(&searched),
+            );
             let (mut cards, entries) = in_deck(
-                found_cards(&self.matcher, &search, &searched),
-                (found.iter())
+                cards,
+                (kept.iter().map(|&i| &found[i]))
                     .map(|f| StackEntry {
                         entry: f.entry,
                         rect: f.rect,
@@ -618,6 +635,12 @@ impl Reading {
             pre_size: size,
             as_taken: false,
         });
+    }
+
+    /// The details of the picture searched, if it is the one that was taken.
+    fn details_of(&self, searched: &Searched) -> Option<&RgbImage> {
+        let is_same = self.straightened.is_none() && searched.above.is_none();
+        self.details.as_ref().filter(|_| is_same)
     }
 
     /// Keeps the best of the searches of the cards that can be seen well, then searches the
@@ -963,8 +986,15 @@ fn what_is_seen(f: &Found, found: &[Found]) -> Rect {
 }
 
 /// The cards found by a search, with their number of copies, where they are in the picture
-/// searched.
-fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCard> {
+/// searched. The numbers of copies are read on the `details` of the picture, if there are some. The
+/// copies fanned under a card with their number are not other cards: which ones are kept is also
+/// given.
+fn found_cards(
+    m: &Matcher,
+    search: &Search,
+    searched: &Searched,
+    details: Option<&RgbImage>,
+) -> (Vec<FoundCard>, Vec<usize>) {
     let found = search.found();
     let rects: Vec<_> = found.iter().map(|f| f.rect).collect();
     // deck builders show their cards upright, and more than one: the labels next to cards
@@ -972,12 +1002,31 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
     // the case of a card)
     let is_upright = (searched.turn, searched.pre_turn) == (Turn::Upright, Turn::Upright);
     let mut amounts = vec![None; rects.len()];
+    let mut kept: Vec<usize> = (0..found.len()).collect();
     if is_upright && !searched.as_taken && rects.len() > 1 {
         let ids: Vec<_> = found.iter().map(|f| f.entry).collect();
-        let labels = labels::amounts(search.image(), &rects, &ids);
+        let (labels, in_badges) = match details {
+            Some(details) => {
+                let scale = details.width() as f32 / search.image().width() as f32;
+                let rects: Vec<_> = rects.iter().map(|r| r.scaled(scale)).collect();
+                labels::labels(details, &rects, &ids)
+            }
+            None => labels::labels(search.image(), &rects, &ids),
+        };
         let covered = found.iter().filter(|f| f.covered.is_some()).count();
-        if are_labels(&labels, covered, search.is_photo()) {
-            amounts = labels;
+        let numbers: Vec<Option<u32>> = (labels.iter())
+            .map(|label| match label {
+                Label::Of(n) => *n,
+                Label::Copy => None,
+            })
+            .collect();
+        let cards: Vec<usize> = (kept.iter().copied())
+            .filter(|&i| labels[i] != Label::Copy)
+            .collect();
+        let of_cards: Vec<_> = cards.iter().map(|&i| numbers[i]).collect();
+        if in_badges || are_labels(&of_cards, covered, search.is_photo()) {
+            amounts = numbers;
+            kept = cards;
         }
     }
     // (copies of a card in a photo, or tiles of a deck builder, are given a single printing, but
@@ -986,12 +1035,10 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
         .map(|(amount, f)| amount.is_some() || f.covered.is_some())
         .collect();
     let printings = m.printings(search.integral(), found, &counted);
-    found
-        .iter()
-        .zip(amounts)
-        .zip(printings)
-        .map(|((f, amount), printing)| {
-            let entry = &m.index.entries[printing];
+    let cards = (kept.iter())
+        .map(|&i| {
+            let (f, amount) = (&found[i], amounts[i]);
+            let entry = &m.index.entries[printings[i]];
             let r = f.rect;
             FoundCard {
                 card_number: entry.card_number.clone(),
@@ -1004,7 +1051,8 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
                 uncertain: f.uncertain,
             }
         })
-        .collect()
+        .collect();
+    (cards, kept)
 }
 
 /// Moves a card from where it is in the picture searched to where it is in the original one.

@@ -16,7 +16,10 @@ use futures::channel::oneshot;
 use futures::future::{Either, select};
 use gloo::events::{EventListener, EventListenerOptions};
 use gloo::timers::future::TimeoutFuture;
-use hocg_deck_convert_picture::{FoundCard, Library, Phase, Problem, Reading, RgbImage, Shrink};
+use hocg_deck_convert_picture::{
+    FoundCard, Library, Phase, Problem, Reading, RgbImage, Shrink, longest_of_details,
+    longest_to_read,
+};
 use hocg_fan_sim_assets_model::card_codes::{self, CardCodes};
 use hocg_fan_sim_assets_model::recognition::{self, RecognitionTable};
 use serde::{Deserialize, Serialize};
@@ -385,10 +388,6 @@ pub fn DropOverlay() -> Element {
         }
     }
 }
-
-/// Pictures are reduced to this size (the largest side): the cards are still big enough to be
-/// recognized, and reading them stays fast.
-const MAX_SIZE: u32 = 1600;
 
 const NO_CARDS: &str = "No cards found in this picture. Make sure card fronts are visible, \
      in focus, and free of glare.";
@@ -813,9 +812,12 @@ async fn pause() {
 /// memory for some phones.
 const ROWS: u32 = 256;
 
-/// Decodes a picture with the browser, reduced to [`MAX_SIZE`] (not by the browser: they don't all
-/// do it alike, and the cards read would depend on it).
-async fn decode(blob: &web_sys::Blob) -> Result<RgbImage, String> {
+/// A picture to read, and its details (see [`Reading::with_details`]).
+type Picture = (RgbImage, Option<RgbImage>);
+
+/// Decodes a picture with the browser, reduced to the size it is read at (not by the browser: they
+/// don't all do it alike, and the cards read would depend on it).
+async fn decode(blob: &web_sys::Blob) -> Result<Picture, String> {
     fn error<T>(_: T) -> String {
         "This file can't be read as a picture.".into()
     }
@@ -836,7 +838,7 @@ async fn decode(blob: &web_sys::Blob) -> Result<RgbImage, String> {
     shrunk
 }
 
-async fn shrink(bitmap: &web_sys::ImageBitmap) -> Result<RgbImage, String> {
+async fn shrink(bitmap: &web_sys::ImageBitmap) -> Result<Picture, String> {
     fn error<T>(_: T) -> String {
         "Couldn't read this picture (it may be too large or unsupported).".into()
     }
@@ -863,7 +865,8 @@ async fn shrink(bitmap: &web_sys::ImageBitmap) -> Result<RgbImage, String> {
         .ok_or("No canvas")?
         .dyn_into()
         .map_err(error)?;
-        let mut shrink = Shrink::new(w, h, MAX_SIZE);
+        let mut shrink = Shrink::new(w, h, longest_to_read(w, h));
+        let mut details = longest_of_details(w, h).map(|longest| Shrink::new(w, h, longest));
         for top in (0..h).step_by(ROWS as usize) {
             let rows = ROWS.min(h - top);
             context.clear_rect(0.0, 0.0, w as f64, rows as f64);
@@ -871,10 +874,15 @@ async fn shrink(bitmap: &web_sys::ImageBitmap) -> Result<RgbImage, String> {
                 .draw_image_with_image_bitmap(bitmap, 0.0, -(top as f64))
                 .map_err(error)?;
             let pixels = context.get_image_data(0.0, 0.0, w as f64, rows as f64);
-            shrink.add(&pixels.map_err(error)?.data());
+            let pixels = pixels.map_err(error)?.data();
+            shrink.add(&pixels);
+            if let Some(details) = &mut details {
+                details.add(&pixels);
+            }
             pause().await;
         }
-        shrink.finish().ok_or_else(|| error(()))
+        let picture = shrink.finish().ok_or_else(|| error(()))?;
+        Ok((picture, details.and_then(Shrink::finish)))
     }
     .await;
     // (gives its memory back now on iPhones, even if reading failed)
@@ -942,9 +950,10 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                 let mut is_partial = false;
                 let mut darkened = false;
                 let imported = match picture {
-                    Ok((picture, library)) => {
+                    Ok(((picture, details), library)) => {
                         let size = picture.dimensions();
-                        let mut reading = Reading::with_library(picture, library);
+                        let mut reading =
+                            Reading::with_library(picture, library).with_details(details);
                         // a little at a time, so the page stays responsive
                         loop {
                             let start = js_sys::Date::now();
@@ -1820,7 +1829,7 @@ mod tests {
 
     /// A picture like the app gets it: turned as its file says, black where it is transparent, and
     /// reduced.
-    fn open(path: &std::path::Path) -> Option<RgbImage> {
+    fn open(path: &std::path::Path) -> Option<Picture> {
         let reader = image::ImageReader::open(path).ok()?;
         let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
         let orientation = decoder.orientation().ok()?;
@@ -1832,9 +1841,14 @@ mod tests {
                 *v = ((u16::from(*v) * u16::from(*a) + 127) / 255) as u8;
             }
         }
-        let mut shrink = Shrink::new(picture.width(), picture.height(), MAX_SIZE);
-        shrink.add(&picture);
-        shrink.finish()
+        let (w, h) = picture.dimensions();
+        let shrink = |longest| {
+            let mut shrink = Shrink::new(w, h, longest);
+            shrink.add(&picture);
+            shrink.finish()
+        };
+        let details = longest_of_details(w, h).and_then(shrink);
+        Some((shrink(longest_to_read(w, h))?, details))
     }
 
     #[test]
@@ -1889,12 +1903,12 @@ mod tests {
         paths.sort();
         let mut wrong = vec![];
         for path in paths {
-            let Some(picture) = open(&path) else {
+            let Some((picture, details)) = open(&path) else {
                 continue;
             };
             let start = std::time::Instant::now();
             let size = picture.dimensions();
-            let mut reading = Reading::with_library(picture, library.clone());
+            let mut reading = Reading::with_library(picture, library.clone()).with_details(details);
             while !reading.step() {}
             let imported = to_import(reading.cards(), size, &db);
             let elapsed = start.elapsed();
