@@ -1871,8 +1871,8 @@ mod tests {
         let page = image::Rgb([225, 215, 240]);
         let mut img = RgbImage::from_pixel(700, 560, page);
         let mut cards = draw_cards(&mut img, 11, 5);
-        for i in 0..10 {
-            let (x, y) = corner(&cards[i]);
+        for card in &cards[..10] {
+            let (x, y) = corner(card);
             draw_badge(&mut img, (x - 18, y - 18), "4", 14, BLUE);
         }
         // the copies of the last card, 12 pixels apart: some of them are found too
