@@ -1239,6 +1239,8 @@ mod tests {
             ("Cross-impact", "hBP07-095"),
             ("teki", "hBP01-108"),
             ("Tekidane", "hBP01-108"),
+            ("Buhi", "hBP07-099"),
+            ("2x Watamech", "hBP07-094"),
             ("totsu", "hBP03-088"),
             ("Papa Quits his Job", "hBP08-094"),
             ("Gen0 Top 4", "hBP03-092"),

@@ -47,6 +47,8 @@ const NICKNAMES: &[(&[&str], &str)] = &[
     (&["manechan"], "Manager-chan"),
     (&["tekidane"], "So, That Makes You My Enemy"),
     (&["teki"], "So, That Makes You My Enemy"),
+    (&["buhi"], "Oink!"),
+    (&["watamech"], "Borderline Evil Robot"),
     (&["biboo"], "Koseki Bijou"),
     (&["kanatan"], "Amane Kanata"),
 ];
