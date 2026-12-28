@@ -223,7 +223,12 @@ fn glyphs_at(patch: &Patch, card_h: f32, ink: Ink, wall: &[bool]) -> Vec<Glyph> 
                     continue;
                 }
                 // look a bit further: anti-aliasing makes the first pixel mid gray
-                let l = match at(x + dx * 2, y + dy * 2) {
+                let further = at(x + dx * 2, y + dy * 2);
+                // (between two strokes or digits a pixel apart, there is nothing else)
+                if dark_on_light && further.is_some_and(&ink) {
+                    continue;
+                }
+                let l = match further {
                     Some(k) if dark_on_light => lum[j].max(lum[k]),
                     Some(k) => lum[j].min(lum[k]),
                     None => lum[j],
@@ -254,7 +259,11 @@ fn glyphs_at(patch: &Patch, card_h: f32, ink: Ink, wall: &[bool]) -> Vec<Glyph> 
                 let j = y as usize * w + x as usize;
                 let (x2, y2) = (x + dx, y + dy);
                 let l = if x2 >= 0 && y2 >= 0 && x2 < w as i64 && y2 < h as i64 {
-                    lum[j].max(lum[y2 as usize * w + x2 as usize])
+                    let further = y2 as usize * w + x2 as usize;
+                    if ink(further) && !ink(j) {
+                        return;
+                    }
+                    lum[j].max(lum[further])
                 } else {
                     lum[j]
                 };
@@ -343,7 +352,7 @@ fn label_areas(r: &Rect) -> [Rect; 4] {
 /// The lightness the light glyphs are told apart at, and the dark ones: the text of a label can be
 /// dimmed, or touch something a bit darker than it.
 const LIGHT_INK: [u8; 7] = [210, 185, 160, 130, 100, 85, 70];
-const DARK_INK: [u8; 3] = [140, 100, 60];
+const DARK_INK: [u8; 2] = [100, 60];
 /// Some of them, enough to find where the labels are.
 const SOME_LIGHT_INK: [u8; 3] = [185, 130, 85];
 const SOME_DARK_INK: [u8; 1] = [100];
