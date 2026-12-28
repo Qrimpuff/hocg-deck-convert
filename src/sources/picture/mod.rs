@@ -724,7 +724,7 @@ fn to_import(found: &[FoundCard], (w, h): (u32, u32), db: &CardsDatabase) -> Pic
 
 /// Packs cards into a deck (when there is one oshi, or zero oshis while keeping an existing deck)
 /// or a card list.
-fn pack_cards(
+pub fn pack_cards(
     cards: Vec<CommonCard>,
     name: Option<String>,
     keep_deck_without_oshi: bool,

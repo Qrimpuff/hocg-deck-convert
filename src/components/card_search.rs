@@ -15,6 +15,7 @@ use crate::{
     components::{
         card::{Card, CardNavList},
         modal_popup::ModelPopup,
+        search_terms::{SearchTerm, illustration_texts, set_code},
     },
     sources::{
         CommonCard, DeckLike, DeckOrPile, ImageOptions,
@@ -242,8 +243,10 @@ impl TextFilter {
     fn normalize_text(&self, text: &str) -> String {
         // normalize the filter to hiragana, lowercase and remove extra spaces
 
+        // phones type curly apostrophes, and some cards have them
+        let text = text.replace(['‘', '’'], "'");
         let text = if self.case_sensitive {
-            text.to_string()
+            text
         } else {
             text.to_lowercase()
         };
@@ -290,6 +293,11 @@ impl Filters {
             .map(|f| FilterTag::Tag(f.text.0.clone()))
             .unwrap_or(FilterTag::All)
     }
+}
+
+/// Text as in the first part of [`prepare_text_cache`], to look for in it.
+pub fn normalize(text: &str) -> String {
+    TextFilter::from_part("", false).normalize_text(text)
 }
 
 pub fn prepare_text_cache(card: &hocg::Card) -> (String, String) {
@@ -414,6 +422,31 @@ fn qna_number_of(text: &str) -> Option<String> {
     Some(format!("Q{}", number.parse::<u32>().ok()?))
 }
 
+/// Takes the words with a meaning ("set 7", "1st"...) out of the text filters. Quoted text is
+/// always searched as is.
+fn take_search_terms(
+    filters: &mut Vec<TextFilter>,
+    is_set: impl Fn(&str) -> bool,
+) -> Vec<SearchTerm> {
+    let mut terms = vec![];
+    let mut i = 0;
+    while i < filters.len() {
+        let words = filters[i..]
+            .iter()
+            .take(SearchTerm::MAX_WORDS)
+            .take_while(|f| !f.exact_match)
+            .map(|f| normalize(&f.text.0))
+            .collect_vec();
+        if let Some((term, len)) = SearchTerm::parse(&words, &is_set) {
+            terms.push(term);
+            filters.drain(i..i + len);
+        } else {
+            i += 1;
+        }
+    }
+    terms
+}
+
 // return a list of cards that match the filters
 fn filter_cards(
     all_cards: &[(hocg::Card, (String, String))],
@@ -424,6 +457,7 @@ fn filter_cards(
     let mut filters_all_card = filters_texts.remove(&FilterField::All);
     // a Q&A number finds the cards it's about, instead of the text
     let mut qnas_cards = vec![];
+    let mut terms = vec![];
     if let Some(filters) = filters_all_card.as_mut() {
         filters.retain(|f| {
             let qna = (!f.exact_match)
@@ -434,6 +468,11 @@ fn filter_cards(
                 qnas_cards.push(&qna.referenced_cards);
             }
             qna.is_none()
+        });
+        terms = take_search_terms(filters, |code| {
+            all_cards
+                .iter()
+                .any(|(card, _)| set_code(&card.card_number) == code)
         });
         if filters.is_empty() {
             filters_all_card = None;
@@ -569,17 +608,24 @@ fn filter_cards(
         .map(|(card, cache)| {
             // extract "All" filter for general search field
             let Some(ref mut filters) = filters_all_card else {
-                return (card, false);
+                return (card, cache, false);
             };
 
             // will be fully filtered out in "filter by text, for illustrations"
-            (card, TextFilter::multi_check_cache(filters, cache))
+            (card, cache, TextFilter::multi_check_cache(filters, cache))
         })
         // filter illustrations
-        .flat_map(|(card, found_in_cache)| {
+        .flat_map(|(card, cache, found_in_cache)| {
+            let terms = &terms;
             card.illustrations
                 .iter()
                 .enumerate()
+                // filter by words with a meaning, if any
+                .filter(move |(_, i)| {
+                    terms
+                        .iter()
+                        .all(|t| t.check_card(card, &cache.0) || t.check_illustration(i))
+                })
                 .map(move |(n, i)| (card, found_in_cache, i, n))
         })
         // filter by text, for illustrations
@@ -590,20 +636,7 @@ fn filter_cards(
             };
 
             let mut found = *found_in_cache;
-            // Illustrator
-            found |= illust
-                .illustrator
-                .iter()
-                .any(|illustrator| TextFilter::multi_check(filters, illustrator));
-            // How the printing was distributed (promos, prizes, PR packs)
-            found |= [
-                &illust.promo_sources.japanese,
-                &illust.promo_sources.english,
-            ]
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|text| TextFilter::multi_check(filters, text));
+            found |= illustration_texts(illust).any(|t| TextFilter::multi_check(filters, t));
             found
         })
         // filter by rarity
@@ -896,7 +929,7 @@ pub fn CardSearch(
                         oninput: update_filter,
                         value: "{cards_filter}",
                         maxlength: 100,
-                        placeholder: "Search for a card... (e.g. Tokino Sora, hSD01-001, etc.)",
+                        placeholder: "Search for a card... (e.g. Tokino Sora, hSD01-001, set 1 debut, etc.)",
                     }
                 }
             }
@@ -1734,5 +1767,34 @@ mod tests {
         // not a Q&A: searched as text
         assert!(search("Q9").is_empty());
         assert!(search("\"Q1\"").is_empty());
+    }
+
+    #[test]
+    fn search_by_player_terms() {
+        let search = |text: &str| {
+            found(Filters {
+                texts: TextFilter::from_text_field(text),
+                ..Default::default()
+            })
+            .into_iter()
+            .map(|(number, _)| number)
+            .unique()
+            .sorted()
+            .collect_vec()
+        };
+        // the set, and the level
+        assert_eq!(search("Set 1 Sora debut"), vec!["hBP01-021"]);
+        assert_eq!(search("set1 sora debut"), vec!["hBP01-021"]);
+        assert_eq!(search("set ０１ sora debut"), vec!["hBP01-021"]);
+        assert!(search("set 2 sora debut").is_empty());
+        assert_eq!(search("set 2 mio 1st"), vec!["hBP02-026"]);
+        assert_eq!(search("suisei 2nd"), vec!["hBP01-081"]);
+        // the end of the card number
+        assert_eq!(search("mio -26"), vec!["hBP02-026"]);
+        assert_eq!(search("mio -026"), vec!["hBP02-026"]);
+        assert!(search("mio -27").is_empty());
+        // quoted: searched as text
+        assert!(search("\"set 1\" sora debut").is_empty());
+        assert!(search("set \"1\" sora debut").is_empty());
     }
 }

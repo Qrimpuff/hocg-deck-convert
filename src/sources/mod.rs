@@ -31,6 +31,7 @@ pub mod products;
 pub mod proxy_sheets;
 pub mod starter_decks;
 pub mod tabletop_sim;
+pub mod text_list;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeckType {
@@ -43,6 +44,7 @@ pub enum DeckType {
     ProxySheets,
     PriceCheck,
     Csv,
+    TextList,
     Picture,
     Unknown,
 }
