@@ -236,6 +236,38 @@ fn move_misplaced(found: &mut [Found], m: &Matcher, img: &Integral) -> bool {
     any
 }
 
+/// A card of a deck list found this much on its place in the grid is there (intersection over union).
+const ON_PLACE: f32 = 0.9;
+
+/// Replaces the cards of a deck list found off their place in the grid, or not surely, with the ones
+/// seen for sure at this place: a card with a label over it can look more like another one a bit
+/// off.
+fn replace_off_grid(found: &mut [Found], m: &Matcher, img: &Integral, (w, h): (f32, f32)) {
+    let (grid, _) = grid_hypotheses(found, w, h, true);
+    let places: Vec<Rect> = (grid.into_iter())
+        .filter_map(|(place, between)| between.then_some(place))
+        .collect();
+    for i in 0..found.len() {
+        let on = |place: &&Rect| place.overlap(&found[i].rect);
+        let Some(place) = (places.iter()).max_by(|a, b| on(a).total_cmp(&on(b))) else {
+            return;
+        };
+        let is_on = place.iou(&found[i].rect) >= ON_PLACE && !found[i].uncertain;
+        if is_on || on(&place) <= MAX_OVERLAP {
+            continue;
+        }
+        let Some(seen) = m.try_art_in_grid(img, *place, true) else {
+            continue;
+        };
+        let card = |f: &Found| &m.index.entries[f.entry].card_number;
+        let mut others = found.iter().enumerate().filter(|(j, _)| *j != i);
+        let is_free = others.all(|(_, o)| o.rect.overlap(&seen.rect) <= MAX_OVERLAP);
+        if !seen.uncertain && card(&seen) != card(&found[i]) && is_free {
+            found[i] = seen;
+        }
+    }
+}
+
 /// The places of the grid of the cards found (see [`grid_hypotheses`]), after the ones that don't
 /// fit in it are moved.
 fn grid_of(
@@ -902,8 +934,7 @@ impl Search {
                         if self.found.len() > self.on_grid {
                             // the places between them and the others
                             let (w, h) = (self.img.width() as f32, self.img.height() as f32);
-                            let (mut grid, _) = grid_of(&mut self.found, m, img, (w, h), true);
-                            grid.retain(|(_, between)| *between);
+                            let (grid, _) = grid_of(&mut self.found, m, img, (w, h), true);
                             self.last_grid = true;
                             self.stage = Stage::Grid(grid, 0, false);
                             return false;
@@ -1077,6 +1108,10 @@ impl Search {
     }
 
     fn finish_found(&mut self, m: &Matcher) {
+        if self.in_columns {
+            let size = (self.img.width() as f32, self.img.height() as f32);
+            replace_off_grid(&mut self.found, m, &self.integral, size);
+        }
         let outlines = std::mem::take(&mut self.outlines);
         // (nothing is wrong with a screenshot, but a photo can be of cards in columns)
         let is_photo = self.is_seen || self.edges.flatness() < SCREENSHOT_FLATNESS;

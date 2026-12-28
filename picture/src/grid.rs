@@ -172,6 +172,25 @@ fn pitch(positions: &[f32], size: f32) -> Option<f32> {
         .max_by(f32::total_cmp)
 }
 
+/// The places of a row under the ones of the sections of a deck list (with these tops, of cards of
+/// this height): the sections are farther apart than their rows, that have the same step.
+fn under_rows(tops: &[f32], h: f32) -> Vec<f32> {
+    let mut tops = tops.to_vec();
+    tops.sort_by(f32::total_cmp);
+    let steps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
+    let same = |step: f32| steps.iter().filter(move |s| (*s - step).abs() <= h * 0.06);
+    let step = (steps.iter().copied())
+        .filter(|&s| s >= h && same(s).count() >= 2)
+        .min_by(f32::total_cmp);
+    let Some(step) = step else {
+        return vec![];
+    };
+    (tops.windows(2))
+        .filter(|w| w[1] - w[0] >= step + h)
+        .map(|w| w[0] + step)
+        .collect()
+}
+
 /// The left sides of the columns of cards of the same size (`w` x `h`), when most of them line up
 /// in a regular grid, with at least `min` in their column and in their row. A few cards can be out
 /// of it: e.g. a section of a deck list laid out differently, under the others.
@@ -279,12 +298,13 @@ pub fn grid_hypotheses(
             }
             values.extend(extra);
         }
-        for &y in &ys {
+        // (the last row of a section can have a single card)
+        let under = if columns { under_rows(&ys, h) } else { vec![] };
+        let rows = (ys.iter().map(|&y| (y, columns && y_range.contains(&y))))
+            .chain(under.into_iter().map(|y| (y, false)));
+        for (y, between) in rows {
             for &x in &xs {
-                out.push((
-                    Rect::upright(x, y, w, h),
-                    columns && x_range.contains(&x) && y_range.contains(&y),
-                ));
+                out.push((Rect::upright(x, y, w, h), between && x_range.contains(&x)));
             }
         }
     }
