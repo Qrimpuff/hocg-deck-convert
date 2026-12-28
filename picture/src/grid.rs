@@ -62,6 +62,52 @@ pub fn sizes(found: &[Found]) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// A card found this much smaller than the ones in line with it (area) is likely only a part of the
+/// card: e.g. the lines around its artwork, when a badge is over a corner of its sides.
+const PART: f32 = 0.93;
+/// How far apart the centers of cards in the same row or column can be, in card sizes (a part of a
+/// card is not at its center).
+const IN_LINE: f32 = 0.15;
+
+/// The cards of a deck list that don't fit with the others: likely a part of a card, or uncertain.
+/// With the place where the card should be, of the size of the ones in its row and its column, and
+/// in line with them.
+pub fn misplaced(found: &[Found]) -> Vec<(usize, Rect)> {
+    let center = |r: &Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let median = |mut values: Vec<f32>| {
+        values.sort_by(f32::total_cmp);
+        values.get(values.len() / 2).copied()
+    };
+    let place = |i: usize| {
+        let f = &found[i];
+        let (x, y) = center(&f.rect);
+        let in_line = |near: &dyn Fn(&Rect) -> bool| -> Vec<Found> {
+            let others = found.iter().enumerate();
+            let others = others.filter(|(j, o)| *j != i && near(&o.rect));
+            others.map(|(_, o)| o.clone()).collect()
+        };
+        let row = in_line(&|o| (center(o).1 - y).abs() <= o.h * IN_LINE);
+        let column = in_line(&|o| (center(o).0 - x).abs() <= o.w * IN_LINE);
+        if row.is_empty() || column.is_empty() {
+            return None;
+        }
+        let (w, h) = median_size(&[&row[..], &column[..]].concat());
+        let is_whole = |r: &Rect| r.w * r.h >= w * h * PART;
+        if is_whole(&f.rect) && !f.uncertain {
+            return None;
+        }
+        // (the others can be parts of cards too)
+        let whole = |cards: &[Found]| -> Vec<(f32, f32)> {
+            let whole = cards.iter().filter(|o| is_whole(&o.rect));
+            whole.map(|o| center(&o.rect)).collect()
+        };
+        let x = median(whole(&column).iter().map(|c| c.0).collect())?;
+        let y = median(whole(&row).iter().map(|c| c.1).collect())?;
+        Some((i, Rect::upright(x - w / 2.0, y - h / 2.0, w, h)))
+    };
+    (0..found.len()).filter_map(place).collect()
+}
+
 /// Groups close values, returns the average of each group.
 fn cluster(mut values: Vec<f32>, tolerance: f32) -> Vec<f32> {
     values.sort_by(f32::total_cmp);
@@ -271,6 +317,38 @@ mod tests {
         let mut sizes = sizes(&cards);
         sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert_eq!(sizes, [(50.0, 71.0), (101.0, 141.0)]);
+    }
+
+    #[test]
+    fn cards_that_dont_fit_in_the_grid() {
+        // 3 rows of 4 cards
+        let mut cards: Vec<Found> = (0..12)
+            .map(|i| ((i % 4) as f32 * 120.0, (i / 4) as f32 * 160.0))
+            .map(|(x, y)| found(Rect::upright(x, y, 100.0, 140.0)))
+            .collect();
+        // (a larger one, over them)
+        cards.push(found(Rect::upright(0.0, -300.0, 150.0, 210.0)));
+        assert_eq!(misplaced(&cards), []);
+
+        // two found from under the bar at their top, in the same row
+        cards[5].rect = Rect::upright(123.0, 180.0, 94.0, 118.0);
+        cards[6].rect = Rect::upright(243.0, 180.0, 94.0, 118.0);
+        // an uncertain one, about where it should be
+        cards[8].rect.y += 5.0;
+        cards[8].uncertain = true;
+        let place = |x: f32, y: f32| Rect::upright(x, y, 100.0, 140.0);
+        assert_eq!(
+            misplaced(&cards),
+            [
+                (5, place(120.0, 160.0)),
+                (6, place(240.0, 160.0)),
+                (8, place(0.0, 320.0)),
+            ]
+        );
+
+        // there is nothing to tell where a card alone in its row should be
+        cards.truncate(9);
+        assert!(misplaced(&cards).iter().all(|(i, _)| *i != 8));
     }
 
     #[test]

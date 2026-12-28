@@ -886,6 +886,16 @@ pub(crate) mod tests {
         test_matcher(entries)
     }
 
+    /// A matcher of the hashes of these cards.
+    pub(crate) fn matcher_of_hashes(cards: &[RgbImage]) -> Matcher {
+        let entry = |(i, img): (usize, &RgbImage)| {
+            let rect = Rect::upright(0.0, 0.0, img.width() as f32, img.height() as f32);
+            let hash = CardHasher::new().hash(&Integral::new(img).crop(&rect));
+            make_entry(&format!("hBP01-00{i}"), 0, CardRarity::Common, hash)
+        };
+        test_matcher(cards.iter().enumerate().map(entry).collect())
+    }
+
     fn with_arts(mut entries: Vec<Entry>, arts: &[&RgbImage]) -> Matcher {
         let mut index = Vec::new();
         for (i, (entry, img)) in entries.iter_mut().zip(arts).enumerate() {

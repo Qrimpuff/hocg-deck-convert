@@ -17,7 +17,7 @@ use crate::covered::{self, Covered};
 use crate::edges::{self, Edges, TURNS};
 use crate::field::Fields;
 use crate::foil::Foils;
-use crate::grid::{art_scan_windows, grid_hypotheses, median_size, sizes};
+use crate::grid::{art_scan_windows, grid_hypotheses, median_size, misplaced, sizes};
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, ART_NEAR, Found, Matcher};
 use crate::outlines::Outline;
@@ -196,6 +196,42 @@ fn drop_small(found: &mut Vec<Found>) {
             in_line.count() >= 3 && !all.iter().any(|o| !small(o) && o.overlap(r) > 0.1)
         };
         found.retain(|f| !small(&f.rect) || in_line(&f.rect));
+    }
+}
+
+/// Moves the cards of a deck list that don't fit in its grid to where they should be, when they
+/// match better there (a part of a card can be on longer edges than its sides, and is then found
+/// first). Returns whether there are any.
+fn move_misplaced(found: &mut [Found], m: &Matcher, img: &Integral) -> bool {
+    let mut any = false;
+    for (i, place) in misplaced(found) {
+        let Some(moved) = m.try_rect(img, place, false) else {
+            continue;
+        };
+        let mut others = found.iter().enumerate().filter(|(j, _)| *j != i);
+        let is_free = others.all(|(_, o)| o.rect.overlap(&moved.rect) <= MAX_OVERLAP);
+        if moved.dist < found[i].dist && is_free {
+            found[i] = moved;
+            any = true;
+        }
+    }
+    any
+}
+
+/// The places of the grid of the cards found (see [`grid_hypotheses`]), after the ones that don't
+/// fit in it are moved.
+fn grid_of(
+    found: &mut [Found],
+    m: &Matcher,
+    img: &Integral,
+    (w, h): (f32, f32),
+    screenshot: bool,
+) -> (Vec<(Rect, bool)>, bool) {
+    let (grid, in_columns) = grid_hypotheses(found, w, h, screenshot);
+    if in_columns && move_misplaced(found, m, img) {
+        (grid_hypotheses(found, w, h, screenshot).0, true)
+    } else {
+        (grid, in_columns)
     }
 }
 
@@ -618,7 +654,7 @@ impl Search {
                 let free = (*next..all.len()).find(|&i| !on_card(&self.found, &all[i].1, 0.3));
                 let Some(i) = free else {
                     let (w, h) = (self.img.width() as f32, self.img.height() as f32);
-                    let (grid, in_columns) = grid_hypotheses(&self.found, w, h, false);
+                    let (grid, in_columns) = grid_of(&mut self.found, m, img, (w, h), false);
                     self.in_columns = in_columns;
                     self.stage = Stage::Grid(grid, 0, false);
                     return false;
@@ -644,7 +680,7 @@ impl Search {
                         // the places that are now between cards
                         let (w, h) = (self.img.width() as f32, self.img.height() as f32);
                         let flat = self.edges.flatness() >= SCREENSHOT_FLATNESS;
-                        let (mut grid, _) = grid_hypotheses(&self.found, w, h, flat);
+                        let (mut grid, _) = grid_of(&mut self.found, m, img, (w, h), flat);
                         grid.retain(|(_, between)| *between);
                         self.stage = Stage::Grid(grid, 0, false);
                         return false;
@@ -806,7 +842,7 @@ impl Search {
                     if let Some(before) = self.maybe_columns.take() {
                         // the places of the grid, now that it can be told, or a photo after all
                         let (w, h) = (self.img.width() as f32, self.img.height() as f32);
-                        let (grid, in_columns) = grid_hypotheses(&self.found, w, h, true);
+                        let (grid, in_columns) = grid_of(&mut self.found, m, img, (w, h), true);
                         self.in_columns = in_columns;
                         self.stage = if in_columns {
                             Stage::Grid(grid, 0, false)
@@ -1059,6 +1095,40 @@ mod tests {
         let search = read_as_a_deck_list(&cards[..]);
         assert!(search.in_columns && matches!(search.stage, Stage::Grid(..)));
         assert_eq!(search.found.len(), 9);
+    }
+
+    #[test]
+    fn a_part_of_a_card_in_a_deck_list_is_moved_to_the_card() {
+        use crate::matcher::tests::{blocks, matcher_of_hashes};
+
+        // 2 rows of 3 cards
+        let cards: Vec<RgbImage> = (1..7).map(|seed| blocks(126, 176, seed)).collect();
+        let mut page = RgbImage::from_pixel(600, 500, image::Rgb([250; 3]));
+        let place = |i: usize| (30 + (i % 3) * 180, 30 + (i / 3) * 230);
+        for (i, card) in cards.iter().enumerate() {
+            let (x, y) = place(i);
+            image::imageops::replace(&mut page, card, x as i64, y as i64);
+        }
+        let img = Integral::new(&page);
+        let matcher = matcher_of_hashes(&cards);
+        let mut all: Vec<Found> = (0..cards.len())
+            .map(|i| Found {
+                entry: i,
+                ..found(place(i).0 as f32, place(i).1 as f32, 126.0)
+            })
+            .collect();
+        // one was found from under the bar at its top
+        let whole = all[4].rect;
+        all[4].rect = Rect::upright(whole.x + 4.0, whole.y + 26.0, 118.0, 148.0);
+        (all[4].dist, all[4].uncertain) = (140, true);
+        assert!(move_misplaced(&mut all, &matcher, &img));
+        assert!(all[4].rect.iou(&whole) > 0.95, "{:?}", all[4].rect);
+        assert!(all[4].entry == 4 && all[4].dist < 50 && !all[4].uncertain);
+
+        // an uncertain card that doesn't match better at its place stays uncertain
+        (all[4].rect, all[4].dist, all[4].uncertain) = (whole, 0, true);
+        assert!(!move_misplaced(&mut all, &matcher, &img));
+        assert!(all[4].uncertain);
     }
 
     #[test]
