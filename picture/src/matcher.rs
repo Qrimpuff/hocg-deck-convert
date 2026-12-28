@@ -73,6 +73,8 @@ const ART_SAME_COLOR: u32 = 80;
 /// Minimum white-balanced CMY distance margin between two color-swapped card numbers before
 /// flagging the match as uncertain.
 const COLOR_AMBIGUOUS_MARGIN: f32 = 8.0;
+/// (unless its whole-card hash is closer than the other one's by this much).
+const COLOR_HASH_MARGIN: u32 = 28;
 /// and are told apart by the whole-card hash when their artwork is about as close.
 const ART_CLOSE: u32 = 36;
 
@@ -296,6 +298,7 @@ impl Matcher {
             return None;
         }
         let mut second_color = f32::INFINITY;
+        let mut second_hash = u32::MAX;
         let mut winning = Vec::new();
         for &(a, i) in &self.index.arts {
             if a.dist(&own_art) <= ART_SAME_COLOR
@@ -306,12 +309,14 @@ impl Matcher {
                     winning.push((hash::dist(card_hash, &e.hash), i));
                 } else {
                     second_color = second_color.min(hash::color_dist(obs, c));
+                    second_hash = second_hash.min(hash::dist(card_hash, &e.hash));
                 }
             }
         }
         let (min_d, min_i) = winning.iter().copied().min().unwrap_or((u32::MAX, entry));
         let chosen = self.prefer_common(min_d, min_i, winning);
-        let ambiguous = second_color < best_color + COLOR_AMBIGUOUS_MARGIN;
+        let ambiguous = second_color < best_color + COLOR_AMBIGUOUS_MARGIN
+            && second_hash < min_d.saturating_add(COLOR_HASH_MARGIN);
         Some((chosen, ambiguous))
     }
 

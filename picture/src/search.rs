@@ -261,7 +261,8 @@ fn replace_off_grid(found: &mut [Found], m: &Matcher, img: &Integral, (w, h): (f
         let card = |f: &Found| &m.index.entries[f.entry].card_number;
         let mut others = found.iter().enumerate().filter(|(j, _)| *j != i);
         let is_free = others.all(|(_, o)| o.rect.overlap(&seen.rect) <= MAX_OVERLAP);
-        if !seen.uncertain && card(&seen) != card(&found[i]) && is_free {
+        let is_better = found[i].uncertain || card(&seen) != card(&found[i]);
+        if !seen.uncertain && is_better && is_free {
             found[i] = seen;
         }
     }
@@ -1270,6 +1271,12 @@ mod tests {
             ..other.clone()
         };
         assert_eq!(replaced(unsure).entry, 4);
+        // (the same card)
+        let unsure = Found {
+            uncertain: true,
+            ..all[4].clone()
+        };
+        assert!(!replaced(unsure).uncertain);
         // a card at its place, for sure
         let sure = Found {
             rect: place(4),
