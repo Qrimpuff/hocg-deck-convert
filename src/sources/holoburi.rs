@@ -1,16 +1,21 @@
 use std::{collections::BTreeMap, error::Error, ops::Not};
 
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
+use dioxus::logger::tracing::debug;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::DeckType;
+use crate::app_state::use_persisted;
 use crate::sources::DeckOrPile;
+use crate::tracker::TrackEvent;
+use crate::{AUTO_SAVE_DECK, DeckType, EventType, HOCG_DECK_CONVERT_API, track_event};
 
 use super::deck_file::{DeckFileExport, DeckFileImport};
+use super::deck_log::http_client;
 use super::{CardsDatabase, CommonCard, CommonDeck, MergeCommonCards};
 
 const FORMAT_PREFIX: &str = "hocg1.";
+const REPLAY_URL_PATH: &str = "holoburi.com/#replay=";
 
 // card number -> art key, e.g. "hBP02-033" -> "SR_2"
 type ArtKeys = BTreeMap<String, String>;
@@ -147,9 +152,212 @@ impl Deck {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct ViewReplayRequest<'a> {
+    replay_id: &'a str,
+}
+
+/// The decks of both players of an online match, in the format of the deck codes.
+#[derive(Debug, Clone, Deserialize)]
+struct Replay {
+    p1: Deck,
+    p2: Deck,
+}
+
+impl Replay {
+    // through our API: holoBuri's own can't be read from other websites
+    async fn from_id(replay_id: &str) -> Result<Self, Box<dyn Error>> {
+        let resp = http_client()
+            .post(format!("{HOCG_DECK_CONVERT_API}/view-holoburi-replay"))
+            .json(&ViewReplayRequest { replay_id })
+            .send()
+            .await
+            .map_err(|_| "service unavailable")?;
+
+        let is_success = resp.status().is_success();
+        let content = resp.text().await?;
+        debug!("{:?}", content);
+
+        if !is_success {
+            // the body is the error message
+            return Err(if content.is_empty() {
+                "service unavailable".into()
+            } else {
+                content.into()
+            });
+        }
+        Ok(serde_json::from_str(&content)?)
+    }
+}
+
+/// The replay id of a holoBuri replay link, e.g. https://holoburi.com/#replay=Iy0BKSe6de6i
+fn parse_replay_id(url: &str) -> Option<&str> {
+    let idx = url.to_ascii_lowercase().find(REPLAY_URL_PATH)?;
+    let id = url[idx + REPLAY_URL_PATH.len()..].trim_end();
+    (!id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+    .then_some(id)
+}
+
+/// The oshi of a deck, to tell the decks of a replay apart.
+fn oshi_name(deck: &Deck, db: &CardsDatabase) -> String {
+    let card_number = &deck.oshi.0;
+    db.get(card_number)
+        .and_then(|card| {
+            let name = &card.name;
+            name.english.as_ref().or(name.japanese.as_ref()).cloned()
+        })
+        .unwrap_or_else(|| card_number.clone())
+}
+
+#[component]
+fn ReplayImport(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) -> Element {
+    #[derive(Serialize)]
+    struct EventData {
+        format: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+    impl TrackEvent for EventData {}
+
+    let mut replay_error = use_signal(String::new);
+    let mut replay_url = use_persisted(Some("import.holoburi.replay".into()), String::new);
+    let mut replay: Signal<Option<Replay>> = use_signal(|| None);
+    let mut imported: Signal<Option<usize>> = use_signal(|| None);
+    let mut loading = use_signal(|| false);
+
+    let update_url = move |event: Event<FormData>| {
+        let url = event.value();
+        *replay_error.write() = if url.trim().is_empty() || parse_replay_id(&url).is_some() {
+            String::new()
+        } else {
+            "Invalid replay link".into()
+        };
+        *replay_url.write() = url;
+        *replay.write() = None;
+        *imported.write() = None;
+    };
+
+    let load_replay = move || async move {
+        let Some(id) = parse_replay_id(&replay_url.read()).map(String::from) else {
+            return;
+        };
+        *loading.write() = true;
+        *replay_error.write() = String::new();
+        *replay.write() = None;
+        *imported.write() = None;
+
+        match Replay::from_id(&id).await {
+            Ok(decks) => *replay.write() = Some(decks),
+            Err(e) => {
+                *replay_error.write() = e.to_string();
+                track_event(
+                    EventType::Import("holoBuri".into()),
+                    EventData {
+                        format: "holoBuri replay",
+                        error: Some(e.to_string()),
+                    },
+                );
+            }
+        }
+
+        *loading.write() = false;
+    };
+
+    let mut import_deck = move |player: usize, deck: Deck| {
+        *imported.write() = Some(player);
+        *common_deck.write() = DeckOrPile::Deck(Deck::to_common_deck(deck, &db.read()));
+        AUTO_SAVE_DECK.write().replace(common_deck.read().clone());
+        track_event(
+            EventType::Import("holoBuri".into()),
+            EventData {
+                format: "holoBuri replay",
+                error: None,
+            },
+        );
+    };
+
+    let can_load = move || parse_replay_id(&replay_url.read()).is_some() && !*loading.read();
+
+    let players = replay
+        .read()
+        .iter()
+        .flat_map(|r| [(1, r.p1.clone()), (2, r.p2.clone())])
+        .map(|(player, deck)| (player, oshi_name(&deck, &db.read()), deck))
+        .collect::<Vec<_>>();
+
+    rsx! {
+        form {
+            onsubmit: move |e| async move {
+                e.prevent_default();
+                if can_load() {
+                    load_replay().await;
+                }
+            },
+            div { class: "field",
+                label { "for": "holoburi_import_replay_url", class: "label", "holoBuri replay link" }
+                div { class: "control",
+                    input {
+                        id: "holoburi_import_replay_url",
+                        class: "input",
+                        disabled: *loading.read(),
+                        r#type: "search",
+                        placeholder: "https://holoburi.com/#replay=....",
+                        oninput: update_url,
+                        value: "{replay_url}",
+                    }
+                }
+                p { class: "help is-danger", "{replay_error}" }
+            }
+
+            div { class: "field",
+                div { class: "control",
+                    button {
+                        r#type: "button",
+                        class: "button",
+                        class: if *loading.read() { "is-loading" },
+                        disabled: !can_load(),
+                        onclick: move |_| async move {
+                            load_replay().await;
+                        },
+                        span { class: "icon",
+                            i { class: "fa-solid fa-cloud-arrow-down" }
+                        }
+                        span { "Load replay" }
+                    }
+                }
+            }
+        }
+
+        if !players.is_empty() {
+            div { class: "field mt-4",
+                p { class: "label", "Choose the deck to import" }
+                div { class: "buttons",
+                    for (player , name , deck) in players {
+                        button {
+                            key: "{player}",
+                            r#type: "button",
+                            class: "button",
+                            class: if *imported.read() == Some(player) { "is-link is-selected" },
+                            onclick: move |_| import_deck(player, deck.clone()),
+                            "Player {player}: {name}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) -> Element {
     rsx! {
+        ReplayImport { common_deck, db }
+
+        hr {}
+
         DeckFileImport {
             deck_type: DeckType::HoloBuri,
             fallback_deck_type: DeckType::HoloBuri,
@@ -227,6 +435,53 @@ mod tests {
 
         let deck = Deck::from_text(CODE_WITH_ARTS).unwrap();
         assert_eq!(deck.to_text().unwrap(), CODE_WITH_ARTS);
+    }
+
+    #[test]
+    fn parses_replay_links() {
+        assert_eq!(
+            parse_replay_id(" https://holoburi.com/#replay=_mpnYaw33I7Z "),
+            Some("_mpnYaw33I7Z")
+        );
+        // the case of the id matters
+        assert_eq!(
+            parse_replay_id("HoloBuri.com/#replay=Ww00-76ixwqq"),
+            Some("Ww00-76ixwqq")
+        );
+        assert_eq!(parse_replay_id("https://holoburi.com/#replay="), None);
+        assert_eq!(parse_replay_id("https://holoburi.com/#replay=a/b"), None);
+        assert_eq!(parse_replay_id("https://holoburi.com/?room=ABCD"), None);
+        assert_eq!(parse_replay_id("https://example.com/#replay=abc"), None);
+        assert_eq!(parse_replay_id(CODE_WITH_ARTS), None);
+        assert_eq!(parse_replay_id(""), None);
+    }
+
+    #[test]
+    fn reads_decks_of_replay() {
+        let db = fixture_db();
+        let replay: Replay = serde_json::from_str(
+            r#"{
+                "p1": {"o": "hBP01-007", "m": [["hBP01-081", 4]], "c": [["hY01-001", 20]], "a": [["hBP01-081", "SR"]]},
+                "p2": {"o": "hXX99-999", "m": [["hBP01-081", 7]], "c": [["hY01-001", 20]]}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(oshi_name(&replay.p1, &db), "Hoshimachi Suisei");
+        assert_eq!(oshi_name(&replay.p2, &db), "hXX99-999");
+
+        let p1 = Deck::to_common_deck(replay.p1, &db);
+        assert_eq!(p1.name, None);
+        assert_eq!(
+            p1.main_deck,
+            vec![CommonCard::from_card_number_and_illustration_idx(
+                "hBP01-081".into(),
+                4,
+                4
+            )]
+        );
+        // no arts, and more than 4 copies
+        let p2 = Deck::to_common_deck(replay.p2, &db);
+        assert_eq!(p2.main_deck[0].amount, 7);
     }
 
     fn fixture_db() -> CardsDatabase {

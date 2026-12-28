@@ -46,7 +46,11 @@ use crate::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GIT_HASH: Option<&str> = option_env!("GIT_HASH");
 const GIT_TIMESTAMP: Option<&str> = option_env!("GIT_TIMESTAMP");
-const HOCG_DECK_CONVERT_API: &str = "https://hocg-deck-convert-api.onrender.com";
+/// Base URL of the API. Set `HOCG_API_URL` at build time to test against a local one.
+const HOCG_DECK_CONVERT_API: &str = match option_env!("HOCG_API_URL") {
+    Some(url) => url,
+    None => "https://hocg-deck-convert-api.onrender.com",
+};
 /// Base URL of the cards database and images. Set `HOCG_ASSETS_URL` at build time to test
 /// against a local copy of the `gh-pages` branch.
 pub const HOCG_ASSETS_URL: &str = match option_env!("HOCG_ASSETS_URL") {
