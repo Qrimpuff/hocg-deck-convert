@@ -671,6 +671,7 @@ fn styled(
     img: &RgbImage,
     cards: &[Rect],
     ids: &[usize],
+    cheers: &[bool],
     smallest: f32,
 ) -> Option<(Vec<Label>, bool)> {
     let line = middle(cards.iter().map(|c| c.h))?;
@@ -751,7 +752,10 @@ fn styled(
             .any(|(n, digits)| *n == 1 && in_badge(digits));
         // the fans of the cards without a label, with the cards found in them (another card is not
         // in the fan of this one)
-        let is_same = |i: usize, j: usize| ids[i] == ids[j] || !same_size(&cards[i], &cards[j]);
+        // (a copy of a cheer can look like one of another color, when it is partly seen)
+        let is_same = |i: usize, j: usize| {
+            ids[i] == ids[j] || cheers[i] && cheers[j] || !same_size(&cards[i], &cards[j])
+        };
         let fans: Vec<Option<(u32, Vec<usize>)>> = (0..cards.len())
             .map(|i| {
                 let fan = || fan(reader, img, cards, i, &style, badge);
@@ -1129,15 +1133,21 @@ fn counters(reader: &Reader, img: &RgbImage, cards: &[Rect], labels: &mut [Optio
 }
 
 /// The number of copies written next to each card, if it can be read (or 0 in a list of all the
-/// cards that can be added). The copies of a card have the same `id`.
+/// cards that can be added). The copies of a card have the same `id`, and the `cheers` are the ones
+/// that all look alike.
 ///
 /// They are certainly labels when most are in the same badge, at the same place next to their card,
 /// and one of them is the number of copies seen under its card (also given).
-pub fn labels(img: &RgbImage, cards: &[Rect], ids: &[usize]) -> (Vec<Label>, bool) {
+pub fn labels(
+    img: &RgbImage,
+    cards: &[Rect],
+    ids: &[usize],
+    cheers: &[bool],
+) -> (Vec<Label>, bool) {
     let reader = Reader::new();
     let styled = [SMALLER, SMALL]
         .into_iter()
-        .find_map(|smallest| styled(&reader, img, cards, ids, smallest));
+        .find_map(|smallest| styled(&reader, img, cards, ids, cheers, smallest));
     if let Some((mut labels, in_badges)) = styled {
         // (the cheers can have another size, with their label at another place: nothing else next
         // to a card looks like a number of two digits)
@@ -1582,7 +1592,12 @@ mod tests {
             Label::Of(n) => n,
             Label::Copy => panic!("a card is not a copy"),
         };
-        labels(img, cards, ids).0.into_iter().map(of).collect()
+        let cheers = vec![false; cards.len()];
+        labels(img, cards, ids, &cheers)
+            .0
+            .into_iter()
+            .map(of)
+            .collect()
     }
 
     fn c(ch: char, dist: f32) -> Char {
@@ -1885,9 +1900,15 @@ mod tests {
         let mut expected = vec![four; 10];
         let twenty = Label::Of(Some(20));
         expected.extend([twenty, Label::Copy, Label::Copy, Label::Of(Some(2))]);
-        let mut ids = ids(&cards);
-        (ids[11], ids[12]) = (10, 10);
-        assert_eq!(labels(&img, &cards, &ids), (expected, true));
+        // (they look like cheers of other colors)
+        let mut cheers = [false; 14];
+        cheers[10..].fill(true);
+        let found = labels(&img, &cards, &ids(&cards), &cheers);
+        assert_eq!(found, (expected, true));
+        // another card can't be in the fan
+        cheers[12] = false;
+        let (found, _) = labels(&img, &cards, &ids(&cards), &cheers);
+        assert!(!found.contains(&Label::Copy));
     }
 
     #[test]
@@ -1913,7 +1934,14 @@ mod tests {
             draw_badge(&mut img, (x - 18, y - 18), text, 14, [20, 20, 20]);
         }
         assert_eq!(
-            styled(&Reader::new(), &img, &cards, &ids(&cards), SMALL),
+            styled(
+                &Reader::new(),
+                &img,
+                &cards,
+                &ids(&cards),
+                &[false; 15],
+                SMALL
+            ),
             None
         );
     }
@@ -2020,9 +2048,12 @@ mod tests {
             draw_badge(&mut img, (x - 18, y - 18), "7", 14, [20, 20, 20]);
         }
         let copies = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6];
-        assert_eq!(styled(&reader, &img, &cards, &copies, SMALL), None);
+        assert_eq!(
+            styled(&reader, &img, &cards, &copies, &[false; 15], SMALL),
+            None
+        );
         // (they would be the labels of different cards)
-        assert!(styled(&reader, &img, &cards, &ids(&cards), SMALL).is_some());
+        assert!(styled(&reader, &img, &cards, &ids(&cards), &[false; 15], SMALL).is_some());
         // no number at all
         let cards = draw_cards(&mut img, 10, 5);
         assert_eq!(amounts(&img, &cards, &copies), [None; 10]);

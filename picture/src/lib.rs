@@ -1005,13 +1005,18 @@ fn found_cards(
     let mut kept: Vec<usize> = (0..found.len()).collect();
     if is_upright && !searched.as_taken && rects.len() > 1 {
         let ids: Vec<_> = found.iter().map(|f| f.entry).collect();
+        let is_cheer = |f: &Found| {
+            let entry = &m.index.entries[f.entry];
+            !entry.is_main && entry.max_amount > 1
+        };
+        let cheers: Vec<_> = found.iter().map(is_cheer).collect();
         let (labels, in_badges) = match details {
             Some(details) => {
                 let scale = details.width() as f32 / search.image().width() as f32;
                 let rects: Vec<_> = rects.iter().map(|r| r.scaled(scale)).collect();
-                labels::labels(details, &rects, &ids)
+                labels::labels(details, &rects, &ids, &cheers)
             }
-            None => labels::labels(search.image(), &rects, &ids),
+            None => labels::labels(search.image(), &rects, &ids, &cheers),
         };
         let covered = found.iter().filter(|f| f.covered.is_some()).count();
         let numbers: Vec<Option<u32>> = (labels.iter())
