@@ -582,6 +582,8 @@ fn is_in_row(card: &Rect, r: &Rect) -> bool {
 pub(crate) struct Covered {
     artworks: Arc<Artworks>,
     bits: Vec<Bits>,
+    /// the picture is flat (a screenshot): a card of another size is one of another section
+    is_flat: bool,
     /// the size of the windows, if it is the one of the cards
     size: Option<f32>,
     /// the sizes to look for next
@@ -605,10 +607,11 @@ pub(crate) struct Covered {
 
 impl Covered {
     /// From the rectangles that were not cards: they show the size of the cards.
-    pub(crate) fn new(matcher: &Matcher, rejected: Vec<Rect>) -> Self {
+    pub(crate) fn new(matcher: &Matcher, rejected: Vec<Rect>, is_flat: bool) -> Self {
         Self {
             artworks: matcher.artworks(),
             bits: matcher.index.unique_arts.iter().map(Bits::new).collect(),
+            is_flat,
             size: None,
             sizes: vec![],
             again: false,
@@ -833,7 +836,7 @@ impl Covered {
             && let Some(&(count, size)) = self.widths(found).first()
             && count >= MANY
         {
-            found.retain(|f| !other_size(f.rect.w, size));
+            found.retain(|f| !other_size(f.rect.w, size) || self.is_flat && !f.uncertain);
         }
         found.len() < before
     }

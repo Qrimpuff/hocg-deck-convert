@@ -3,6 +3,36 @@
 
 use image::RgbImage;
 
+/// Pictures are reduced to this size (the longest side): the cards are still big enough to be
+/// recognized, and reading them stays fast.
+const LONGEST: u32 = 1600;
+/// How much taller than wide a picture is at most to be reduced to [`LONGEST`]. The taller ones (all
+/// of a page on a phone) would have very small cards: they keep their width, as long as they don't
+/// have more pixels than the other pictures.
+const TALL: f32 = 2.5;
+const MOST_PIXELS: f32 = 1600.0 * 1200.0;
+/// The details of a picture have at most this many pixels.
+const MOST_DETAILS: f32 = 4_800_000.0;
+
+/// The longest side a picture of this size is reduced to, to be read.
+pub fn longest_to_read(width: u32, height: u32) -> u32 {
+    let ratio = height as f32 / width.max(1) as f32;
+    if ratio <= TALL {
+        return LONGEST;
+    }
+    let same_width = LONGEST as f32 / TALL * ratio;
+    same_width.min((MOST_PIXELS * ratio).sqrt()) as u32
+}
+
+/// The longest side a picture of this size is reduced to, for its details (`None` when they are
+/// not much better than the picture that is read).
+pub fn longest_of_details(width: u32, height: u32) -> Option<u32> {
+    let longest = width.max(height);
+    let pixels = width as f32 * height as f32;
+    let details = longest as f32 * (MOST_DETAILS / pixels.max(1.0)).sqrt().min(1.0);
+    (details > longest.min(longest_to_read(width, height)) as f32 * 1.1).then_some(details as u32)
+}
+
 /// The pixels of the picture that make one of the smaller one, along a side: the first one, and
 /// how much each counts.
 struct Part {
@@ -149,6 +179,31 @@ mod tests {
             assert_eq!(shrunk, shrink(&picture, 160, 1));
             assert_eq!(shrunk, shrink(&picture, 160, 1000));
         }
+    }
+
+    #[test]
+    fn tall_pictures_keep_their_width() {
+        // photos, wide ones, and a screen of a phone
+        for (w, h) in [(4000, 3000), (3713, 1433), (1080, 2400), (300, 200)] {
+            assert_eq!(longest_to_read(w, h), 1600);
+        }
+        // all of a page on a phone: its cards are as wide as on the tallest of the others
+        let longest = longest_to_read(1000, 4000);
+        assert!((longest as f32 / 4.0 - 640.0).abs() < 1.0, "{longest}");
+        // (with at most as many pixels as the others)
+        let longest = longest_to_read(1000, 20_000) as f32;
+        assert!(longest * longest / 20.0 <= 1600.0 * 1200.0);
+    }
+
+    #[test]
+    fn details_of_large_pictures() {
+        // small ones are read as they are
+        assert_eq!(longest_of_details(1200, 900), None);
+        assert_eq!(longest_of_details(1700, 900), None);
+        assert_eq!(longest_of_details(1440, 2560), Some(2560));
+        let longest = longest_of_details(8000, 6000).unwrap() as f32;
+        assert!(longest * longest * 0.75 <= MOST_DETAILS && longest > 2500.0);
+        assert_eq!(longest_of_details(0, 0), None);
     }
 
     #[test]

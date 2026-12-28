@@ -50,6 +50,7 @@ use hocg_fan_sim_assets_model::card_codes::CardCodes;
 use hocg_fan_sim_assets_model::recognition::RecognitionTable;
 pub use image::RgbImage;
 use image::{GrayImage, imageops};
+use labels::Label;
 use matcher::{Found, Matcher};
 use photo::Networks;
 pub use problems::Problem;
@@ -57,11 +58,17 @@ use progress::{Progress, Work};
 use quad::Quad;
 use rect::Rect;
 use search::Search;
-pub use shrink::Shrink;
+pub use shrink::{Shrink, longest_of_details, longest_to_read};
 use stacks::{Card, Stacks};
 use std::sync::Arc;
 
 pub use live::{Guess, Lens};
+
+/// The cards of a deck list narrower than this are too small (in pixels), and how wide they are on
+/// the larger picture that is searched then, at least this much larger.
+const SMALL_CARD: f32 = 50.0;
+const CLOSER_CARD: f32 = 70.0;
+const LARGER: f32 = 1.2;
 
 /// With fewer cards, the picture may be sideways (e.g. a photo taken in portrait of cards in
 /// landscape): it is also read turned a quarter turn each way.
@@ -295,6 +302,8 @@ struct Searched {
     /// the lines of a photo looked like it was taken at an angle, but it is searched as it was
     /// taken
     as_taken: bool,
+    /// how much larger it is than the picture (see [`Reading::look_closer`])
+    closer: f32,
 }
 
 /// The reading of a picture, a step at a time: each step is short (a few milliseconds), so a
@@ -319,6 +328,10 @@ pub struct Reading {
     light: GrayImage,
     /// the picture, straightened when it is tilted
     picture: RgbImage,
+    /// the picture as it was taken, less reduced, to read what is written small
+    details: Option<RgbImage>,
+    /// how much larger the picture searched is, if the cards were too small on the other one
+    closer: Option<f32>,
     /// what is done before the search (a step each)
     prepared: Prepared,
     /// how the picture is straightened, and its tilt
@@ -370,6 +383,8 @@ impl Reading {
             pre_turn: Turn::Upright,
             pre_size: picture.dimensions(),
             picture,
+            details: None,
+            closer: None,
             prepared: Prepared::AsTaken,
             straightened: None,
             keystone: None,
@@ -392,6 +407,13 @@ impl Reading {
             searches: 0,
             progress: Progress::default(),
         }
+    }
+
+    /// With the same picture, less reduced: the numbers of copies can be too small to be read on the
+    /// other one.
+    pub fn with_details(mut self, details: Option<RgbImage>) -> Self {
+        self.details = details;
+        self
     }
 
     /// Does a step of the reading. Returns `true` when it is done.
@@ -482,7 +504,9 @@ impl Reading {
             return self.done;
         }
         if self.chosen.is_none() {
-            self.next_search();
+            if !self.look_closer() {
+                self.next_search();
+            }
             return false;
         }
         if self.search.is_waiting() {
@@ -505,9 +529,15 @@ impl Reading {
             self.is_sharp =
                 far <= SCREENSHOT_DIST * found.len() as u32 && found.iter().all(|f| !f.uncertain);
             self.doubts = search.doubts().iter().copied().flatten().collect();
+            let (cards, kept) = found_cards(
+                &self.matcher,
+                &search,
+                &searched,
+                self.details_of(&searched),
+            );
             let (mut cards, entries) = in_deck(
-                found_cards(&self.matcher, &search, &searched),
-                (found.iter())
+                cards,
+                (kept.iter().map(|&i| &found[i]))
                     .map(|f| StackEntry {
                         entry: f.entry,
                         rect: f.rect,
@@ -617,7 +647,45 @@ impl Reading {
             pre_turn: Turn::Upright,
             pre_size: size,
             as_taken: false,
+            closer: 1.0,
         });
+    }
+
+    /// The details of the picture searched, if it is the one that was taken.
+    fn details_of(&self, searched: &Searched) -> Option<&RgbImage> {
+        let is_same = self.straightened.is_none() && searched.above.is_none();
+        self.details.as_ref().filter(|_| is_same)
+    }
+
+    /// Searches the picture of a deck list again, larger, when its cards are too small to be told
+    /// apart. Returns whether it does.
+    fn look_closer(&mut self) -> bool {
+        let is_same = self.straightened.is_none() && self.keystone.is_none();
+        let found = self.search.found();
+        if self.closer.is_some()
+            || !is_same
+            || self.turn != Turn::Upright
+            || self.search.is_photo()
+            || found.len() < FEW_CARDS
+        {
+            return false;
+        }
+        let (card_w, _) = grid::median_size(found);
+        let Some(details) = self.details.as_ref().filter(|_| card_w < SMALL_CARD) else {
+            return false;
+        };
+        let largest = details.width() as f32 / self.picture.width() as f32;
+        let closer = (CLOSER_CARD / card_w).min(largest);
+        if closer < LARGER {
+            return false;
+        }
+        let size = |v: u32| (v as f32 * closer).round() as u32;
+        let (w, h) = (size(self.picture.width()), size(self.picture.height()));
+        let filter = imageops::FilterType::Triangle;
+        self.search = Search::new(imageops::resize(details, w, h, filter));
+        self.searches += 1;
+        self.closer = Some(closer);
+        true
     }
 
     /// Keeps the best of the searches of the cards that can be seen well, then searches the
@@ -636,6 +704,7 @@ impl Reading {
             pre_turn: self.pre_turn,
             pre_size: self.pre_size,
             as_taken: self.from_above.is_some(),
+            closer: self.closer.unwrap_or(1.0),
         };
         let was_as_taken = searched.as_taken;
         if let Some((picture, above, pre_turn)) = self.from_above.take() {
@@ -963,8 +1032,15 @@ fn what_is_seen(f: &Found, found: &[Found]) -> Rect {
 }
 
 /// The cards found by a search, with their number of copies, where they are in the picture
-/// searched.
-fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCard> {
+/// searched. The numbers of copies are read on the `details` of the picture, if there are some. The
+/// copies fanned under a card with their number are not other cards: which ones are kept is also
+/// given.
+fn found_cards(
+    m: &Matcher,
+    search: &Search,
+    searched: &Searched,
+    details: Option<&RgbImage>,
+) -> (Vec<FoundCard>, Vec<usize>) {
     let found = search.found();
     let rects: Vec<_> = found.iter().map(|f| f.rect).collect();
     // deck builders show their cards upright, and more than one: the labels next to cards
@@ -972,12 +1048,36 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
     // the case of a card)
     let is_upright = (searched.turn, searched.pre_turn) == (Turn::Upright, Turn::Upright);
     let mut amounts = vec![None; rects.len()];
+    let mut kept: Vec<usize> = (0..found.len()).collect();
     if is_upright && !searched.as_taken && rects.len() > 1 {
         let ids: Vec<_> = found.iter().map(|f| f.entry).collect();
-        let labels = labels::amounts(search.image(), &rects, &ids);
+        let is_cheer = |f: &Found| {
+            let entry = &m.index.entries[f.entry];
+            !entry.is_main && entry.max_amount > 1
+        };
+        let cheers: Vec<_> = found.iter().map(is_cheer).collect();
+        let (labels, in_badges) = match details {
+            Some(details) => {
+                let scale = details.width() as f32 / search.image().width() as f32;
+                let rects: Vec<_> = rects.iter().map(|r| r.scaled(scale)).collect();
+                labels::labels(details, &rects, &ids, &cheers)
+            }
+            None => labels::labels(search.image(), &rects, &ids, &cheers),
+        };
         let covered = found.iter().filter(|f| f.covered.is_some()).count();
-        if are_labels(&labels, covered, search.is_photo()) {
-            amounts = labels;
+        let numbers: Vec<Option<u32>> = (labels.iter())
+            .map(|label| match label {
+                Label::Of(n) => *n,
+                Label::Copy => None,
+            })
+            .collect();
+        let cards: Vec<usize> = (kept.iter().copied())
+            .filter(|&i| labels[i] != Label::Copy)
+            .collect();
+        let of_cards: Vec<_> = cards.iter().map(|&i| numbers[i]).collect();
+        if in_badges || are_labels(&of_cards, covered, search.is_photo()) {
+            amounts = numbers;
+            kept = cards;
         }
     }
     // (copies of a card in a photo, or tiles of a deck builder, are given a single printing, but
@@ -986,12 +1086,10 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
         .map(|(amount, f)| amount.is_some() || f.covered.is_some())
         .collect();
     let printings = m.printings(search.integral(), found, &counted);
-    found
-        .iter()
-        .zip(amounts)
-        .zip(printings)
-        .map(|((f, amount), printing)| {
-            let entry = &m.index.entries[printing];
+    let cards = (kept.iter())
+        .map(|&i| {
+            let (f, amount) = (&found[i], amounts[i]);
+            let entry = &m.index.entries[printings[i]];
             let r = f.rect;
             FoundCard {
                 card_number: entry.card_number.clone(),
@@ -1004,7 +1102,8 @@ fn found_cards(m: &Matcher, search: &Search, searched: &Searched) -> Vec<FoundCa
                 uncertain: f.uncertain,
             }
         })
-        .collect()
+        .collect();
+    (cards, kept)
 }
 
 /// Moves a card from where it is in the picture searched to where it is in the original one.
@@ -1031,6 +1130,7 @@ fn place_in_picture(
 ) {
     let (searched_w, searched_h) = searched.size;
     *rect = unturn(*rect, searched.turn, searched_w as f32, searched_h as f32);
+    *rect = rect.map(|v| v / searched.closer);
     if let Some(above) = &searched.above {
         *rect = above.rect_back(*rect);
     }
@@ -1177,6 +1277,68 @@ mod tests {
         let seen = what_is_seen(&found[0], &found[..1]);
         assert!((seen.x - 100.0).abs() < 0.01 && (seen.w - 70.0).abs() < 0.01);
         assert_eq!(what_is_seen(&found[2], &found).w, 70.0);
+    }
+
+    #[test]
+    fn small_cards_are_searched_on_a_larger_picture() {
+        use crate::matcher::tests::{blocks, matcher_of_arts};
+
+        // 2 rows of 4 cards, 40 pixels wide once the picture is reduced
+        let cards: Vec<RgbImage> = (1..9).map(|seed| blocks(126, 176, seed)).collect();
+        let mut details = RgbImage::from_pixel(900, 660, image::Rgb([250; 3]));
+        let place = |i: usize| (60 + (i % 4) * 210, 60 + (i / 4) * 300);
+        for (i, card) in cards.iter().enumerate() {
+            let (x, y) = place(i);
+            imageops::replace(&mut details, card, x as i64, y as i64);
+        }
+        let picture = imageops::thumbnail(&details, 300, 220);
+        let found = (0..5).map(|i| {
+            let (x, y) = place(i);
+            Found {
+                rect: Rect::upright(x as f32 / 3.0, y as f32 / 3.0, 42.0, 58.7),
+                dist: 0,
+                entry: i,
+                second: 0,
+                uncertain: false,
+                shingled: false,
+                covered: None,
+                copies: 0,
+                under: false,
+                beside: None,
+                stack: None,
+            }
+        });
+        let library = Library {
+            matcher: Arc::new(matcher_of_arts(&cards)),
+            nets: None,
+        };
+        let mut reading = Reading::with_library(picture, library).with_details(Some(details));
+        // (the cards are large enough, or too few to tell)
+        reading.search = Search::deck_list(reading.picture.clone(), vec![]);
+        assert!(!reading.look_closer());
+        reading.search = Search::deck_list(reading.picture.clone(), found.collect());
+        assert!(reading.look_closer());
+        let closer = reading.search.image().width() as f32 / 300.0;
+        assert!((closer - CLOSER_CARD / 42.0).abs() < 0.01, "{closer}");
+        // (only once)
+        reading.search = Search::deck_list(reading.picture.clone(), vec![]);
+        assert!(!reading.look_closer());
+
+        // the cards found are placed back in the picture
+        let size = reading.size;
+        let searched = Searched {
+            turn: Turn::Upright,
+            size: (500, 367),
+            above: None,
+            pre_turn: Turn::Upright,
+            pre_size: size,
+            as_taken: false,
+            closer,
+        };
+        let mut rect = [100.0, 50.0, 70.0, 98.0];
+        place_in_picture((&mut rect, &mut 0.0), &searched, &None, size);
+        let expected = [60.0, 30.0, 42.0, 58.8];
+        assert!((rect.iter().zip(expected)).all(|(a, b)| (a - b).abs() < 0.1));
     }
 
     #[test]

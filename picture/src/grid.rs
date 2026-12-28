@@ -172,6 +172,25 @@ fn pitch(positions: &[f32], size: f32) -> Option<f32> {
         .max_by(f32::total_cmp)
 }
 
+/// The places of a row under the ones of the sections of a deck list (with these tops, of cards of
+/// this height): the sections are farther apart than their rows, that have the same step.
+fn under_rows(tops: &[f32], h: f32) -> Vec<f32> {
+    let mut tops = tops.to_vec();
+    tops.sort_by(f32::total_cmp);
+    let steps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
+    let same = |step: f32| steps.iter().filter(move |s| (*s - step).abs() <= h * 0.06);
+    let step = (steps.iter().copied())
+        .filter(|&s| s >= h && same(s).count() >= 2)
+        .min_by(f32::total_cmp);
+    let Some(step) = step else {
+        return vec![];
+    };
+    (tops.windows(2))
+        .filter(|w| w[1] - w[0] >= step + h)
+        .map(|w| w[0] + step)
+        .collect()
+}
+
 /// The left sides of the columns of cards of the same size (`w` x `h`), when most of them line up
 /// in a regular grid, with at least `min` in their column and in their row. A few cards can be out
 /// of it: e.g. a section of a deck list laid out differently, under the others.
@@ -198,6 +217,21 @@ fn regular_columns(cards: &[&Found], (w, h): (f32, f32), min: usize) -> Option<V
     let most = |n: usize| n * 5 >= cards.len() * 4;
     (columns.len() >= 3 && most(in_columns) && most(in_rows) && pitch(&columns, w).is_some())
         .then_some(columns)
+}
+
+/// A list with a card on each line has at least this many cards.
+const LIST: usize = 6;
+
+/// Whether cards of the same size (`w` x `h`) are one under the other, apart and in line: a list
+/// with what is written on each card next to it.
+fn is_list(cards: &[&Found], (w, h): (f32, f32)) -> bool {
+    let mut cards: Vec<&Rect> = cards.iter().map(|f| &f.rect).collect();
+    cards.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let center = |r: &Rect| r.x + r.w / 2.0;
+    cards.len() >= LIST
+        && cards.iter().all(|r| r.a == 0.0)
+        && (cards.windows(2))
+            .all(|c| (center(c[0]) - center(c[1])).abs() <= w * 0.06 && c[1].y - c[0].y >= h)
 }
 
 /// Places of a grid of cards of the same size as the cards found with confidence.
@@ -246,6 +280,7 @@ pub fn grid_hypotheses(
                 columns = true;
             }
         }
+        columns |= screenshot && is_list(&cards, (w, h));
         in_columns |= columns;
         // the part of the picture the cards are in, with the columns of a single card
         let range = |of: fn(&Found) -> f32, size: f32| {
@@ -279,12 +314,13 @@ pub fn grid_hypotheses(
             }
             values.extend(extra);
         }
-        for &y in &ys {
+        // (the last row of a section can have a single card)
+        let under = if columns { under_rows(&ys, h) } else { vec![] };
+        let rows = (ys.iter().map(|&y| (y, columns && y_range.contains(&y))))
+            .chain(under.into_iter().map(|y| (y, false)));
+        for (y, between) in rows {
             for &x in &xs {
-                out.push((
-                    Rect::upright(x, y, w, h),
-                    columns && x_range.contains(&x) && y_range.contains(&y),
-                ));
+                out.push((Rect::upright(x, y, w, h), between && x_range.contains(&x)));
             }
         }
     }
@@ -448,6 +484,48 @@ mod tests {
         };
         assert_eq!(at(360.0, 160.0), Some(true));
         assert_eq!(at(480.0, 160.0), Some(false));
+    }
+
+    #[test]
+    fn a_row_with_a_card_under_a_section() {
+        // 2 rows of 3 cards, a row with a card that was not found, and another section farther
+        let mut cards: Vec<Found> = (0..9)
+            .map(|i| ((i % 3) as f32 * 120.0, (i / 3) as f32 * 160.0))
+            .chain((0..3).map(|i| (i as f32 * 120.0, 690.0)))
+            .map(|(x, y)| found(Rect::upright(x, y, 100.0, 140.0)))
+            .collect();
+        let under = Rect::upright(0.0, 480.0, 100.0, 140.0);
+        let is_place = |cards: &[Found]| {
+            let grid = places(cards, true).0;
+            grid.iter().any(|(r, _)| r.iou(&under) > 0.95)
+        };
+        assert!(is_place(&cards));
+        // (there is no room for a row)
+        cards.iter_mut().skip(9).for_each(|c| c.rect.y = 580.0);
+        assert!(!is_place(&cards));
+        // (the step of the rows can't be told)
+        assert!(under_rows(&[0.0, 160.0, 500.0], 140.0).is_empty());
+        assert!(under_rows(&[0.0], 140.0).is_empty());
+    }
+
+    #[test]
+    fn a_list_with_a_card_on_each_line() {
+        // (the sections are farther apart)
+        let ys = [0.0, 200.0, 350.0, 500.0, 800.0, 950.0, 1150.0];
+        let mut cards = ys.map(|y| found(Rect::upright(20.0, y, 100.0, 140.0)));
+        let (grid, in_columns) = places(&cards, true);
+        assert!(in_columns);
+        // the card that was not found
+        let place = Rect::upright(20.0, 650.0, 100.0, 140.0);
+        assert!(grid.iter().any(|(r, _)| r.iou(&place) > 0.9));
+        // it can also be a photo
+        assert!(!places(&cards, false).1);
+        // cards over each other, or not in line
+        cards[1].rect.y = 100.0;
+        assert!(!places(&cards, true).1);
+        cards[1].rect = Rect::upright(60.0, 200.0, 100.0, 140.0);
+        assert!(!places(&cards, true).1);
+        assert!(!places(&cards[2..], true).1);
     }
 
     #[test]

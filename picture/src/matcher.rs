@@ -67,14 +67,17 @@ const GRID_IOU: f32 = 0.75;
 const GRID_MOVE: f32 = 0.03;
 /// Artworks closer than this are the same shape (reprints, rarities, color-swapped cheers),
 pub(crate) const ART_SAME: u32 = 120;
+/// and are told apart by the whole-card hash when their artwork is about as close.
+const ART_CLOSE: u32 = 36;
 /// Artworks closer than this across different card numbers differ only in color (e.g. the 6 basic
 /// Cheer cards) and are told apart using self-white-balanced, glare-tolerant CMY color distance.
 const ART_SAME_COLOR: u32 = 80;
 /// Minimum white-balanced CMY distance margin between two color-swapped card numbers before
 /// flagging the match as uncertain.
 const COLOR_AMBIGUOUS_MARGIN: f32 = 8.0;
-/// and are told apart by the whole-card hash when their artwork is about as close.
-const ART_CLOSE: u32 = 36;
+/// A color that is not clearly the closest is still sure when its whole-card hash is closer than the
+/// other one's by this much.
+const COLOR_HASH_MARGIN: u32 = 28;
 
 /// Distance tolerance for preferring a more common printing at a given match distance: tiny on
 /// crisp digital screenshots (`dist` near 0) and up to [`COMMON_MARGIN`] on noisy photos/frames.
@@ -278,40 +281,55 @@ impl Matcher {
         if !has_other_card {
             return None;
         }
-        let obs = hash::white_balanced_cmy(raw);
-        let mut best_color = f32::INFINITY;
-        let mut best_cn = own_card;
-        for &(a, i) in &self.index.arts {
-            if a.dist(&own_art) <= ART_SAME_COLOR
-                && let Some(c) = self.index.entries[i].color
-            {
-                let d = hash::color_dist(obs, c);
-                if d < best_color {
-                    best_color = d;
-                    best_cn = self.index.entries[i].card_number.as_str();
+        // the closest color, and the next one of another card
+        let closest = |obs: [f32; 3]| {
+            let mut best = (f32::INFINITY, own_card);
+            let mut second = f32::INFINITY;
+            for &(a, i) in &self.index.arts {
+                let e = &self.index.entries[i];
+                let Some(color) = e.color.filter(|_| a.dist(&own_art) <= ART_SAME_COLOR) else {
+                    continue;
+                };
+                let d = hash::color_dist(obs, color);
+                if d < best.0 {
+                    if best.1 != e.card_number {
+                        second = best.0;
+                    }
+                    best = (d, e.card_number.as_str());
+                } else if best.1 != e.card_number {
+                    second = second.min(d);
                 }
             }
-        }
+            (best.0, second, best.1)
+        };
+        let (best_color, second_color, mut best_cn) = closest(hash::white_balanced_cmy(raw));
         if !best_color.is_finite() {
             return None;
         }
-        let mut second_color = f32::INFINITY;
+        let mut ambiguous = second_color < best_color + COLOR_AMBIGUOUS_MARGIN;
+        if ambiguous {
+            // (a label over a corner has its own color: the middle can tell)
+            let (color, second, cn) = closest(hash::white_balanced_cmy(&hash::middle(raw)));
+            if second >= color + 2.0 * COLOR_AMBIGUOUS_MARGIN {
+                (best_cn, ambiguous) = (cn, false);
+            }
+        }
+        let mut second_hash = u32::MAX;
         let mut winning = Vec::new();
         for &(a, i) in &self.index.arts {
-            if a.dist(&own_art) <= ART_SAME_COLOR
-                && let Some(c) = self.index.entries[i].color
-            {
-                let e = &self.index.entries[i];
+            let e = &self.index.entries[i];
+            if a.dist(&own_art) <= ART_SAME_COLOR && e.color.is_some() {
+                let d = hash::dist(card_hash, &e.hash);
                 if e.card_number == best_cn {
-                    winning.push((hash::dist(card_hash, &e.hash), i));
+                    winning.push((d, i));
                 } else {
-                    second_color = second_color.min(hash::color_dist(obs, c));
+                    second_hash = second_hash.min(d);
                 }
             }
         }
         let (min_d, min_i) = winning.iter().copied().min().unwrap_or((u32::MAX, entry));
         let chosen = self.prefer_common(min_d, min_i, winning);
-        let ambiguous = second_color < best_color + COLOR_AMBIGUOUS_MARGIN;
+        ambiguous &= second_hash < min_d.saturating_add(COLOR_HASH_MARGIN);
         Some((chosen, ambiguous))
     }
 
@@ -1082,6 +1100,20 @@ pub(crate) mod tests {
             .collect();
         let chosen = m.printings(&integral, &found, &[false; 3]);
         assert_eq!(chosen, vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn a_label_on_a_cheer_does_not_change_its_color() {
+        // a white cheer, with a blue label over a corner
+        let mut raw = vec![];
+        for (y, x) in (0..WORK_H).flat_map(|y| (0..WORK_W).map(move |x| (y, x))) {
+            let light = 60 + ((x * 3 + y * 5) % 190) as u8;
+            let is_label = x >= WORK_W * 6 / 10 && y >= WORK_H * 3 / 4;
+            raw.extend(if is_label { [21, 101, 192] } else { [light; 3] });
+        }
+        let most = |cmy: [f32; 3]| cmy.into_iter().fold(0.0, f32::max);
+        assert!(most(hash::white_balanced_cmy(&raw)) > 15.0);
+        assert!(most(hash::white_balanced_cmy(&hash::middle(&raw))) < 2.0);
     }
 
     #[test]

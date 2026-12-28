@@ -129,6 +129,9 @@ pub struct Search {
     /// how many cards of a section of smaller cards were found when the others were last looked
     /// for in line with them
     in_section: usize,
+    /// the places of the grid of a deck list are tried a last time, with the cards found by their
+    /// artwork, and without the ones dropped
+    last_grid: bool,
     /// the rectangles tried that were not cards
     rejected: Vec<Rect>,
     /// the ones that could be parts of cards under others
@@ -230,6 +233,47 @@ fn move_misplaced(found: &mut [Found], m: &Matcher, img: &Integral) -> bool {
         }
     }
     any
+}
+
+/// A card of a deck list found this much on its place in the grid is there (intersection over union).
+const ON_PLACE: f32 = 0.9;
+
+/// How many places are tried for each card.
+const NEAR_PLACES: usize = 3;
+
+/// Replaces the cards of a deck list found off their place in the grid, or not surely, with the ones
+/// seen for sure at this place: a card with a label over it can look more like another one a bit
+/// off.
+fn replace_off_grid(found: &mut [Found], m: &Matcher, img: &Integral, (w, h): (f32, f32)) {
+    let (places, _) = grid_hypotheses(found, w, h, true);
+    let card = |f: &Found| &m.index.entries[f.entry].card_number;
+    for i in 0..found.len() {
+        let old = &found[i];
+        // (the closest first, and the ones that are not between other cards last: they are only
+        // likely)
+        let mut near: Vec<(bool, f32, Rect)> = (places.iter())
+            .filter(|(_, between)| *between || old.uncertain)
+            .map(|(place, between)| (*between, place.overlap(&old.rect), *place))
+            .filter(|(_, on, _)| *on > MAX_OVERLAP)
+            .collect();
+        near.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        let is_on = near.first().is_some_and(|n| n.2.iou(&old.rect) >= ON_PLACE);
+        if is_on && !old.uncertain {
+            continue;
+        }
+        let is_better = |seen: &Found| {
+            let mut others = found.iter().enumerate().filter(|(j, _)| *j != i);
+            !seen.uncertain
+                && (old.uncertain || card(seen) != card(old))
+                && others.all(|(_, o)| o.rect.overlap(&seen.rect) <= MAX_OVERLAP)
+        };
+        let seen = (near.iter().take(NEAR_PLACES))
+            .filter_map(|(_, _, place)| m.try_art_in_grid(img, *place, true))
+            .find(is_better);
+        if let Some(seen) = seen {
+            found[i] = seen;
+        }
+    }
 }
 
 /// The places of the grid of the cards found (see [`grid_hypotheses`]), after the ones that don't
@@ -377,6 +421,7 @@ impl Search {
             in_columns: false,
             maybe_columns: None,
             in_section: 0,
+            last_grid: false,
             rejected: vec![],
             parts: vec![],
             alone: false,
@@ -388,6 +433,16 @@ impl Search {
             outlines: vec![],
             unread: vec![],
             doubts: vec![],
+        }
+    }
+
+    /// A search in a flat picture where these cards were found.
+    #[cfg(test)]
+    pub(crate) fn deck_list(img: RgbImage, found: Vec<Found>) -> Self {
+        Self {
+            found,
+            in_columns: true,
+            ..Self::new(img)
         }
     }
 
@@ -705,9 +760,13 @@ impl Search {
                         self.stage = Stage::Grid(grid, 0, false);
                         return false;
                     }
+                    if self.last_grid {
+                        self.finish_found(m);
+                        return true;
+                    }
                     // (deck-builder screenshots only have upright cards)
                     if !self.in_columns
-                        && self.found.len() >= 2
+                        && !self.found.is_empty()
                         && self.edges.flatness() >= SCREENSHOT_FLATNESS
                     {
                         self.maybe_columns = Some(self.found.clone());
@@ -888,7 +947,12 @@ impl Search {
                     }
                     // (the fans of a deck list are copies of the card found at their start)
                     if self.in_columns {
-                        self.finish_found(m);
+                        // (the places between them and the others)
+                        let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+                        let (grid, _) = grid_of(&mut self.found, m, img, (w, h), true);
+                        self.last_grid = true;
+                        self.stage = Stage::Grid(grid, 0, false);
+                        return false;
                     } else if !self.looked_alone && self.found.iter().all(|f| f.uncertain) {
                         self.enter_alone(m);
                         return false;
@@ -1030,7 +1094,8 @@ impl Search {
         if self.found.len() >= ALL_FOUND {
             self.enter_askew(m);
         } else {
-            let covered = Covered::new(m, self.parts.clone());
+            let is_flat = self.edges.flatness() >= SCREENSHOT_FLATNESS;
+            let covered = Covered::new(m, self.parts.clone(), is_flat);
             self.stage = Stage::Covered(Box::new(covered));
         }
     }
@@ -1057,6 +1122,10 @@ impl Search {
     }
 
     fn finish_found(&mut self, m: &Matcher) {
+        if self.in_columns {
+            let size = (self.img.width() as f32, self.img.height() as f32);
+            replace_off_grid(&mut self.found, m, &self.integral, size);
+        }
         let outlines = std::mem::take(&mut self.outlines);
         // (nothing is wrong with a screenshot, but a photo can be of cards in columns)
         let is_photo = self.is_seen || self.edges.flatness() < SCREENSHOT_FLATNESS;
@@ -1169,6 +1238,69 @@ mod tests {
         (all[4].rect, all[4].dist, all[4].uncertain) = (whole, 0, true);
         assert!(!move_misplaced(&mut all, &matcher, &img));
         assert!(all[4].uncertain);
+    }
+
+    #[test]
+    fn a_card_off_its_place_in_a_deck_list_is_replaced() {
+        use crate::matcher::tests::{blocks, matcher_of_arts};
+
+        // 3 rows of 3 cards
+        let cards: Vec<RgbImage> = (1..10).map(|seed| blocks(126, 176, seed)).collect();
+        let mut page = RgbImage::from_pixel(600, 730, image::Rgb([250; 3]));
+        let place = |i: usize| {
+            found(
+                30.0 + (i % 3) as f32 * 180.0,
+                30.0 + (i / 3) as f32 * 230.0,
+                126.0,
+            )
+            .rect
+        };
+        for (i, card) in cards.iter().enumerate() {
+            let r = place(i);
+            image::imageops::replace(&mut page, card, r.x as i64, r.y as i64);
+        }
+        let img = Integral::new(&page);
+        let matcher = matcher_of_arts(&cards);
+        let all: Vec<Found> = (0..cards.len())
+            .map(|i| Found {
+                entry: i,
+                rect: place(i),
+                ..found(0.0, 0.0, 126.0)
+            })
+            .collect();
+        let replaced = |card: Found| {
+            let mut all = all.clone();
+            all[4] = card;
+            replace_off_grid(&mut all, &matcher, &img, (600.0, 730.0));
+            all[4].clone()
+        };
+        // a part of the card looks like another one, or it is not sure
+        let mut off = place(4);
+        (off.y, off.h) = (off.y + 22.0, off.h - 26.0);
+        let other = Found {
+            entry: 1,
+            rect: off,
+            ..all[4].clone()
+        };
+        assert_eq!(replaced(other.clone()).entry, 4);
+        let unsure = Found {
+            uncertain: true,
+            rect: place(4),
+            ..other.clone()
+        };
+        assert_eq!(replaced(unsure).entry, 4);
+        // (the same card)
+        let unsure = Found {
+            uncertain: true,
+            ..all[4].clone()
+        };
+        assert!(!replaced(unsure).uncertain);
+        // a card at its place, for sure
+        let sure = Found {
+            rect: place(4),
+            ..other
+        };
+        assert_eq!(replaced(sure).entry, 1);
     }
 
     #[test]
