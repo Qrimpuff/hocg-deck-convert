@@ -279,9 +279,13 @@ fn both_languages(text: &hocg::Localized<String>) -> impl Iterator<Item = &Strin
     text.japanese.iter().chain(&text.english)
 }
 
-/// The length of the longest name of a skill, an effect or an art of the card in the phrase.
+/// The length of the longest name of a skill, an effect or an art of the card in the phrase. An
+/// art can have the name of the holomem ("Okayu~"), which says nothing more than the name.
 fn ability_named(card: &hocg::Card, phrase: &str) -> usize {
     let phrase = format!(" {phrase} ");
+    let card_name = both_languages(&card.name)
+        .flat_map(|name| search_words(name.split_whitespace()))
+        .collect_vec();
     let skills = card.oshi_skills.iter().map(|s| &s.name);
     let effects = card.keywords.iter().map(|k| &k.name);
     let arts = card.arts.iter().map(|a| &a.name);
@@ -289,7 +293,9 @@ fn ability_named(card: &hocg::Card, phrase: &str) -> usize {
         .chain(effects)
         .chain(arts)
         .flat_map(both_languages)
-        .map(|name| search_words(name.split_whitespace()).join(" "))
+        .map(|name| search_words(name.split_whitespace()))
+        .filter(|name| !name.iter().all(|word| card_name.contains(word)))
+        .map(|name| name.join(" "))
         .filter(|name| phrase.contains(&format!(" {name} ")))
         .map(|name| name.len())
         .max()
@@ -990,6 +996,39 @@ mod tests {
         // in the set of the box
         let line = &lines_of("AZKi -63", Some("hBP07"), &cards)[0];
         assert_eq!(answer_text(line), "hBP07-063");
+
+        // every card of a holomem at a level is a choice, by any word of the name
+        let levels = [
+            ("debut", hocg::BloomLevel::Debut),
+            ("1st", hocg::BloomLevel::First),
+            ("2nd", hocg::BloomLevel::Second),
+        ];
+        let words_of = |card: &hocg::Card| {
+            let name = card.name.english.clone().unwrap_or_default();
+            search_words(name.split_whitespace())
+        };
+        let holomems = cards
+            .iter()
+            .map(|(c, _)| c)
+            .filter(|c| c.bloom_level.is_some());
+        for (word, (level_word, level)) in holomems
+            .clone()
+            .flat_map(words_of)
+            .unique()
+            .cartesian_product(levels)
+        {
+            let expected = holomems
+                .clone()
+                .filter(|c| c.bloom_level == Some(level) && words_of(c).contains(&word))
+                .count();
+            let text = format!("{word} {level_word}");
+            let total = match &lines_of(&text, None, &cards)[0].answer {
+                Answer::Found(_) => 1,
+                Answer::Choices { total, .. } => *total,
+                Answer::NotFound => 0,
+            };
+            assert!(total >= expected, "{text}: {total} of {expected} cards");
+        }
 
         let start = std::time::Instant::now();
         let (mut total, mut found, mut wrong) = (0, 0, vec![]);
