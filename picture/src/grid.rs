@@ -353,7 +353,7 @@ mod tests {
     fn windows_in_the_lines_of_a_card() {
         let card = found(Rect::upright(240.0, 320.0, 100.0, 140.0));
         let size = (100.0, 140.0);
-        let windows = windows_in_line(&[card.clone()], size, 800.0, 800.0);
+        let windows = windows_in_line(std::slice::from_ref(&card), size, 800.0, 800.0);
         let near = |x: f32, y: f32| {
             let place = Rect::upright(x, y, size.0, size.1);
             windows.iter().any(|r| r.iou(&place) > 0.9)
