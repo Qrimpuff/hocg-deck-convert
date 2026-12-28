@@ -67,16 +67,17 @@ const GRID_IOU: f32 = 0.75;
 const GRID_MOVE: f32 = 0.03;
 /// Artworks closer than this are the same shape (reprints, rarities, color-swapped cheers),
 pub(crate) const ART_SAME: u32 = 120;
+/// and are told apart by the whole-card hash when their artwork is about as close.
+const ART_CLOSE: u32 = 36;
 /// Artworks closer than this across different card numbers differ only in color (e.g. the 6 basic
 /// Cheer cards) and are told apart using self-white-balanced, glare-tolerant CMY color distance.
 const ART_SAME_COLOR: u32 = 80;
 /// Minimum white-balanced CMY distance margin between two color-swapped card numbers before
 /// flagging the match as uncertain.
 const COLOR_AMBIGUOUS_MARGIN: f32 = 8.0;
-/// (unless its whole-card hash is closer than the other one's by this much).
+/// A color that is not clearly the closest is still sure when its whole-card hash is closer than the
+/// other one's by this much.
 const COLOR_HASH_MARGIN: u32 = 28;
-/// and are told apart by the whole-card hash when their artwork is about as close.
-const ART_CLOSE: u32 = 36;
 
 /// Distance tolerance for preferring a more common printing at a given match distance: tiny on
 /// crisp digital screenshots (`dist` near 0) and up to [`COMMON_MARGIN`] on noisy photos/frames.
