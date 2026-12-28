@@ -340,7 +340,7 @@ fn ReplayImport(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) 
                             key: "{player}",
                             r#type: "button",
                             class: "button",
-                            class: if *imported.read() == Some(player) { "is-success is-light" },
+                            class: if *imported.read() == Some(player) { "is-link is-selected" },
                             onclick: move |_| import_deck(player, deck.clone()),
                             "Player {player}: {name}"
                         }
