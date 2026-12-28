@@ -40,6 +40,36 @@ pub fn art_scan_windows(
     windows
 }
 
+/// The windows in line with a card are this far apart, and this much off its line at most, in card
+/// sizes (the card found can be a bit off).
+const LINE_STEP: f32 = 0.06;
+const LINE_OFF: [f32; 3] = [-0.06, 0.0, 0.06];
+
+/// Windows of the size of a card (`w` x `h`) across the picture, in the rows and the columns of the
+/// cards found: the others of their section of a deck list are there.
+pub fn windows_in_line(found: &[Found], (w, h): (f32, f32), width: f32, height: f32) -> Vec<Rect> {
+    let along = |size: f32, limit: f32| {
+        let steps = ((limit - size) / (size * LINE_STEP)).max(0.0) as usize;
+        (0..=steps).map(move |i| i as f32 * size * LINE_STEP)
+    };
+    // (once for the cards in the same line)
+    let lines = |of: fn(&Rect) -> f32, size: f32| {
+        let mut lines: Vec<f32> = vec![];
+        for at in found.iter().map(|f| of(&f.rect) - size / 2.0) {
+            if !lines.iter().any(|l| (l - at).abs() < size * LINE_STEP) {
+                lines.push(at);
+            }
+        }
+        let off = move |at: f32| LINE_OFF.map(|off| at + off * size);
+        lines.into_iter().flat_map(off).collect::<Vec<f32>>()
+    };
+    let rows = lines(|r| r.y + r.h / 2.0, h).into_iter();
+    let rows = rows.flat_map(|y| along(w, width).map(move |x| Rect::upright(x, y, w, h)));
+    let columns = lines(|r| r.x + r.w / 2.0, w).into_iter();
+    let columns = columns.flat_map(|x| along(h, height).map(move |y| Rect::upright(x, y, w, h)));
+    rows.chain(columns).collect()
+}
+
 /// The size of most cards found.
 pub fn median_size(found: &[Found]) -> (f32, f32) {
     let median = |value: fn(&Found) -> f32| {
@@ -317,6 +347,29 @@ mod tests {
         let mut sizes = sizes(&cards);
         sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert_eq!(sizes, [(50.0, 71.0), (101.0, 141.0)]);
+    }
+
+    #[test]
+    fn windows_in_the_lines_of_a_card() {
+        let card = found(Rect::upright(240.0, 320.0, 100.0, 140.0));
+        let size = (100.0, 140.0);
+        let windows = windows_in_line(std::slice::from_ref(&card), size, 800.0, 800.0);
+        let near = |x: f32, y: f32| {
+            let place = Rect::upright(x, y, size.0, size.1);
+            windows.iter().any(|r| r.iou(&place) > 0.9)
+        };
+        // the others in its row, and in its column
+        assert!([0.0, 120.0, 360.0, 700.0].iter().all(|x| near(*x, 320.0)));
+        assert!([0.0, 160.0, 480.0, 660.0].iter().all(|y| near(240.0, *y)));
+        assert!(!near(120.0, 160.0));
+
+        // the row of two cards is only looked at once
+        let mut other = card.clone();
+        other.rect.x = 480.0;
+        let both = windows_in_line(&[card, other], size, 800.0, 800.0).len();
+        assert!(both > windows.len() && both < windows.len() * 2);
+        // no card, no line
+        assert!(windows_in_line(&[], size, 800.0, 800.0).is_empty());
     }
 
     #[test]

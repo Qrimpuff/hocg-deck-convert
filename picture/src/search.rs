@@ -17,7 +17,9 @@ use crate::covered::{self, Covered};
 use crate::edges::{self, Edges, TURNS};
 use crate::field::Fields;
 use crate::foil::Foils;
-use crate::grid::{art_scan_windows, grid_hypotheses, median_size, misplaced, sizes};
+use crate::grid::{
+    art_scan_windows, grid_hypotheses, median_size, misplaced, sizes, windows_in_line,
+};
 use crate::integral::Integral;
 use crate::matcher::{ACCEPT, ART_NEAR, Found, Matcher};
 use crate::outlines::Outline;
@@ -72,6 +74,8 @@ const GRID_ART_SCAN: &[(f32, f32, f32, f32)] = &[
 /// Windows of the other sizes of the cards found in a screenshot (its sections can have different
 /// ones, e.g. a large oshi next to large cheers): (step in card sizes, at most this many windows).
 const SECTION_ART_SCAN: (f32, f32) = (0.06, 3000.0);
+/// A card this much smaller than the largest one is of another section.
+const SMALLER: f32 = 0.75;
 /// A picture at least this flat is likely a screenshot: most photos are much less, but not all
 /// (e.g. with a dark or overexposed table), so the cards found have to tell too.
 const SCREENSHOT_FLATNESS: f32 = 0.2;
@@ -122,6 +126,9 @@ pub struct Search {
     /// read as a deck list until its artworks tell. With the cards found before, to go back to
     /// them if it is a photo after all.
     maybe_columns: Option<Vec<Found>>,
+    /// how many cards of a section of smaller cards were found when the others were last looked
+    /// for in line with them
+    in_section: usize,
     /// the rectangles tried that were not cards
     rejected: Vec<Rect>,
     /// the ones that could be parts of cards under others
@@ -180,6 +187,13 @@ enum Stage {
 /// A rectangle is on a card found.
 fn on_card(found: &[Found], r: &Rect, max_overlap: f32) -> bool {
     found.iter().any(|f| f.rect.overlap(r) > max_overlap)
+}
+
+/// The cards much smaller than the largest one: of another section of a deck list.
+fn smaller_section(found: &[Found]) -> Vec<Found> {
+    let largest = found.iter().map(|f| f.rect.w).fold(0.0, f32::max);
+    let smaller = found.iter().filter(|f| f.rect.w < largest * SMALLER);
+    smaller.cloned().collect()
 }
 
 /// Drops the cards much smaller than the others: a part of a card that looks like a card (but not
@@ -362,6 +376,7 @@ impl Search {
             img,
             in_columns: false,
             maybe_columns: None,
+            in_section: 0,
             rejected: vec![],
             parts: vec![],
             alone: false,
@@ -546,10 +561,15 @@ impl Search {
             if self.in_columns {
                 near.extend(sizes(&self.found));
             }
+            // (the cards found can all be of a section of larger cards)
+            let any_smaller = self.maybe_columns.is_some();
+            let widths = self.found.iter().map(|f| f.rect.w);
+            let smallest = widths.fold(f32::INFINITY, f32::min);
             all.retain(|r| {
-                near.iter().any(|(w, h)| {
-                    (w * 0.72..=w / 0.72).contains(&r.w) && (h * 0.72..=h / 0.72).contains(&r.h)
-                })
+                any_smaller && r.w < smallest
+                    || near.iter().any(|(w, h)| {
+                        (w * 0.72..=w / 0.72).contains(&r.w) && (h * 0.72..=h / 0.72).contains(&r.h)
+                    })
             });
         }
         self.alone = self.found.is_empty();
@@ -832,6 +852,20 @@ impl Search {
                         self.enter_art_screen();
                         return false;
                     }
+                    if self.maybe_columns.is_some() {
+                        // the others of a section of smaller cards are in line with the first ones
+                        let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+                        let section = smaller_section(&self.found);
+                        if section.len() > self.in_section
+                            && !grid_hypotheses(&self.found, w, h, true).1
+                        {
+                            let size = median_size(&section);
+                            let all = windows_in_line(&section[self.in_section..], size, w, h);
+                            self.in_section = section.len();
+                            self.stage = Stage::ArtScreen(all, 0, vec![], Fields::default());
+                            return false;
+                        }
+                    }
                     drop_small(&mut self.found);
                     if !self.in_columns
                         && self.maybe_columns.is_none()
@@ -866,6 +900,12 @@ impl Search {
                 *next = i + 1;
                 // (about the size of the other cards; deck builders can show a larger oshi)
                 let max_scale = if self.in_columns { 1.65 } else { 1.0 / 0.75 };
+                // (its section can be the first one of smaller cards, the grid will tell)
+                let min_scale = if self.maybe_columns.is_some() {
+                    0.0
+                } else {
+                    0.75
+                };
                 let conflicts = |f: &Found| {
                     let cn = &m.index.entries[f.entry].card_number;
                     let artwork = f.rect.part(hocg_fan_sim_assets_model::art_hash::WINDOW);
@@ -893,7 +933,7 @@ impl Search {
                     self.in_columns && self.found.iter().any(near)
                 };
                 if let Some(f) = m.try_art(img, all[i], self.in_columns)
-                    && (about_size(&self.found, &f, 0.75, max_scale) || section_size(&f))
+                    && (about_size(&self.found, &f, min_scale, max_scale) || section_size(&f))
                     && !conflicts(&f)
                 {
                     self.found.push(f);
@@ -1129,6 +1169,63 @@ mod tests {
         (all[4].rect, all[4].dist, all[4].uncertain) = (whole, 0, true);
         assert!(!move_misplaced(&mut all, &matcher, &img));
         assert!(all[4].uncertain);
+    }
+
+    #[test]
+    fn the_first_card_of_a_section_of_smaller_cards_shows_the_others() {
+        use crate::matcher::tests::{blocks, matcher_of_arts};
+
+        // 2 large cards, over 2 rows of 4 smaller ones with a badge over two of their corners
+        let cards: Vec<RgbImage> = (1..11).map(|seed| blocks(200, 280, seed)).collect();
+        let matcher = matcher_of_arts(&cards);
+        let place = |i: usize| match i {
+            0..2 => found(40.0 + i as f32 * 300.0, 20.0, 200.0).rect,
+            _ => {
+                let (column, row) = ((i - 2) % 4, (i - 2) / 4);
+                found(
+                    33.0 + column as f32 * 121.0,
+                    334.0 + row as f32 * 163.0,
+                    90.0,
+                )
+                .rect
+            }
+        };
+        let mut page = RgbImage::from_pixel(560, 660, image::Rgb([250; 3]));
+        for (i, card) in cards.iter().enumerate() {
+            let r = place(i);
+            let (w, h) = (r.w as u32, r.h as u32);
+            let small = image::imageops::thumbnail(card, w, h);
+            image::imageops::replace(&mut page, &small, r.x as i64, r.y as i64);
+            if i >= 2 {
+                let badge = RgbImage::from_pixel(36, 24, image::Rgb([255, 180, 0]));
+                let (left, right) = (r.x as i64 - 8, (r.x + r.w) as i64 - 28);
+                let (top, bottom) = (r.y as i64 - 8, (r.y + r.h) as i64 - 16);
+                image::imageops::replace(&mut page, &badge, right, top);
+                image::imageops::replace(&mut page, &badge, left, bottom);
+            }
+        }
+        let on_place = |i: usize| Found {
+            entry: i,
+            ..found(place(i).x, place(i).y, place(i).w)
+        };
+        let search = |first: &[usize]| {
+            let mut search = Search::new(page.clone());
+            search.found = vec![on_place(0), on_place(1)];
+            search.maybe_columns = Some(search.found.clone());
+            search.in_columns = true;
+            search.found.extend(first.iter().map(|&i| on_place(i)));
+            search.stage = Stage::ArtTries(vec![], 0);
+            while !search.step(&matcher) && !matches!(search.stage, Stage::TurnedHypotheses(..)) {}
+            search
+        };
+        let all = search(&[4]);
+        assert!(all.in_columns);
+        let mut entries: Vec<usize> = all.found().iter().map(|f| f.entry).collect();
+        entries.sort();
+        assert_eq!(entries, (0..cards.len()).collect::<Vec<_>>());
+
+        // with none of them, there is nothing to tell that there is a section
+        assert!(!search(&[]).in_columns);
     }
 
     #[test]
