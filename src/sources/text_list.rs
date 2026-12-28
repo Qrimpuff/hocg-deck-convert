@@ -120,6 +120,7 @@ impl Line {
 fn take_amount<'a>(words: &[&'a str]) -> (u32, Vec<&'a str>) {
     let is_x = |word: &str| matches!(word, "x" | "X" | "×");
     let number = |word: &str| word.parse::<u32>().ok().filter(|n| *n <= MAX_AMOUNT);
+    let is_hp = |word: &str| word.eq_ignore_ascii_case("hp");
     let with_x = |word: &str| {
         let word = word.trim_matches(['(', ')']);
         word.strip_prefix(['x', 'X', '×'])
@@ -144,6 +145,7 @@ fn take_amount<'a>(words: &[&'a str]) -> (u32, Vec<&'a str>) {
     }
     if let [first, rest @ ..] = words
         && !rest.is_empty()
+        && !is_hp(rest[0])
         && let Some(amount) = with_x(first).or(number(first))
     {
         return (amount, rest.to_vec());
@@ -160,7 +162,64 @@ fn take_amount<'a>(words: &[&'a str]) -> (u32, Vec<&'a str>) {
     {
         return (amount, rest.to_vec());
     }
+    // without a space: "Amazing PCx1", "hBP07-063x2"
+    if let [rest @ .., last] = words
+        && let Some((word, amount)) = last.rsplit_once(['x', 'X', '×'])
+        && word.chars().count() >= 2
+        && let Some(amount) = number(amount)
+    {
+        return (amount, [rest, &[word]].concat());
+    }
     (1, words.to_vec())
+}
+
+/// Splits a line with several cards: separated by commas, when each has its number of copies
+/// ("3 Nodoka, 2 Bloom Stage"), or by their card numbers ("1x hBP07-067 2x hBP07-069").
+fn split_cards<'a>(words: &[&'a str], sets: &[&str]) -> Vec<Vec<&'a str>> {
+    let has_amount = |words: &[&str]| take_amount(words).1 != words;
+    let ends_with_comma = |word: &str| word.ends_with([',', ';', '、']);
+    let parts = words
+        .split_inclusive(|w| ends_with_comma(w))
+        .map(|part| {
+            part.iter()
+                .map(|w| w.trim_end_matches([',', ';', '、']))
+                .filter(|w| !w.is_empty())
+                .collect_vec()
+        })
+        .filter(|part| !part.is_empty())
+        .collect_vec();
+    if parts.len() > 1 && parts.iter().all(|part| has_amount(part)) {
+        return parts;
+    }
+
+    let is_card_number = |word: &str| {
+        search_words([word])
+            .first()
+            .is_some_and(|w| w.contains('-') && set_of_word(set_code(w), sets).is_some())
+    };
+    let is_amount = |word: &str| has_amount(&[word, "card"]);
+    let numbers = words.iter().positions(|w| is_card_number(w)).collect_vec();
+    if numbers.len() < 2 {
+        return vec![words.to_vec()];
+    }
+    // what is before the first card, like the name of the holomem, says nothing more
+    let amount_before = numbers[0] > 0 && is_amount(words[numbers[0] - 1]);
+    let starts = numbers
+        .iter()
+        .map(|&i| {
+            if amount_before && is_amount(words[i - 1]) {
+                i - 1
+            } else {
+                i
+            }
+        })
+        .collect_vec();
+    let ends = starts.iter().skip(1).copied().chain([words.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| words[start..end].to_vec())
+        .collect()
 }
 
 /// Words to search, without the punctuation around them ("Camping...", "(SR)").
@@ -197,6 +256,79 @@ fn terms_of(words: &[String], sets: &[&str]) -> Vec<SearchTerm> {
         }
     }
     terms
+}
+
+/// Other spellings of a word that no card has: "Okanyan" for "Oka-nyan", "Sub-PC" for "Sub PC",
+/// "gen0" for "Gen 0" or "Nodokas" for "Nodoka".
+fn spelled_like_the_cards(word: &str, all_cards: &[CardText]) -> Option<Vec<String>> {
+    let is_known = |word: &str| all_cards.iter().any(|(_, (text, _))| text.contains(word));
+    if is_known(word) {
+        return None;
+    }
+
+    let letters = |text: &str| {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let compact = letters(word);
+    let name = all_cards
+        .iter()
+        .flat_map(|(card, _)| both_languages(&card.name))
+        .find(|name| letters(&normalize(name)) == compact);
+    if let Some(name) = name {
+        return Some(search_words(name.split_whitespace()));
+    }
+
+    // at the hyphens, and between letters and digits
+    let mut parts = String::new();
+    for c in word.chars() {
+        let last = parts.chars().last().unwrap_or(' ');
+        if c == '-' {
+            parts.push(' ');
+            continue;
+        }
+        if last.is_alphabetic() && c.is_ascii_digit() || last.is_ascii_digit() && c.is_alphabetic()
+        {
+            parts.push(' ');
+        }
+        parts.push(c);
+    }
+    let parts = parts.trim();
+    if parts != word {
+        // together ("gen 0"), so that the number is not looked for alone
+        if is_known(parts) {
+            return Some(vec![parts.to_string()]);
+        }
+        if parts.split_whitespace().all(is_known) {
+            return Some(parts.split_whitespace().map(String::from).collect());
+        }
+    }
+
+    let singular = word.strip_suffix("'s").or(word.strip_suffix('s'))?;
+    (singular.chars().count() >= 2 && is_known(singular)).then(|| vec![singular.to_string()])
+}
+
+/// The terms, with the words that no card has spelled like the cards.
+fn respell(terms: Vec<SearchTerm>, all_cards: &[CardText]) -> Vec<SearchTerm> {
+    terms
+        .into_iter()
+        .flat_map(|term| {
+            let words = (term.meaning == Meaning::Text)
+                .then(|| spelled_like_the_cards(&term.typed, all_cards))
+                .flatten();
+            match words {
+                None => vec![term],
+                Some(words) => words
+                    .into_iter()
+                    .map(|typed| SearchTerm {
+                        typed,
+                        meaning: Meaning::Text,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 /// Reads the lines of a list: the text, the number of copies and what to look for.
@@ -245,18 +377,27 @@ fn read_lines(text: &str, set: Option<&str>, sets: &[&str]) -> Vec<(usize, Strin
             continue;
         }
 
-        let (amount, words) = take_amount(&words);
-        let words = search_words(words);
-        if words.is_empty() {
-            continue;
+        let cards = split_cards(&words, sets);
+        let several = cards.len() > 1;
+        for card in cards {
+            let text = if several {
+                card.join(" ")
+            } else {
+                text.to_string()
+            };
+            let (amount, words) = take_amount(&card);
+            let words = search_words(words);
+            if words.is_empty() {
+                continue;
+            }
+            heading_used = true;
+            let query = Query {
+                heading: heading.clone(),
+                words,
+                set: set.clone(),
+            };
+            lines.push((i + 1, text, amount, query));
         }
-        heading_used = true;
-        let query = Query {
-            heading: heading.clone(),
-            words,
-            set: set.clone(),
-        };
-        lines.push((i + 1, text.to_string(), amount, query));
     }
     lines
 }
@@ -266,12 +407,20 @@ fn read_lines(text: &str, set: Option<&str>, sets: &[&str]) -> Vec<(usize, Strin
 // ---------------------------------------------------------------------------------------------
 
 /// Keeps the cards with the best score, or all of them when none has any.
-fn prefer<S: Ord + Default>(cards: &mut Vec<&hocg::Card>, score: impl Fn(&hocg::Card) -> S) {
-    let Some(best) = cards.iter().map(|c| score(c)).max() else {
+fn prefer<S: Ord + Default>(cards: &mut Vec<&CardText>, score: impl Fn(&hocg::Card) -> S) {
+    let Some(best) = cards.iter().map(|(c, _)| score(c)).max() else {
         return;
     };
     if best > S::default() {
-        cards.retain(|c| score(c) == best);
+        cards.retain(|(c, _)| score(c) == best);
+    }
+}
+
+/// The words of a term, with the name of the card instead of a nickname.
+fn said(term: &SearchTerm) -> &str {
+    match &term.meaning {
+        Meaning::Name(name) => name,
+        _ => &term.typed,
     }
 }
 
@@ -306,8 +455,8 @@ fn ability_named(card: &hocg::Card, phrase: &str) -> usize {
 /// terms are only somewhere in its text, and it may not be the card that was meant.
 fn is_named(card: &hocg::Card, terms: &[SearchTerm]) -> bool {
     let number = normalize(&card.card_number);
-    terms.iter().any(|term| match term.meaning {
-        Meaning::CardNumber(_) => true,
+    terms.iter().any(|term| match &term.meaning {
+        Meaning::CardNumber(_) | Meaning::Name(_) => true,
         Meaning::Text => {
             // short words are in many names ("no"), but not the ones in Japanese
             let is_long = term.typed.chars().count() >= 3 || !term.typed.is_ascii();
@@ -315,8 +464,11 @@ fn is_named(card: &hocg::Card, terms: &[SearchTerm]) -> bool {
                 || (is_long
                     && both_languages(&card.name).any(|n| normalize(n).contains(&term.typed)))
         }
+        Meaning::Texts(texts) => texts
+            .iter()
+            .any(|t| both_languages(&card.name).any(|n| normalize(n).contains(t))),
         _ => false,
-    }) || ability_named(card, &terms.iter().map(|t| &t.typed).join(" ")) > 0
+    }) || ability_named(card, &terms.iter().map(said).join(" ")) > 0
 }
 
 /// The cards with all the terms, in the set if there is one. The text of a card mentions other
@@ -339,31 +491,53 @@ fn find_cards<'a>(
                         if card.illustrations.iter().any(|i| is_printed_in(i, code)))
             })
         })
-        .map(|(card, _)| card)
         .collect_vec();
 
     let words = terms
         .iter()
-        .flat_map(|t| t.typed.split(' '))
+        .flat_map(|t| said(t).split_whitespace())
         .unique()
         .collect_vec();
     let has = |word: &str| words.contains(&word);
-    let phrase = terms.iter().map(|t| &t.typed).join(" ");
+    let phrase = terms.iter().map(said).join(" ");
 
-    // the name: the most words of it, then all of it
-    prefer(&mut cards, |card| {
+    // the name: the most words of it
+    let name_words = |card: &hocg::Card| {
         both_languages(&card.name)
+            .map(|name| search_words(name.split_whitespace()))
+            .collect_vec()
+    };
+    prefer(&mut cards, |card| {
+        name_words(card)
+            .iter()
             .map(|name| {
-                let name = search_words(name.split_whitespace());
-                let found = name.iter().filter(|w| has(w)).count();
-                (found, found == name.len())
+                // "manager" is in "Manager-chan"
+                let found = |word: &&String| word.split('-').any(has) || has(word);
+                name.iter().filter(found).count()
             })
-            .filter(|(found, _)| *found > 0)
             .max()
             .unwrap_or_default()
     });
+    // then all of it, or the start of a longer name: "SorAZ" can be short for "SorAZ Celebration"
+    let is_all = |card: &hocg::Card| name_words(card).iter().any(|n| n.iter().all(|w| has(w)));
+    if cards.iter().any(|(card, _)| is_all(card)) {
+        cards.retain(|(card, _)| {
+            is_all(card)
+                || name_words(card)
+                    .iter()
+                    .any(|n| n.first().is_some_and(|w| has(w)))
+        });
+    }
     // the name of a skill, an effect or an art
     prefer(&mut cards, |card| ability_named(card, &phrase));
+    // what the terms mean, and not only their text. A set has the cards reprinted in it too
+    for term in terms {
+        if !matches!(term.meaning, Meaning::Text | Meaning::Set(_))
+            && cards.iter().any(|(card, (text, _))| term.means(card, text))
+        {
+            cards.retain(|(card, (text, _))| term.means(card, text));
+        }
+    }
     if has("oshi") {
         prefer(&mut cards, |c| {
             c.card_type == hocg::CardType::OshiHoloMember
@@ -372,9 +546,7 @@ fn find_cards<'a>(
     for (word, level) in [
         ("debut", hocg::BloomLevel::Debut),
         ("first", hocg::BloomLevel::First),
-        ("1st", hocg::BloomLevel::First),
         ("second", hocg::BloomLevel::Second),
-        ("2nd", hocg::BloomLevel::Second),
         ("spot", hocg::BloomLevel::Spot),
     ] {
         // the whole term: not the "second" of "go second"
@@ -396,7 +568,7 @@ fn find_cards<'a>(
             });
         }
     }
-    cards
+    cards.into_iter().map(|(card, _)| card).collect()
 }
 
 /// The printing of a card to use: with the rarity, and from the set, if there are. A text
@@ -461,27 +633,38 @@ fn answer(query: &Query, all_cards: &[CardText], sets: &[&str]) -> Answer {
         }
     };
 
-    let heading = terms_of(&query.heading, sets);
-    let with_heading = |words: &[String]| [heading.clone(), terms_of(words, sets)].concat();
-
-    // the last word can be a rarity ("Set 5 Buzz RR")
-    if let Some((rarity, words)) = query.words.split_last()
-        && !(words.is_empty() && heading.is_empty())
-    {
-        let terms = with_heading(words);
-        let mut cards = find_cards(all_cards, &terms, default_set);
-        cards.retain(|c| {
-            c.illustrations
-                .iter()
-                .any(|i| normalize(&i.rarity.to_string()) == *rarity)
-        });
-        if !cards.is_empty() {
-            return to_answer(cards, &terms, Some(rarity.as_str()), false);
-        }
-    }
+    let heading = respell(terms_of(&query.heading, sets), all_cards);
+    let with_heading =
+        |words: &[String]| [heading.clone(), respell(terms_of(words, sets), all_cards)].concat();
 
     let terms = with_heading(&query.words);
     let cards = find_cards(all_cards, &terms, default_set);
+
+    // the last word, or the first, can be a rarity ("Set 5 Buzz RR", "UR Moona"), unless it's in
+    // the name of an ability
+    let phrase = terms.iter().map(said).join(" ");
+    if !cards.iter().any(|c| ability_named(c, &phrase) > 0)
+        && !(query.words.len() == 1 && heading.is_empty())
+    {
+        let last = query.words.split_last();
+        let first = query.words.split_first();
+        for (rarity, words) in [last, first].into_iter().flatten() {
+            let has_rarity = |c: &&hocg::Card| {
+                c.illustrations
+                    .iter()
+                    .any(|i| normalize(&i.rarity.to_string()) == *rarity)
+            };
+            if !all_cards.iter().any(|(c, _)| has_rarity(&c)) {
+                continue;
+            }
+            let terms = with_heading(words);
+            let mut cards = find_cards(all_cards, &terms, default_set);
+            cards.retain(has_rarity);
+            if !cards.is_empty() {
+                return to_answer(cards, &terms, Some(rarity.as_str()), false);
+            }
+        }
+    }
     if !cards.is_empty() {
         return to_answer(cards, &terms, None, false);
     }
@@ -611,17 +794,22 @@ pub fn Import(
 
     let lines = lines.read();
     let picks_read = picks.read();
-    let imported = lines.iter().filter_map(|l| l.card(&picks_read));
-    let (imported_lines, copies) =
-        imported.fold((0, 0), |(lines, copies), c| (lines + 1, copies + c.amount));
-    let summary = if imported_lines > 0 {
-        let noun = if copies == 1 { "card" } else { "cards" };
-        format!(
-            "{copies} {noun} from {imported_lines} of {} lines.",
-            lines.len()
-        )
-    } else {
-        String::new()
+    let imported = lines
+        .iter()
+        .filter_map(|l| l.card(&picks_read))
+        .map(|c| c.amount)
+        .collect_vec();
+    let copies: u32 = imported.iter().sum();
+    let summary = match (copies, lines.len() - imported.len()) {
+        (0, _) => String::new(),
+        (copies, left) => {
+            let noun = if copies == 1 { "card" } else { "cards" };
+            let left = match left {
+                0 => String::new(),
+                left => format!(" {left} left to check."),
+            };
+            format!("Imported {copies} {noun}.{left}")
+        }
     };
     let to_check = lines
         .iter()
@@ -721,8 +909,8 @@ pub fn Import(
                     p { "Check these lines" }
                 }
                 div { class: "message-body",
-                    for line in to_check {
-                        div { key: "{line.number}", class: "block",
+                    for (i , line) in to_check.into_iter().enumerate() {
+                        div { key: "{i}-{line.key}", class: "block",
                             p {
                                 strong { "Line {line.number}: " }
                                 "{line.text}"
@@ -850,12 +1038,55 @@ mod tests {
             "Set 5 Buzz x4",
             "Set 5 Buzz x 4",
             "Set 5 Buzz (x4)",
+            "Set 5 Buzzx4",
         ] {
             assert_eq!(amount(text), (4, "Set 5 Buzz".into()), "{text}");
         }
         // not a number of copies
-        for text in ["AZKi set 7", "AZKi -63", "1st AZKi", "4", "x4"] {
+        for text in [
+            "AZKi set 7",
+            "AZKi -63",
+            "1st AZKi",
+            "190 hp AZKi",
+            "4",
+            "x4",
+        ] {
             assert_eq!(amount(text), (1, text.into()));
+        }
+    }
+
+    #[test]
+    fn several_cards_on_a_line() {
+        let split = |text: &str| {
+            let words = text.split_whitespace().collect_vec();
+            split_cards(&words, &["hBP07", "hSD01"])
+                .into_iter()
+                .map(|w| w.join(" "))
+                .collect_vec()
+        };
+        assert_eq!(
+            split("3 Nodoka, SorAZ x3, 2x Bloom Stage"),
+            ["3 Nodoka", "SorAZ x3", "2x Bloom Stage"]
+        );
+        assert_eq!(
+            split("4x Nodokas, 3 SorAz, Amazing PCx1"),
+            ["4x Nodokas", "3 SorAz", "Amazing PCx1"]
+        );
+        assert_eq!(
+            split("AZKi 1x hBP07-067 2x hBP07-069 2 hSD01-009"),
+            ["1x hBP07-067", "2x hBP07-069", "2 hSD01-009"]
+        );
+        assert_eq!(
+            split("hBP07-067 AZKi x1 hBP07-069 AZKi x2"),
+            ["hBP07-067 AZKi x1", "hBP07-069 AZKi x2"]
+        );
+        // one card
+        for text in [
+            "2x So, That Makes You My Enemy",
+            "set 7, AZKi, debut",
+            "bp07-067 AZKi x4",
+        ] {
+            assert_eq!(split(text), [text]);
         }
     }
 
@@ -949,6 +1180,7 @@ mod tests {
         assert_eq!(rarity("suisei oshi"), "OSR");
         assert_eq!(rarity("suisei oshi OUR"), "OUR");
         assert_eq!(rarity("suisei oshi (our) x2"), "OUR");
+        assert_eq!(rarity("OUR suisei"), "OUR");
     }
 
     #[test]
@@ -993,6 +1225,47 @@ mod tests {
         ] {
             assert_eq!(answer_text(&lines_of(text, None, &cards)[0]), number);
         }
+        // words, spellings and nicknames of deck guides and forums
+        for (text, number) in [
+            ("4x Nodokas", "hSD01-016"),
+            ("4x Managers", "hSD01-017"),
+            ("Mane-chan x2", "hSD01-017"),
+            ("Amazing PCx1", "hSD01-019"),
+            ("Basic PC", "hBP01-104"),
+            ("ふつパソ", "hBP01-104"),
+            ("Sub-PC", "hSD01-018"),
+            ("Favourite PC", "hBP06-085"),
+            ("Okanyan", "hSD03-013"),
+            ("Cross-impact", "hBP07-095"),
+            ("teki", "hBP01-108"),
+            ("Tekidane", "hBP01-108"),
+            ("totsu", "hBP03-088"),
+            ("Papa Quits his Job", "hBP08-094"),
+            ("Gen0 Top 4", "hBP03-092"),
+            ("Kanata OUR", "hBP01-001"),
+            ("Kronii 1st vanilla", "hBP01-093"),
+            ("Raden go 2nd debut", "?2: hSD15-004 hBP10-047"),
+            ("azki 190hp 2nd", "hSD01-011"),
+            ("azki 190 hp", "?2: hSD01-011 hBP07-065"),
+            // can be the holomem, or short for "SorAZ Celebration"
+            ("3 SorAz", "?2: hSD01-013 hBP05-080"),
+            ("UR Moona", "?3: hBP01-091 hBP06-053 hBP09-062"),
+        ] {
+            let line = &lines_of(text, None, &cards)[0];
+            assert_eq!(answer_text(line), number, "{text}");
+        }
+        let singles = lines_of("Azki 1x hBP07-067 2x hBP07-069 4x hSD01-016", None, &cards);
+        assert_eq!(
+            singles
+                .iter()
+                .map(|l| (l.amount, answer_text(l)))
+                .collect_vec(),
+            [
+                (1, "hBP07-067".into()),
+                (2, "hBP07-069".into()),
+                (4, "hSD01-016".into())
+            ]
+        );
         // in the set of the box
         let line = &lines_of("AZKi -63", Some("hBP07"), &cards)[0];
         assert_eq!(answer_text(line), "hBP07-063");
@@ -1009,17 +1282,17 @@ mod tests {
         };
         let holomems = cards
             .iter()
-            .map(|(c, _)| c)
-            .filter(|c| c.bloom_level.is_some());
+            .filter_map(|(c, _)| Some((c.bloom_level?, words_of(c))))
+            .collect_vec();
         for (word, (level_word, level)) in holomems
-            .clone()
-            .flat_map(words_of)
+            .iter()
+            .flat_map(|(_, words)| words)
             .unique()
             .cartesian_product(levels)
         {
             let expected = holomems
-                .clone()
-                .filter(|c| c.bloom_level == Some(level) && words_of(c).contains(&word))
+                .iter()
+                .filter(|(l, words)| *l == level && words.contains(word))
                 .count();
             let text = format!("{word} {level_word}");
             let total = match &lines_of(&text, None, &cards)[0].answer {

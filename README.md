@@ -78,7 +78,8 @@ Not sure what kind of file you have? Use the **"I don't know..."** import option
   hBP01-044 x4
   ```
 
-- Use the name with the set, the level, the effect, or the name of an art. When a line can be several cards, pick the right one from their pictures. The same words work in the card search.
+- Use the name with the set, the level, the effect, the rarity, or the name of an art. When a line can be several cards, pick the right one from their pictures.
+- The card search knows the words players use too, like "set 7", "go second", "vanilla" or "190hp".
 
 ### Save Locally & Offline Use
 
