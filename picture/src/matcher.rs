@@ -896,6 +896,12 @@ pub(crate) mod tests {
         test_matcher(cards.iter().enumerate().map(entry).collect())
     }
 
+    /// A matcher of the hashes of these cards, and of their artworks.
+    pub(crate) fn matcher_of_arts(cards: &[RgbImage]) -> Matcher {
+        let entries = matcher_of_hashes(cards).index.entries;
+        with_arts(entries, &cards.iter().collect::<Vec<_>>())
+    }
+
     fn with_arts(mut entries: Vec<Entry>, arts: &[&RgbImage]) -> Matcher {
         let mut index = Vec::new();
         for (i, (entry, img)) in entries.iter_mut().zip(arts).enumerate() {
