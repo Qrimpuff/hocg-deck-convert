@@ -238,31 +238,39 @@ fn move_misplaced(found: &mut [Found], m: &Matcher, img: &Integral) -> bool {
 /// A card of a deck list found this much on its place in the grid is there (intersection over union).
 const ON_PLACE: f32 = 0.9;
 
+/// How many places are tried for each card.
+const NEAR_PLACES: usize = 3;
+
 /// Replaces the cards of a deck list found off their place in the grid, or not surely, with the ones
 /// seen for sure at this place: a card with a label over it can look more like another one a bit
 /// off.
 fn replace_off_grid(found: &mut [Found], m: &Matcher, img: &Integral, (w, h): (f32, f32)) {
-    let (grid, _) = grid_hypotheses(found, w, h, true);
-    let places: Vec<Rect> = (grid.into_iter())
-        .filter_map(|(place, between)| between.then_some(place))
-        .collect();
+    let (places, _) = grid_hypotheses(found, w, h, true);
+    let card = |f: &Found| &m.index.entries[f.entry].card_number;
     for i in 0..found.len() {
-        let on = |place: &&Rect| place.overlap(&found[i].rect);
-        let Some(place) = (places.iter()).max_by(|a, b| on(a).total_cmp(&on(b))) else {
-            return;
-        };
-        let is_on = place.iou(&found[i].rect) >= ON_PLACE && !found[i].uncertain;
-        if is_on || on(&place) <= MAX_OVERLAP {
+        let old = &found[i];
+        // (the closest first, and the ones that are not between other cards last: they are only
+        // likely)
+        let mut near: Vec<(bool, f32, Rect)> = (places.iter())
+            .filter(|(_, between)| *between || old.uncertain)
+            .map(|(place, between)| (*between, place.overlap(&old.rect), *place))
+            .filter(|(_, on, _)| *on > MAX_OVERLAP)
+            .collect();
+        near.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        let is_on = near.first().is_some_and(|n| n.2.iou(&old.rect) >= ON_PLACE);
+        if is_on && !old.uncertain {
             continue;
         }
-        let Some(seen) = m.try_art_in_grid(img, *place, true) else {
-            continue;
+        let is_better = |seen: &Found| {
+            let mut others = found.iter().enumerate().filter(|(j, _)| *j != i);
+            !seen.uncertain
+                && (old.uncertain || card(seen) != card(old))
+                && others.all(|(_, o)| o.rect.overlap(&seen.rect) <= MAX_OVERLAP)
         };
-        let card = |f: &Found| &m.index.entries[f.entry].card_number;
-        let mut others = found.iter().enumerate().filter(|(j, _)| *j != i);
-        let is_free = others.all(|(_, o)| o.rect.overlap(&seen.rect) <= MAX_OVERLAP);
-        let is_better = found[i].uncertain || card(&seen) != card(&found[i]);
-        if !seen.uncertain && is_better && is_free {
+        let seen = (near.iter().take(NEAR_PLACES))
+            .filter_map(|(_, _, place)| m.try_art_in_grid(img, *place, true))
+            .find(is_better);
+        if let Some(seen) = seen {
             found[i] = seen;
         }
     }
@@ -425,6 +433,16 @@ impl Search {
             outlines: vec![],
             unread: vec![],
             doubts: vec![],
+        }
+    }
+
+    /// A search in a flat picture where these cards were found.
+    #[cfg(test)]
+    pub(crate) fn deck_list(img: RgbImage, found: Vec<Found>) -> Self {
+        Self {
+            found,
+            in_columns: true,
+            ..Self::new(img)
         }
     }
 

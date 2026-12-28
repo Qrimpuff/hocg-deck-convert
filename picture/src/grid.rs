@@ -219,6 +219,21 @@ fn regular_columns(cards: &[&Found], (w, h): (f32, f32), min: usize) -> Option<V
         .then_some(columns)
 }
 
+/// A list with a card on each line has at least this many cards.
+const LIST: usize = 6;
+
+/// Whether cards of the same size (`w` x `h`) are one under the other, apart and in line: a list
+/// with what is written on each card next to it.
+fn is_list(cards: &[&Found], (w, h): (f32, f32)) -> bool {
+    let mut cards: Vec<&Rect> = cards.iter().map(|f| &f.rect).collect();
+    cards.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let center = |r: &Rect| r.x + r.w / 2.0;
+    cards.len() >= LIST
+        && cards.iter().all(|r| r.a == 0.0)
+        && (cards.windows(2))
+            .all(|c| (center(c[0]) - center(c[1])).abs() <= w * 0.06 && c[1].y - c[0].y >= h)
+}
+
 /// Places of a grid of cards of the same size as the cards found with confidence.
 /// `true` with the places between cards in regular columns, `false` with the others (that
 /// extend the grid, or between cards that are not in a grid). Also if there are columns (fewer
@@ -265,6 +280,7 @@ pub fn grid_hypotheses(
                 columns = true;
             }
         }
+        columns |= screenshot && is_list(&cards, (w, h));
         in_columns |= columns;
         // the part of the picture the cards are in, with the columns of a single card
         let range = |of: fn(&Found) -> f32, size: f32| {
@@ -490,6 +506,26 @@ mod tests {
         // (the step of the rows can't be told)
         assert!(under_rows(&[0.0, 160.0, 500.0], 140.0).is_empty());
         assert!(under_rows(&[0.0], 140.0).is_empty());
+    }
+
+    #[test]
+    fn a_list_with_a_card_on_each_line() {
+        // (the sections are farther apart)
+        let ys = [0.0, 200.0, 350.0, 500.0, 800.0, 950.0, 1150.0];
+        let mut cards = ys.map(|y| found(Rect::upright(20.0, y, 100.0, 140.0)));
+        let (grid, in_columns) = places(&cards, true);
+        assert!(in_columns);
+        // the card that was not found
+        let place = Rect::upright(20.0, 650.0, 100.0, 140.0);
+        assert!(grid.iter().any(|(r, _)| r.iou(&place) > 0.9));
+        // it can also be a photo
+        assert!(!places(&cards, false).1);
+        // cards over each other, or not in line
+        cards[1].rect.y = 100.0;
+        assert!(!places(&cards, true).1);
+        cards[1].rect = Rect::upright(60.0, 200.0, 100.0, 140.0);
+        assert!(!places(&cards, true).1);
+        assert!(!places(&cards[2..], true).1);
     }
 
     #[test]

@@ -235,6 +235,16 @@ pub(crate) fn white_balanced_cmy(raw: &[u8]) -> [f32; 3] {
     sums.map(|s| s * inv_n)
 }
 
+/// The middle of a cropped card (`WORK_W * WORK_H * 3` RGB bytes), away from the labels that can be
+/// over its corners.
+pub(crate) fn middle(raw: &[u8]) -> Vec<u8> {
+    let (w, h) = (WORK_W as usize, WORK_H as usize);
+    let columns = w / 5 * 3..(w - w / 5) * 3;
+    let rows = raw.chunks_exact(w * 3).take(h * 7 / 10).skip(h / 6);
+    rows.flat_map(|row| row[columns.clone()].iter().copied())
+        .collect()
+}
+
 /// Glare-tolerant distance between an observed white-balanced CMY vector and a reference CMY.
 ///
 /// Sleeve reflections desaturate colors by scaling CMY toward zero; projecting onto `[0.45, 1.15]`
