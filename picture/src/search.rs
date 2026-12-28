@@ -1222,6 +1222,63 @@ mod tests {
     }
 
     #[test]
+    fn a_card_off_its_place_in_a_deck_list_is_replaced() {
+        use crate::matcher::tests::{blocks, matcher_of_arts};
+
+        // 3 rows of 3 cards
+        let cards: Vec<RgbImage> = (1..10).map(|seed| blocks(126, 176, seed)).collect();
+        let mut page = RgbImage::from_pixel(600, 730, image::Rgb([250; 3]));
+        let place = |i: usize| {
+            found(
+                30.0 + (i % 3) as f32 * 180.0,
+                30.0 + (i / 3) as f32 * 230.0,
+                126.0,
+            )
+            .rect
+        };
+        for (i, card) in cards.iter().enumerate() {
+            let r = place(i);
+            image::imageops::replace(&mut page, card, r.x as i64, r.y as i64);
+        }
+        let img = Integral::new(&page);
+        let matcher = matcher_of_arts(&cards);
+        let all: Vec<Found> = (0..cards.len())
+            .map(|i| Found {
+                entry: i,
+                rect: place(i),
+                ..found(0.0, 0.0, 126.0)
+            })
+            .collect();
+        let replaced = |card: Found| {
+            let mut all = all.clone();
+            all[4] = card;
+            replace_off_grid(&mut all, &matcher, &img, (600.0, 730.0));
+            all[4].clone()
+        };
+        // a part of the card looks like another one, or it is not sure
+        let mut off = place(4);
+        (off.y, off.h) = (off.y + 22.0, off.h - 26.0);
+        let other = Found {
+            entry: 1,
+            rect: off,
+            ..all[4].clone()
+        };
+        assert_eq!(replaced(other.clone()).entry, 4);
+        let unsure = Found {
+            uncertain: true,
+            rect: place(4),
+            ..other.clone()
+        };
+        assert_eq!(replaced(unsure).entry, 4);
+        // a card at its place, for sure
+        let sure = Found {
+            rect: place(4),
+            ..other
+        };
+        assert_eq!(replaced(sure).entry, 1);
+    }
+
+    #[test]
     fn the_first_card_of_a_section_of_smaller_cards_shows_the_others() {
         use crate::matcher::tests::{blocks, matcher_of_arts};
 

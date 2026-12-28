@@ -749,10 +749,15 @@ fn styled(
         let ones = written
             .iter()
             .any(|(n, digits)| *n == 1 && in_badge(digits));
-        let fans: Vec<Option<(u32, f32)>> = (0..cards.len())
+        // the fans of the cards without a label, with the cards found in them (another card is not
+        // in the fan of this one)
+        let is_same = |i: usize, j: usize| ids[i] == ids[j] || !same_size(&cards[i], &cards[j]);
+        let fans: Vec<Option<(u32, Vec<usize>)>> = (0..cards.len())
             .map(|i| {
                 let fan = || fan(reader, img, cards, i, &style, badge);
-                read[i].is_none().then(fan)?
+                let (n, end) = read[i].is_none().then(fan)??;
+                let copies = in_fan(cards, i, end);
+                (copies.iter().all(|&j| is_same(i, j))).then_some((n, copies))
             })
             .collect();
         for i in 0..cards.len() {
@@ -770,18 +775,10 @@ fn styled(
         let mut order: Vec<usize> = (0..cards.len()).collect();
         order.sort_by(|&a, &b| cards[a].x.total_cmp(&cards[b].x));
         for i in order {
-            let Some((n, end)) = fans[i].filter(|_| labels[i] != Label::Copy) else {
-                continue;
-            };
-            labels[i] = Label::Of(Some(n));
-            for (j, label) in labels.iter_mut().enumerate() {
-                let (first, card) = (&cards[i], &cards[j]);
-                let in_row = (card.y - first.y).abs() < first.h * 0.1;
-                let in_fan = card.x > first.x && card.x < end + first.w * 0.1;
-                // (the ones found across two copies are narrower)
-                let is_copy = card.w < first.w * 1.12;
-                if j != i && in_row && in_fan && is_copy {
-                    *label = Label::Copy;
+            if let (Some((n, copies)), Label::Of(_)) = (&fans[i], labels[i]) {
+                labels[i] = Label::Of(Some(*n));
+                for &j in copies {
+                    labels[j] = Label::Copy;
                 }
             }
         }
@@ -838,6 +835,19 @@ fn fan(
     let (n, area) = label(&ends).filter(|(n, _)| *n > 1)?;
     let shift = shift(&area);
     is_even_fan(img, card, n, shift).then_some((n, card.x + shift))
+}
+
+/// The cards found in the fan of a card, that has its last copy at `end`.
+fn in_fan(cards: &[Rect], i: usize, end: f32) -> Vec<usize> {
+    let first = &cards[i];
+    let is_in = |&j: &usize| {
+        let card = &cards[j];
+        let in_row = (card.y - first.y).abs() < first.h * 0.1;
+        // (the ones found across two copies are narrower)
+        let is_copy = card.w < first.w * 1.12;
+        j != i && in_row && is_copy && card.x > first.x && card.x < end + first.w * 0.1
+    };
+    (0..cards.len()).filter(is_in).collect()
 }
 
 /// How far to its right the copies of a card are fanned, at most (in card widths).
@@ -1841,6 +1851,86 @@ mod tests {
     }
 
     #[test]
+    fn copies_of_a_fan_found_as_other_cards() {
+        const BLUE: [u8; 3] = [21, 101, 192];
+        let page = image::Rgb([225, 215, 240]);
+        let mut img = RgbImage::from_pixel(700, 560, page);
+        let mut cards = draw_cards(&mut img, 11, 5);
+        for i in 0..10 {
+            let (x, y) = corner(&cards[i]);
+            draw_badge(&mut img, (x - 18, y - 18), "4", 14, BLUE);
+        }
+        // the copies of the last card, 12 pixels apart: some of them are found too
+        let fan = cards[10];
+        let copy = |copy: f32| Rect {
+            x: fan.x + copy * 12.0,
+            ..fan
+        };
+        for i in (0..20).rev() {
+            draw_card(&mut img, &copy(i as f32), 10);
+        }
+        let (x, y) = corner(&copy(19.0));
+        draw_badge(&mut img, (x - 18, y - 18), "20", 14, BLUE);
+        let across = Rect {
+            w: 72.0,
+            ..copy(8.0)
+        };
+        // (and another card after them)
+        let next = Rect::upright(400.0, fan.y, fan.w, fan.h);
+        draw_card(&mut img, &next, 11);
+        let (x, y) = corner(&next);
+        draw_badge(&mut img, (x - 18, y - 18), "2", 14, BLUE);
+        cards.extend([across, copy(19.0), next]);
+        let four = Label::Of(Some(4));
+        let mut expected = vec![four; 10];
+        let twenty = Label::Of(Some(20));
+        expected.extend([twenty, Label::Copy, Label::Copy, Label::Of(Some(2))]);
+        let mut ids = ids(&cards);
+        (ids[11], ids[12]) = (10, 10);
+        assert_eq!(labels(&img, &cards, &ids), (expected, true));
+    }
+
+    #[test]
+    fn labels_over_the_left_corner() {
+        // (they are also next to the card on the left)
+        let mut img = RgbImage::from_pixel(700, 400, image::Rgb([238; 3]));
+        let cards = draw_cards(&mut img, 10, 5);
+        let numbers = [1, 4, 2, 3, 4, 2, 1, 4, 3, 20];
+        for (card, n) in cards.iter().zip(numbers) {
+            let at = (card.x as u32 + 4, card.y as u32 + 4);
+            draw_badge(&mut img, at, &n.to_string(), 12, [200, 30, 60]);
+        }
+        assert_eq!(amounts(&img, &cards, &ids(&cards)), numbers.map(Some));
+    }
+
+    #[test]
+    fn a_few_numbers_on_the_cards_are_not_labels() {
+        // at the same place of a few cards, on the same color, but not numbers of copies
+        let mut img = RgbImage::from_pixel(700, 560, image::Rgb([60; 3]));
+        let cards = draw_cards(&mut img, 15, 5);
+        for (i, text) in [(0, "1"), (3, "9"), (6, "9"), (8, "30"), (11, "9")] {
+            let (x, y) = corner(&cards[i]);
+            draw_badge(&mut img, (x - 18, y - 18), text, 14, [20, 20, 20]);
+        }
+        assert_eq!(
+            styled(&Reader::new(), &img, &cards, &ids(&cards), SMALL),
+            None
+        );
+    }
+
+    #[test]
+    fn dark_digits_a_pixel_apart() {
+        let mut img = RgbImage::from_pixel(700, 400, image::Rgb([20, 24, 34]));
+        let cards = draw_cards(&mut img, 10, 5);
+        let numbers = [4, 2, 14, 3, 4, 12, 4, 2, 20, 4];
+        for (card, n) in cards.iter().zip(numbers) {
+            let at = ((card.x + card.w) as u32 - 16, card.y as u32 + 2);
+            draw_pill(&mut img, at, &format!("x{n}"), 10, 1, (6, 5), 0);
+        }
+        assert_eq!(amounts(&img, &cards, &ids(&cards)), numbers.map(Some));
+    }
+
+    #[test]
     fn counters_beside_small_cards() {
         let mut img = RgbImage::from_pixel(700, 560, image::Rgb([14, 14, 14]));
         let mut cards = draw_cards(&mut img, 10, 5);
@@ -1930,9 +2020,9 @@ mod tests {
             draw_badge(&mut img, (x - 18, y - 18), "7", 14, [20, 20, 20]);
         }
         let copies = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6];
-        assert_eq!(styled(&reader, &img, &cards, &copies), None);
+        assert_eq!(styled(&reader, &img, &cards, &copies, SMALL), None);
         // (they would be the labels of different cards)
-        assert!(styled(&reader, &img, &cards, &ids(&cards)).is_some());
+        assert!(styled(&reader, &img, &cards, &ids(&cards), SMALL).is_some());
         // no number at all
         let cards = draw_cards(&mut img, 10, 5);
         assert_eq!(amounts(&img, &cards, &copies), [None; 10]);

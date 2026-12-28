@@ -182,6 +182,31 @@ mod tests {
     }
 
     #[test]
+    fn tall_pictures_keep_their_width() {
+        // photos, wide ones, and a screen of a phone
+        for (w, h) in [(4000, 3000), (3713, 1433), (1080, 2400), (300, 200)] {
+            assert_eq!(longest_to_read(w, h), 1600);
+        }
+        // all of a page on a phone: its cards are as wide as on the tallest of the others
+        let longest = longest_to_read(1000, 4000);
+        assert!((longest as f32 / 4.0 - 640.0).abs() < 1.0, "{longest}");
+        // (with at most as many pixels as the others)
+        let longest = longest_to_read(1000, 20_000) as f32;
+        assert!(longest * longest / 20.0 <= 1600.0 * 1200.0);
+    }
+
+    #[test]
+    fn details_of_large_pictures() {
+        // small ones are read as they are
+        assert_eq!(longest_of_details(1200, 900), None);
+        assert_eq!(longest_of_details(1700, 900), None);
+        assert_eq!(longest_of_details(1440, 2560), Some(2560));
+        let longest = longest_of_details(8000, 6000).unwrap() as f32;
+        assert!(longest * longest * 0.75 <= MOST_DETAILS && longest > 2500.0);
+        assert_eq!(longest_of_details(0, 0), None);
+    }
+
+    #[test]
     fn small_pictures_stay_as_they_are() {
         let picture = pattern(160, 90);
         assert_eq!(shrink(&picture, 160, 7), picture);

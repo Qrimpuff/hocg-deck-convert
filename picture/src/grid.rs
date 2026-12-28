@@ -471,6 +471,28 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_a_card_under_a_section() {
+        // 2 rows of 3 cards, a row with a card that was not found, and another section farther
+        let mut cards: Vec<Found> = (0..9)
+            .map(|i| ((i % 3) as f32 * 120.0, (i / 3) as f32 * 160.0))
+            .chain((0..3).map(|i| (i as f32 * 120.0, 690.0)))
+            .map(|(x, y)| found(Rect::upright(x, y, 100.0, 140.0)))
+            .collect();
+        let under = Rect::upright(0.0, 480.0, 100.0, 140.0);
+        let is_place = |cards: &[Found]| {
+            let grid = places(cards, true).0;
+            grid.iter().any(|(r, _)| r.iou(&under) > 0.95)
+        };
+        assert!(is_place(&cards));
+        // (there is no room for a row)
+        cards.iter_mut().skip(9).for_each(|c| c.rect.y = 580.0);
+        assert!(!is_place(&cards));
+        // (the step of the rows can't be told)
+        assert!(under_rows(&[0.0, 160.0, 500.0], 140.0).is_empty());
+        assert!(under_rows(&[0.0], 140.0).is_empty());
+    }
+
+    #[test]
     fn a_column_with_a_card_is_between_cards() {
         // the last column has a single card, in the first row
         let cards: Vec<Found> = (0..8)
