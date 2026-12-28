@@ -129,6 +129,10 @@ pub struct Search {
     /// how many cards of a section of smaller cards were found when the others were last looked
     /// for in line with them
     in_section: usize,
+    /// how many cards of a deck list were found when the places of their grid were last tried
+    on_grid: usize,
+    /// these places are tried a last time, with the cards found by their artwork since
+    last_grid: bool,
     /// the rectangles tried that were not cards
     rejected: Vec<Rect>,
     /// the ones that could be parts of cards under others
@@ -377,6 +381,8 @@ impl Search {
             in_columns: false,
             maybe_columns: None,
             in_section: 0,
+            on_grid: 0,
+            last_grid: false,
             rejected: vec![],
             parts: vec![],
             alone: false,
@@ -573,6 +579,7 @@ impl Search {
             });
         }
         self.alone = self.found.is_empty();
+        self.on_grid = self.found.len();
         all.extend(self.art_scan_windows());
         self.stage = Stage::ArtScreen(all, 0, vec![], Fields::default());
     }
@@ -704,6 +711,10 @@ impl Search {
                         grid.retain(|(_, between)| *between);
                         self.stage = Stage::Grid(grid, 0, false);
                         return false;
+                    }
+                    if self.last_grid {
+                        self.finish_found(m);
+                        return true;
                     }
                     // (deck-builder screenshots only have upright cards)
                     if !self.in_columns
@@ -888,6 +899,15 @@ impl Search {
                     }
                     // (the fans of a deck list are copies of the card found at their start)
                     if self.in_columns {
+                        if self.found.len() > self.on_grid {
+                            // the places between them and the others
+                            let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+                            let (mut grid, _) = grid_of(&mut self.found, m, img, (w, h), true);
+                            grid.retain(|(_, between)| *between);
+                            self.last_grid = true;
+                            self.stage = Stage::Grid(grid, 0, false);
+                            return false;
+                        }
                         self.finish_found(m);
                     } else if !self.looked_alone && self.found.iter().all(|f| f.uncertain) {
                         self.enter_alone(m);
