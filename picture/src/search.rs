@@ -1075,7 +1075,8 @@ impl Search {
         if self.found.len() >= ALL_FOUND {
             self.enter_askew(m);
         } else {
-            let covered = Covered::new(m, self.parts.clone());
+            let is_flat = self.edges.flatness() >= SCREENSHOT_FLATNESS;
+            let covered = Covered::new(m, self.parts.clone(), is_flat);
             self.stage = Stage::Covered(Box::new(covered));
         }
     }

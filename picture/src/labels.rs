@@ -343,7 +343,7 @@ fn label_areas(r: &Rect) -> [Rect; 4] {
 /// The lightness the light glyphs are told apart at, and the dark ones: the text of a label can be
 /// dimmed, or touch something a bit darker than it.
 const LIGHT_INK: [u8; 7] = [210, 185, 160, 130, 100, 85, 70];
-const DARK_INK: [u8; 2] = [100, 60];
+const DARK_INK: [u8; 3] = [140, 100, 60];
 /// Some of them, enough to find where the labels are.
 const SOME_LIGHT_INK: [u8; 3] = [185, 130, 85];
 const SOME_DARK_INK: [u8; 1] = [100];
@@ -769,7 +769,9 @@ fn styled(
                 let (first, card) = (&cards[i], &cards[j]);
                 let in_row = (card.y - first.y).abs() < first.h * 0.1;
                 let in_fan = card.x > first.x && card.x < end + first.w * 0.1;
-                if j != i && in_row && in_fan && same_size(first, card) {
+                // (the ones found across two copies are narrower)
+                let is_copy = card.w < first.w * 1.12;
+                if j != i && in_row && in_fan && is_copy {
                     *label = Label::Copy;
                 }
             }
