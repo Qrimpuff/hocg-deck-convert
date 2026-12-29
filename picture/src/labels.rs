@@ -2235,6 +2235,75 @@ mod tests {
         assert_eq!(amounts(&img, &cards, &ids(&cards)), expected);
     }
 
+    /// A card with a white border, and a text with a thin outline across its top right corner.
+    fn draw_outlined(img: &mut RgbImage, card: &Rect, seed: u32, text: &str) {
+        for y in 0..card.h as u32 {
+            for x in 0..card.w as u32 {
+                let at = (card.x as u32 + x, card.y as u32 + y);
+                img.put_pixel(at.0, at.1, image::Rgb([240; 3]));
+            }
+        }
+        let inside = Rect::upright(card.x + 5.0, card.y + 5.0, card.w - 10.0, card.h - 10.0);
+        // (some have a white art)
+        if !seed.is_multiple_of(3) {
+            draw_card(img, &inside, seed);
+        }
+        let (x, y) = ((card.x + card.w) as u32 - 22, card.y as u32 - 7);
+        // (what is around the outline of one of them has another color)
+        let outline = if seed == 3 { 1 } else { 4 };
+        for (dx, dy) in (0..=outline * 2).flat_map(|dx| (0..=outline * 2).map(move |dy| (dx, dy))) {
+            draw_text(img, (x + dx - outline, y + dy - outline), text, 16, [0; 3]);
+        }
+        draw_text(img, (x, y), text, 16, [255; 3]);
+    }
+
+    #[test]
+    fn numbers_partly_under_the_next_card() {
+        let mut img = RgbImage::from_pixel(620, 620, image::Rgb([45, 85, 115]));
+        let mut cards: Vec<Rect> = (0..10)
+            .map(|i| ((i % 5) as f32, (i / 5) as f32))
+            .map(|(x, y)| Rect::upright(20.0 + x * 110.0, 30.0 + y * 170.0, 100.0, 140.0))
+            .collect();
+        // (the cheers are larger)
+        cards.extend((0..2).map(|i| Rect::upright(20.0 + i as f32 * 170.0, 390.0, 130.0, 182.0)));
+        let numbers = [12, 4, 10, 2, 3, 4, 13, 2, 3, 2, 14, 6];
+        for (i, (card, n)) in cards.iter().zip(numbers).enumerate() {
+            draw_outlined(&mut img, card, i as u32, &format!("x{n}"));
+        }
+        assert_eq!(amounts(&img, &cards, &ids(&cards)), numbers.map(Some));
+
+        // a single digit next to a card is not the first of two
+        let mut img = RgbImage::from_pixel(620, 620, image::Rgb([45, 85, 115]));
+        let numbers = [1, 4, 1, 2, 1, 4, 1, 2, 3, 2, 14, 6];
+        for (i, (card, n)) in cards.iter().zip(numbers).enumerate() {
+            draw_outlined(&mut img, card, i as u32, &format!("x{n}"));
+        }
+        assert_eq!(amounts(&img, &cards, &ids(&cards)), numbers.map(Some));
+    }
+
+    #[test]
+    fn the_nearest_corner_of_cards_of_two_sizes() {
+        let cards: Vec<Rect> = (0..5)
+            .map(|i| Rect::upright(i as f32 * 110.0, 20.0, 100.0, 140.0))
+            .collect();
+        let read: Vec<Option<(u32, Rect)>> = (cards.iter())
+            .map(|c| Some((2, Rect::upright(c.x + 90.0, c.y - 10.0, 10.0, 16.0))))
+            .collect();
+        let style = Style {
+            corner: Corner::BottomRight,
+            x: -5.0,
+            y: -142.0,
+            h: 16.0,
+            dark: false,
+        };
+        let nearest = style.from_nearest_corner(&cards, &read);
+        assert_eq!(nearest.corner, Corner::TopRight);
+        assert!((nearest.x + 5.0).abs() < 0.1 && (nearest.y + 2.0).abs() < 0.1);
+        // it is at the same place of a larger card
+        let place = nearest.place(&Rect::upright(0.0, 300.0, 130.0, 182.0));
+        assert!((place.at(0.0, 0.0).1 - 298.0).abs() < 0.1);
+    }
+
     #[test]
     fn numbers_on_the_cards_of_a_photo_are_not_labels() {
         let reader = Reader::new();
