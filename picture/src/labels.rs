@@ -454,7 +454,7 @@ impl Style {
     }
 
     /// The same style, from the corner of the cards the labels read are the closest to.
-    fn from_nearest_corner(&self, cards: &[Rect], read: &[Option<(u32, Rect)>]) -> Style {
+    fn at_nearest_corner(&self, cards: &[Rect], read: &[Option<(u32, Rect)>]) -> Style {
         let far = |style: &Style| style.x.abs() + style.y.abs();
         CORNERS
             .map(|corner| self.centered_from(corner, cards, read))
@@ -839,7 +839,7 @@ fn styled(
         numbers.extend(found);
     }
     // the cards of another size have their label at the same place only from the corner it is next to
-    let nearest = style.from_nearest_corner(cards, &read);
+    let nearest = style.at_nearest_corner(cards, &read);
     if nearest.corner != style.corner {
         for (i, read) in read.iter_mut().enumerate().filter(|(_, r)| r.is_none()) {
             let found = closer(&nearest, cards, i);
@@ -2296,7 +2296,7 @@ mod tests {
             h: 16.0,
             dark: false,
         };
-        let nearest = style.from_nearest_corner(&cards, &read);
+        let nearest = style.at_nearest_corner(&cards, &read);
         assert_eq!(nearest.corner, Corner::TopRight);
         assert!((nearest.x + 5.0).abs() < 0.1 && (nearest.y + 2.0).abs() < 0.1);
         // it is at the same place of a larger card
