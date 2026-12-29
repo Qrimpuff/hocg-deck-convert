@@ -895,6 +895,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
     #[derive(Serialize)]
     struct EventData {
         format: &'static str,
+        import_mode: ImportMode,
         cards: usize,
         unsure: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -991,6 +992,7 @@ pub fn Import(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabase>) ->
                     EventType::Import("Picture".into()),
                     EventData {
                         format: "Picture",
+                        import_mode: pic_mode,
                         cards: imported.as_ref().map_or(0, |i| i.cards.len()),
                         unsure: imported
                             .as_ref()
