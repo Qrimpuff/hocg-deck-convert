@@ -769,10 +769,16 @@ fn styled(
             if !ones && read[i].is_some_and(|(_, digits)| !in_badge(&digits)) {
                 labels[i] = None;
             }
-            if labels[i].is_some() || !blank(img, &style.place(&aligned[i]), badge) {
+            // (no label at its place: not in a badge, or nothing written in it)
+            let place = style.place(&aligned[i]);
+            let is_blank = nothing_written(img, &place, badge);
+            let is_seen = place.x < img.width() as f32 && place.y < img.height() as f32;
+            if labels[i].is_some() || !is_seen || !is_blank && has_wide_badge(img, &place, badge) {
                 continue;
             }
-            labels[i] = fanned(reader, img, cards, i, &style, badge).or((!ones).then_some(1));
+            // (a number in a narrow badge that can't be read is not a single copy)
+            let is_single = !ones && (is_blank || !has_badge(img, &place, badge));
+            labels[i] = fanned(reader, img, cards, i, &style, badge).or(is_single.then_some(1));
         }
         let mut labels: Vec<Label> = labels.into_iter().map(Label::Of).collect();
         // (from the left, so the first card of a fan has the others)
@@ -931,21 +937,32 @@ fn off(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
     differences.sum::<f32>() / (a.len() * 3).max(1) as f32
 }
 
+/// How far from its digits the color of a badge is looked at, from the first distance to the second.
+fn badge_margins(digits: &Rect) -> (f32, f32) {
+    ((digits.h * 0.1).max(1.5), (digits.h * 0.25).max(3.0))
+}
+
+/// The pixels of an area, with where their middle is.
+fn pixels(img: &RgbImage, area: Rect) -> impl Iterator<Item = ((f32, f32), [u8; 3])> + '_ {
+    let (x0, y0) = (area.x.max(0.0) as u32, area.y.max(0.0) as u32);
+    let x1 = ((area.x + area.w).max(0.0) as u32).min(img.width());
+    let y1 = ((area.y + area.h).max(0.0) as u32).min(img.height());
+    (y0..y1)
+        .flat_map(move |y| (x0..x1).map(move |x| (x, y)))
+        .map(|(x, y)| ((x as f32 + 0.5, y as f32 + 0.5), img.get_pixel(x, y).0))
+}
+
 /// The pixels right around the digits of a label.
 fn around(img: &RgbImage, digits: &Rect) -> Vec<[u8; 3]> {
     let margin = |m: f32| {
         let (w, h) = (digits.w + m * 2.0, digits.h + m * 2.0);
         Rect::upright(digits.x - m, digits.y - m, w, h)
     };
-    let near = margin((digits.h * 0.1).max(1.5));
-    let far = margin((digits.h * 0.25).max(3.0));
-    let (x0, y0) = (far.x.max(0.0) as u32, far.y.max(0.0) as u32);
-    let x1 = ((far.x + far.w).max(0.0) as u32).min(img.width());
-    let y1 = ((far.y + far.h).max(0.0) as u32).min(img.height());
-    (y0..y1)
-        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-        .filter(|&(x, y)| !near.contains(x as f32 + 0.5, y as f32 + 0.5))
-        .map(|(x, y)| img.get_pixel(x, y).0)
+    let (near, far) = badge_margins(digits);
+    let near = margin(near);
+    pixels(img, margin(far))
+        .filter(|((x, y), _)| !near.contains(*x, *y))
+        .map(|(_, color)| color)
         .collect()
 }
 
@@ -967,20 +984,37 @@ fn badge(img: &RgbImage, labels: &[(u32, Rect)]) -> Option<[u8; 3]> {
     (same.count() * 10 >= labels.len() * 8).then_some(color)
 }
 
-/// Whether most of what is around the digits of a label has the color of a badge.
-fn has_badge(img: &RgbImage, digits: &Rect, badge: [u8; 3]) -> bool {
-    let pixels = around(img, digits);
+/// How much of these pixels have the color of a badge.
+fn share_of(badge: [u8; 3], pixels: &[[u8; 3]]) -> f32 {
     let same = |p: &&[u8; 3]| p.iter().zip(badge).all(|(a, b)| a.abs_diff(b) <= 40);
-    pixels.iter().filter(same).count() * 10 >= pixels.len() * 6
+    pixels.iter().filter(same).count() as f32 / pixels.len().max(1) as f32
 }
 
-/// Whether there is no label at its place: not in a badge, or nothing written in it (it can have
-/// the color of the background).
-fn blank(img: &RgbImage, digits: &Rect, badge: [u8; 3]) -> bool {
+/// Whether most of what is around the digits of a label has the color of a badge.
+fn has_wide_badge(img: &RgbImage, digits: &Rect, badge: [u8; 3]) -> bool {
+    share_of(badge, &around(img, digits)) >= 0.6
+}
+
+/// Whether the digits of a label are in a badge of this color, that can be barely higher than them:
+/// it is then on both sides of them.
+fn has_badge(img: &RgbImage, digits: &Rect, badge: [u8; 3]) -> bool {
+    let (near, far) = badge_margins(digits);
+    let is_side = |x: f32| {
+        let side = Rect::upright(x, digits.y + digits.h * 0.1, far - near, digits.h * 0.8);
+        let colors: Vec<[u8; 3]> = pixels(img, side).map(|(_, color)| color).collect();
+        share_of(badge, &colors) >= 0.8
+    };
+    has_wide_badge(img, digits, badge)
+        || is_side(digits.x - far) && is_side(digits.x + digits.w + near)
+}
+
+/// Whether nothing is written at the place of a label (its badge can have the color of the
+/// background).
+fn nothing_written(img: &RgbImage, digits: &Rect, badge: [u8; 3]) -> bool {
     let patch = Patch::new(img, *digits);
     let plain = |l: &&u8| l.abs_diff(luma(badge)) <= 40;
     let written = patch.lum.len() - patch.lum.iter().filter(plain).count();
-    !patch.lum.is_empty() && (!has_badge(img, digits, badge) || written * 10 < patch.lum.len())
+    !patch.lum.is_empty() && written * 10 < patch.lum.len()
 }
 
 /// The label of a card with its copies fanned under it, to its right: it is on the last copy,
@@ -1825,6 +1859,46 @@ mod tests {
         let mut expected = [7, 4, 1, 1, 2, 3, 1, 1, 4, 1].map(Some);
         expected[9] = None;
         assert_eq!(amounts(&img, &cards, &ids(&cards)), expected);
+    }
+
+    #[test]
+    fn numbers_in_badges_barely_higher_than_them() {
+        // black badges over the corner of cards that are white there, 1 or 2 pixels higher than
+        // their digits (or a bit more in the first row)
+        let mut img = RgbImage::from_pixel(700, 400, image::Rgb([255; 3]));
+        let cards = draw_cards(&mut img, 10, 5);
+        let texts = ["4", "3", "2", "4", "6", "4", "2", "4", "4", "3"];
+        for (i, (card, text)) in cards.iter().zip(texts).enumerate() {
+            let (x, y) = corner(card);
+            let (over, under) = if i < 5 { (3, 4) } else { (1, 2) };
+            for py in y - 60..y {
+                for px in x - 60..x {
+                    img.put_pixel(px, py, image::Rgb([255; 3]));
+                }
+            }
+            for py in y - 18 - under - over..y {
+                for px in x - 30..x + 3 {
+                    img.put_pixel(px, py, image::Rgb([0; 3]));
+                }
+            }
+            draw_text(&mut img, (x - 17, y - 18 - under), text, 18, [255; 3]);
+        }
+        let expected = texts.map(|text| text.parse().ok());
+        assert_eq!(amounts(&img, &cards, &ids(&cards)), expected);
+        let digits = |i: usize| {
+            let (x, y) = corner(&cards[i]);
+            Rect::upright(x as f32 - 17.0, y as f32 - 20.0, 12.0, 18.0)
+        };
+        assert!(has_badge(&img, &digits(5), [0; 3]));
+        assert!(!has_wide_badge(&img, &digits(5), [0; 3]));
+        // (it is on a single side)
+        let (x, y) = corner(&cards[5]);
+        for py in y - 21..y {
+            for px in x - 30..x - 18 {
+                img.put_pixel(px, py, image::Rgb([255; 3]));
+            }
+        }
+        assert!(!has_badge(&img, &digits(5), [0; 3]));
     }
 
     #[test]

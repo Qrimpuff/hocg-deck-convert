@@ -191,6 +191,21 @@ fn under_rows(tops: &[f32], h: f32) -> Vec<f32> {
         .collect()
 }
 
+/// The places of a row over the first one of a deck list (with these tops, of cards of this height),
+/// as far as its other sections are from each other: e.g. the oshi, over the main deck.
+fn over_rows(tops: &[f32], h: f32) -> Vec<f32> {
+    let mut tops = tops.to_vec();
+    tops.sort_by(f32::total_cmp);
+    let mut steps: Vec<f32> = (tops.windows(2).map(|w| w[1] - w[0]))
+        .filter(|&s| s >= h)
+        .collect();
+    steps.sort_by(f32::total_cmp);
+    steps.dedup_by(|a, b| *a - *b <= h * 0.03);
+    // (the rows of a section are the closest, and the grid is extended with their step)
+    let over = steps.iter().skip(1).map(|s| tops[0] - s);
+    over.filter(|&y| y >= -h * 0.05).collect()
+}
+
 /// The left sides of the columns of cards of the same size (`w` x `h`), when most of them line up
 /// in a regular grid, with at least `min` in their column and in their row. A few cards can be out
 /// of it: e.g. a section of a deck list laid out differently, under the others.
@@ -290,6 +305,7 @@ pub fn grid_hypotheses(
             first - size * 0.08..=last + size * 0.08
         };
         let (x_range, y_range) = (range(|f| f.rect.x, w), range(|f| f.rect.y, h));
+        let over = if columns { over_rows(&ys, h) } else { vec![] };
         // extend the grid with its step, over the whole picture
         for (values, size, limit) in [(&mut xs, w, width), (&mut ys, h, height)] {
             let Some(step) = pitch(values, size) else {
@@ -317,7 +333,7 @@ pub fn grid_hypotheses(
         // (the last row of a section can have a single card)
         let under = if columns { under_rows(&ys, h) } else { vec![] };
         let rows = (ys.iter().map(|&y| (y, columns && y_range.contains(&y))))
-            .chain(under.into_iter().map(|y| (y, false)));
+            .chain(under.into_iter().chain(over).map(|y| (y, false)));
         for (y, between) in rows {
             for &x in &xs {
                 out.push((Rect::upright(x, y, w, h), between && x_range.contains(&x)));
@@ -506,6 +522,25 @@ mod tests {
         // (the step of the rows can't be told)
         assert!(under_rows(&[0.0, 160.0, 500.0], 140.0).is_empty());
         assert!(under_rows(&[0.0], 140.0).is_empty());
+    }
+
+    #[test]
+    fn a_card_over_the_first_section() {
+        // the main deck (2 rows of 4 cards), and the cheers a bit farther: the oshi is as far
+        let cards: Vec<Found> = (0..8)
+            .map(|i| ((i % 4) as f32 * 120.0, 300.0 + (i / 4) as f32 * 150.0))
+            .chain([(0.0, 640.0)])
+            .map(|(x, y)| found(Rect::upright(x, y, 100.0, 140.0)))
+            .collect();
+        let oshi = Rect::upright(0.0, 110.0, 100.0, 140.0);
+        let grid = places(&cards, true).0;
+        let place = grid.iter().find(|(r, _)| r.iou(&oshi) > 0.95);
+        // (it is only likely)
+        assert!(place.is_some_and(|(_, between)| !between));
+        // (the sections are as far as the rows, or there is no room)
+        assert!(over_rows(&[300.0, 450.0, 600.0], 140.0).is_empty());
+        assert!(over_rows(&[100.0, 250.0, 440.0], 140.0).is_empty());
+        assert!(over_rows(&[300.0], 140.0).is_empty());
     }
 
     #[test]
