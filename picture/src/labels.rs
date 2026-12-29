@@ -365,6 +365,8 @@ struct Number {
     digits: usize,
     /// how close it is to the digits of a font, less if it is only the end of a number
     sure: f32,
+    /// it is written after an "x"
+    after_x: bool,
     /// the box of its digits
     area: Rect,
 }
@@ -377,6 +379,13 @@ enum Corner {
     TopLeft,
     BottomLeft,
 }
+
+const CORNERS: [Corner; 4] = [
+    Corner::TopRight,
+    Corner::BottomRight,
+    Corner::TopLeft,
+    Corner::BottomLeft,
+];
 
 impl Corner {
     fn of(self, card: &Rect) -> (f32, f32) {
@@ -441,13 +450,29 @@ impl Style {
 
     /// The style, at the middle of where the labels are read.
     fn centered(&self, cards: &[Rect], read: &[Option<(u32, Rect)>]) -> Style {
+        self.centered_from(self.corner, cards, read)
+    }
+
+    /// The same style, from the corner of the cards the labels read are the closest to.
+    fn at_nearest_corner(&self, cards: &[Rect], read: &[Option<(u32, Rect)>]) -> Style {
+        let far = |style: &Style| style.x.abs() + style.y.abs();
+        CORNERS
+            .map(|corner| self.centered_from(corner, cards, read))
+            .into_iter()
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// The style from a corner of the cards, at the middle of where the labels are read.
+    fn centered_from(&self, corner: Corner, cards: &[Rect], read: &[Option<(u32, Rect)>]) -> Style {
         let offsets: Vec<(f32, f32)> = (cards.iter().zip(read))
             .filter_map(|(card, read)| {
-                let ((x, y), (cx, cy)) = (self.corner.of(card), read.as_ref()?.1.at(0.0, 0.0));
+                let ((x, y), (cx, cy)) = (corner.of(card), read.as_ref()?.1.at(0.0, 0.0));
                 Some((cx - x, cy - y))
             })
             .collect();
         Style {
+            corner,
             x: middle(offsets.iter().map(|o| o.0)).unwrap_or(self.x),
             y: middle(offsets.iter().map(|o| o.1)).unwrap_or(self.y),
             ..self.clone()
@@ -568,10 +593,96 @@ fn numbers_in(
             glyphs.extend(cut);
         }
         for word in words(glyphs) {
+            let read = out.len();
             numbers_of(reader, &word, card, &mut out);
+            if dark || walls.is_empty() {
+                continue;
+            }
+            // (what is seen of the second digit can be the last character of the word)
+            let mut firsts = out[read..].to_vec();
+            if word.len() > 2 {
+                numbers_of(reader, &word[..word.len() - 1], card, &mut firsts);
+            }
+            let whole = (firsts.iter()).filter_map(|n| half_hidden(reader, &patch, &walls, n));
+            out.extend(whole);
         }
     }
     out
+}
+
+/// How much of a digit is seen at least, to read it when a card is over the rest,
+const SEEN: f32 = 0.45;
+/// and how far from the one of a font it is at most.
+const HALF_HIDDEN: f32 = 0.19;
+
+/// The number of two digits that starts with the digit of a `number`, when the second one is partly
+/// under one of the `walls` (the next card of the row).
+fn half_hidden(reader: &Reader, patch: &Patch, walls: &[Rect], number: &Number) -> Option<Number> {
+    let first = number.area;
+    if number.digits != 1 || !number.after_x {
+        return None;
+    }
+    // (the cards are found within a pixel or two)
+    let covered = |x: usize, y: usize| {
+        let (x, y) = ((patch.x + x) as f32 + 0.5, (patch.y + y) as f32 + 0.5);
+        (walls.iter()).any(|w| x > w.x - 2.0 && x < w.x + w.w && y > w.y - 2.0 && y < w.y + w.h)
+    };
+    let (top, h) = (first.y as usize - patch.y, first.h as usize);
+    let right = (first.x + first.w) as usize - patch.x;
+    let light = |x: usize, y: usize| {
+        let light = f32::from(patch.lum[y * patch.w + x]);
+        ((light - 40.0) / 190.0).clamp(0.0, 1.0)
+    };
+    let widest = h * 3 / 4;
+    // where it can start (the border of the card can be seen before it)
+    let ink = |x: usize| {
+        (top..top + h)
+            .filter(|&y| !covered(x, y) && light(x, y) > 0.5)
+            .count()
+    };
+    let starts = (right + 1..right + h / 2 + 1)
+        .filter(|&x| x + widest <= patch.w && top + h <= patch.h && ink(x) > ink(x - 1));
+    let mut best: Option<(f32, u32, usize)> = None;
+    for left in starts {
+        let pixels: Vec<(usize, usize, f32)> = (0..h)
+            .flat_map(|y| (0..widest).map(move |x| (x, y)))
+            .filter(|&(x, y)| !covered(left + x, top + y))
+            .map(|(x, y)| (x, y, light(left + x, top + y)))
+            .collect();
+        let seen = pixels.len() as f32 / (h * widest) as f32;
+        // (its top is seen: it is not only the border of the next card)
+        let has_top = pixels.iter().any(|&(_, y, light)| y < 2 && light > 0.5);
+        if !has_top || !(SEEN..1.0).contains(&seen) {
+            continue;
+        }
+        for t in &reader.templates {
+            let Some(digit) = t.ch.to_digit(10) else {
+                continue;
+            };
+            let off = |&(x, y, light): &(usize, usize, f32)| {
+                let cx = ((x as f32 + 0.5) / (t.aspect * h as f32) * TW as f32) as usize;
+                let cy = ((y as f32 + 0.5) / h as f32 * TH as f32) as usize;
+                let cell = if cx < TW { t.cells[cy * TW + cx] } else { 0 };
+                (light - f32::from(cell) / 255.0).abs()
+            };
+            let dist = pixels.iter().map(off).sum::<f32>() / pixels.len() as f32;
+            if best.is_none_or(|(d, ..)| dist < d) {
+                best = Some((dist, digit, left));
+            }
+        }
+    }
+    let (dist, digit, left) = best?;
+    let n = number.n * 10 + digit;
+    (dist < HALF_HIDDEN && n <= 50).then(|| Number {
+        n,
+        digits: 2,
+        sure: number.sure.min((0.45 - dist) * 1.5),
+        area: Rect {
+            w: (patch.x + left + widest) as f32 - first.x,
+            ..first
+        },
+        ..number.clone()
+    })
 }
 
 /// The numbers at the end of a word.
@@ -601,7 +712,8 @@ fn numbers_of(reader: &Reader, word: &[Glyph], card: usize, out: &mut Vec<Number
             continue;
         };
         let mut sure = 0.45 - dist;
-        if before.last().is_some_and(|(c, _)| c.ch == 'x') {
+        let after_x = before.last().is_some_and(|(c, _)| c.ch == 'x');
+        if after_x {
             sure *= 1.5;
         } else if digits < run {
             sure *= 0.5;
@@ -612,6 +724,7 @@ fn numbers_of(reader: &Reader, word: &[Glyph], card: usize, out: &mut Vec<Number
             n,
             digits,
             sure,
+            after_x,
             area: Rect::upright(left.x, left.y, last.x + last.w - left.x, last.h),
         });
     }
@@ -623,12 +736,7 @@ fn style(cards: &[Rect], ids: &[usize], numbers: &[Number], dark: bool) -> Optio
     let mut best: Option<(f32, Style)> = None;
     for seed in numbers.iter().filter(|n| n.digits == 1 && n.sure > 0.15) {
         let (cx, cy) = seed.area.at(0.0, 0.0);
-        for corner in [
-            Corner::TopRight,
-            Corner::BottomRight,
-            Corner::TopLeft,
-            Corner::BottomLeft,
-        ] {
+        for corner in CORNERS {
             let (x, y) = corner.of(&cards[seed.card]);
             let style = Style {
                 corner,
@@ -717,7 +825,7 @@ fn styled(
         numbers.retain(|n| n.n > 0);
         numbers
     };
-    let numbers: Vec<Number> = (0..cards.len())
+    let mut numbers: Vec<Number> = (0..cards.len())
         .flat_map(|i| closer(&style, cards, i))
         .collect();
     let (_, style) = self::style(cards, ids, &numbers, style.dark)?;
@@ -726,7 +834,18 @@ fn styled(
     // the labels of a grid are aligned: a card found a bit off has its label in line with them
     let aligned = &style.align(cards, &read)[..];
     for (i, read) in read.iter_mut().enumerate().filter(|(_, r)| r.is_none()) {
-        *read = style.read_all(aligned, &closer(&style, aligned, i))[i];
+        let found = closer(&style, aligned, i);
+        *read = style.read_all(aligned, &found)[i];
+        numbers.extend(found);
+    }
+    // the cards of another size have their label at the same place only from the corner it is next to
+    let nearest = style.at_nearest_corner(cards, &read);
+    if nearest.corner != style.corner {
+        for (i, read) in read.iter_mut().enumerate().filter(|(_, r)| r.is_none()) {
+            let found = closer(&nearest, cards, i);
+            *read = nearest.read_all(cards, &found)[i];
+            numbers.extend(found);
+        }
     }
     let written: Vec<(u32, Rect)> = read.iter().flatten().copied().collect();
     let badge = badge(img, &written);
@@ -765,8 +884,13 @@ fn styled(
             })
             .collect();
         for i in 0..cards.len() {
-            // (a number without a badge is something else when some cards have no label)
-            if !ones && read[i].is_some_and(|(_, digits)| !in_badge(&digits)) {
+            // (a number without a badge is something else when some cards have no label, but nothing
+            // else looks like a number after an "x")
+            let after_x = |(n, digits): (u32, Rect)| {
+                let is_it = |k: &Number| (k.card, k.n) == (i, n) && k.area.overlap(&digits) > 0.5;
+                numbers.iter().any(|k| k.after_x && is_it(k))
+            };
+            if !ones && read[i].is_some_and(|r| !in_badge(&r.1) && !after_x(r)) {
                 labels[i] = None;
             }
             // (no label at its place: not in a badge, or nothing written in it)
@@ -2109,6 +2233,75 @@ mod tests {
         }
         let expected = [11, 3, 4, 2, 3].map(Some);
         assert_eq!(amounts(&img, &cards, &ids(&cards)), expected);
+    }
+
+    /// A card with a white border, and a text with a thin outline across its top right corner.
+    fn draw_outlined(img: &mut RgbImage, card: &Rect, seed: u32, text: &str) {
+        for y in 0..card.h as u32 {
+            for x in 0..card.w as u32 {
+                let at = (card.x as u32 + x, card.y as u32 + y);
+                img.put_pixel(at.0, at.1, image::Rgb([240; 3]));
+            }
+        }
+        let inside = Rect::upright(card.x + 5.0, card.y + 5.0, card.w - 10.0, card.h - 10.0);
+        // (some have a white art)
+        if !seed.is_multiple_of(3) {
+            draw_card(img, &inside, seed);
+        }
+        let (x, y) = ((card.x + card.w) as u32 - 22, card.y as u32 - 7);
+        // (what is around the outline of one of them has another color)
+        let outline = if seed == 3 { 1 } else { 4 };
+        for (dx, dy) in (0..=outline * 2).flat_map(|dx| (0..=outline * 2).map(move |dy| (dx, dy))) {
+            draw_text(img, (x + dx - outline, y + dy - outline), text, 16, [0; 3]);
+        }
+        draw_text(img, (x, y), text, 16, [255; 3]);
+    }
+
+    #[test]
+    fn numbers_partly_under_the_next_card() {
+        let mut img = RgbImage::from_pixel(620, 620, image::Rgb([45, 85, 115]));
+        let mut cards: Vec<Rect> = (0..10)
+            .map(|i| ((i % 5) as f32, (i / 5) as f32))
+            .map(|(x, y)| Rect::upright(20.0 + x * 110.0, 30.0 + y * 170.0, 100.0, 140.0))
+            .collect();
+        // (the cheers are larger)
+        cards.extend((0..2).map(|i| Rect::upright(20.0 + i as f32 * 170.0, 390.0, 130.0, 182.0)));
+        let numbers = [12, 4, 10, 2, 3, 4, 13, 2, 3, 2, 14, 6];
+        for (i, (card, n)) in cards.iter().zip(numbers).enumerate() {
+            draw_outlined(&mut img, card, i as u32, &format!("x{n}"));
+        }
+        assert_eq!(amounts(&img, &cards, &ids(&cards)), numbers.map(Some));
+
+        // a single digit next to a card is not the first of two
+        let mut img = RgbImage::from_pixel(620, 620, image::Rgb([45, 85, 115]));
+        let numbers = [1, 4, 1, 2, 1, 4, 1, 2, 3, 2, 14, 6];
+        for (i, (card, n)) in cards.iter().zip(numbers).enumerate() {
+            draw_outlined(&mut img, card, i as u32, &format!("x{n}"));
+        }
+        assert_eq!(amounts(&img, &cards, &ids(&cards)), numbers.map(Some));
+    }
+
+    #[test]
+    fn the_nearest_corner_of_cards_of_two_sizes() {
+        let cards: Vec<Rect> = (0..5)
+            .map(|i| Rect::upright(i as f32 * 110.0, 20.0, 100.0, 140.0))
+            .collect();
+        let read: Vec<Option<(u32, Rect)>> = (cards.iter())
+            .map(|c| Some((2, Rect::upright(c.x + 90.0, c.y - 10.0, 10.0, 16.0))))
+            .collect();
+        let style = Style {
+            corner: Corner::BottomRight,
+            x: -5.0,
+            y: -142.0,
+            h: 16.0,
+            dark: false,
+        };
+        let nearest = style.at_nearest_corner(&cards, &read);
+        assert_eq!(nearest.corner, Corner::TopRight);
+        assert!((nearest.x + 5.0).abs() < 0.1 && (nearest.y + 2.0).abs() < 0.1);
+        // it is at the same place of a larger card
+        let place = nearest.place(&Rect::upright(0.0, 300.0, 130.0, 182.0));
+        assert!((place.at(0.0, 0.0).1 - 298.0).abs() < 0.1);
     }
 
     #[test]

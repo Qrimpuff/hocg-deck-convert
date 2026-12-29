@@ -78,7 +78,7 @@ const SECTION_ART_SCAN: (f32, f32) = (0.06, 3000.0);
 const SMALLER: f32 = 0.75;
 /// A picture at least this flat is likely a screenshot: most photos are much less, but not all
 /// (e.g. with a dark or overexposed table), so the cards found have to tell too.
-const SCREENSHOT_FLATNESS: f32 = 0.2;
+pub(crate) const SCREENSHOT_FLATNESS: f32 = 0.2;
 /// A picture that flat is a photo anyway when less than this much of what is nearly flat is
 /// perfectly flat.
 const SCREENSHOT_EVENNESS: f32 = 0.6;

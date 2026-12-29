@@ -3,6 +3,7 @@
 
 use crate::matcher::Found;
 use crate::rect::{CARD_RATIO, Rect};
+use crate::search::SCREENSHOT_FLATNESS;
 use image::RgbImage;
 use std::ops::Range;
 
@@ -24,6 +25,10 @@ pub struct Edges {
     flatness: f32,
     evenness: f32,
 }
+
+/// A side of a card on the border of a screenshot can't be seen: it counts as this much on an edge,
+/// less than a side that is seen.
+const ON_BORDER: f32 = 0.9;
 
 const NEAR_VERTICAL: u8 = 1;
 const NEAR_HORIZONTAL: u8 = 2;
@@ -266,7 +271,14 @@ impl Edges {
                     >= EDGE_THRESHOLD
             })
             .count();
-        on as f32 / (to - from) as f32
+        let support = on as f32 / (to - from) as f32;
+        let lim_at = lim_at as i64;
+        let on_border = (0..=1).contains(&at) || (lim_at - 2..=lim_at).contains(&at);
+        if on_border && self.flatness >= SCREENSHOT_FLATNESS {
+            support.max(ON_BORDER)
+        } else {
+            support
+        }
     }
 
     /// Fraction of a side of a turned rectangle that is on an edge: the side is at `at` from its
@@ -616,6 +628,26 @@ mod tests {
         let out = edges.lines(true, -30..-10, 5..95);
         assert_eq!(out, vec![0.0; 20]);
         assert!(edges.lines(true, 20..20, 5..95).is_empty());
+    }
+
+    #[test]
+    fn a_card_on_the_border_of_a_screenshot() {
+        // its left side is on the border, and there is a line in its art over most of its height
+        let img = RgbImage::from_fn(400, 300, |x, y| {
+            let in_card = x < 100 && (80..220).contains(&y);
+            let line = x == 5 && y < 170;
+            image::Rgb([if !in_card || line { 40 } else { 200 }; 3])
+        });
+        let edges = Edges::new(&img);
+        assert!(edges.flatness() > 0.5);
+        let card = Rect::upright(0.0, 80.0, 100.0, 140.0);
+        let all = hypotheses(&img, &edges, &[0.0], &[]);
+        let best = all.iter().map(|(_, r)| r.iou(&card)).fold(0.0, f32::max);
+        assert!(best > 0.97, "{best}");
+        // a side that is seen counts more
+        assert!(edges.side_support(true, 100.0, 90.0, 210.0) > 0.95);
+        assert_eq!(edges.side_support(true, 0.0, 90.0, 210.0), ON_BORDER);
+        assert_eq!(edges.side_support(true, 50.0, 90.0, 210.0), 0.0);
     }
 
     #[test]
