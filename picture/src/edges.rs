@@ -3,6 +3,7 @@
 
 use crate::matcher::Found;
 use crate::rect::{CARD_RATIO, Rect};
+use crate::search::SCREENSHOT_FLATNESS;
 use image::RgbImage;
 use std::ops::Range;
 
@@ -24,6 +25,10 @@ pub struct Edges {
     flatness: f32,
     evenness: f32,
 }
+
+/// A side of a card on the border of a screenshot can't be seen: it counts as this much on an edge,
+/// less than a side that is seen.
+const ON_BORDER: f32 = 0.9;
 
 const NEAR_VERTICAL: u8 = 1;
 const NEAR_HORIZONTAL: u8 = 2;
@@ -266,7 +271,13 @@ impl Edges {
                     >= EDGE_THRESHOLD
             })
             .count();
-        on as f32 / (to - from) as f32
+        let support = on as f32 / (to - from) as f32;
+        let on_border = at <= 1 || at >= lim_at as i64 - 2;
+        if on_border && self.flatness >= SCREENSHOT_FLATNESS {
+            support.max(ON_BORDER)
+        } else {
+            support
+        }
     }
 
     /// Fraction of a side of a turned rectangle that is on an edge: the side is at `at` from its

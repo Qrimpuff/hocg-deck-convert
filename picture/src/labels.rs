@@ -380,6 +380,13 @@ enum Corner {
     BottomLeft,
 }
 
+const CORNERS: [Corner; 4] = [
+    Corner::TopRight,
+    Corner::BottomRight,
+    Corner::TopLeft,
+    Corner::BottomLeft,
+];
+
 impl Corner {
     fn of(self, card: &Rect) -> (f32, f32) {
         match self {
@@ -443,13 +450,29 @@ impl Style {
 
     /// The style, at the middle of where the labels are read.
     fn centered(&self, cards: &[Rect], read: &[Option<(u32, Rect)>]) -> Style {
+        self.centered_from(self.corner, cards, read)
+    }
+
+    /// The same style, from the corner of the cards the labels read are the closest to.
+    fn from_nearest_corner(&self, cards: &[Rect], read: &[Option<(u32, Rect)>]) -> Style {
+        let far = |style: &Style| style.x.abs() + style.y.abs();
+        CORNERS
+            .map(|corner| self.centered_from(corner, cards, read))
+            .into_iter()
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// The style from a corner of the cards, at the middle of where the labels are read.
+    fn centered_from(&self, corner: Corner, cards: &[Rect], read: &[Option<(u32, Rect)>]) -> Style {
         let offsets: Vec<(f32, f32)> = (cards.iter().zip(read))
             .filter_map(|(card, read)| {
-                let ((x, y), (cx, cy)) = (self.corner.of(card), read.as_ref()?.1.at(0.0, 0.0));
+                let ((x, y), (cx, cy)) = (corner.of(card), read.as_ref()?.1.at(0.0, 0.0));
                 Some((cx - x, cy - y))
             })
             .collect();
         Style {
+            corner,
             x: middle(offsets.iter().map(|o| o.0)).unwrap_or(self.x),
             y: middle(offsets.iter().map(|o| o.1)).unwrap_or(self.y),
             ..self.clone()
@@ -713,12 +736,7 @@ fn style(cards: &[Rect], ids: &[usize], numbers: &[Number], dark: bool) -> Optio
     let mut best: Option<(f32, Style)> = None;
     for seed in numbers.iter().filter(|n| n.digits == 1 && n.sure > 0.15) {
         let (cx, cy) = seed.area.at(0.0, 0.0);
-        for corner in [
-            Corner::TopRight,
-            Corner::BottomRight,
-            Corner::TopLeft,
-            Corner::BottomLeft,
-        ] {
+        for corner in CORNERS {
             let (x, y) = corner.of(&cards[seed.card]);
             let style = Style {
                 corner,
@@ -819,6 +837,15 @@ fn styled(
         let found = closer(&style, aligned, i);
         *read = style.read_all(aligned, &found)[i];
         numbers.extend(found);
+    }
+    // the cards of another size have their label at the same place only from the corner it is next to
+    let nearest = style.from_nearest_corner(cards, &read);
+    if nearest.corner != style.corner {
+        for (i, read) in read.iter_mut().enumerate().filter(|(_, r)| r.is_none()) {
+            let found = closer(&nearest, cards, i);
+            *read = nearest.read_all(cards, &found)[i];
+            numbers.extend(found);
+        }
     }
     let written: Vec<(u32, Rect)> = read.iter().flatten().copied().collect();
     let badge = badge(img, &written);
