@@ -365,6 +365,8 @@ struct Number {
     digits: usize,
     /// how close it is to the digits of a font, less if it is only the end of a number
     sure: f32,
+    /// it is written after an "x"
+    after_x: bool,
     /// the box of its digits
     area: Rect,
 }
@@ -568,10 +570,96 @@ fn numbers_in(
             glyphs.extend(cut);
         }
         for word in words(glyphs) {
+            let read = out.len();
             numbers_of(reader, &word, card, &mut out);
+            if dark || walls.is_empty() {
+                continue;
+            }
+            // (what is seen of the second digit can be the last character of the word)
+            let mut firsts = out[read..].to_vec();
+            if word.len() > 2 {
+                numbers_of(reader, &word[..word.len() - 1], card, &mut firsts);
+            }
+            let whole = (firsts.iter()).filter_map(|n| half_hidden(reader, &patch, &walls, n));
+            out.extend(whole);
         }
     }
     out
+}
+
+/// How much of a digit is seen at least, to read it when a card is over the rest,
+const SEEN: f32 = 0.45;
+/// and how far from the one of a font it is at most.
+const HALF_HIDDEN: f32 = 0.19;
+
+/// The number of two digits that starts with the digit of a `number`, when the second one is partly
+/// under one of the `walls` (the next card of the row).
+fn half_hidden(reader: &Reader, patch: &Patch, walls: &[Rect], number: &Number) -> Option<Number> {
+    let first = number.area;
+    if number.digits != 1 || !number.after_x {
+        return None;
+    }
+    // (the cards are found within a pixel or two)
+    let covered = |x: usize, y: usize| {
+        let (x, y) = ((patch.x + x) as f32 + 0.5, (patch.y + y) as f32 + 0.5);
+        (walls.iter()).any(|w| x > w.x - 2.0 && x < w.x + w.w && y > w.y - 2.0 && y < w.y + w.h)
+    };
+    let (top, h) = (first.y as usize - patch.y, first.h as usize);
+    let right = (first.x + first.w) as usize - patch.x;
+    let light = |x: usize, y: usize| {
+        let light = f32::from(patch.lum[y * patch.w + x]);
+        ((light - 40.0) / 190.0).clamp(0.0, 1.0)
+    };
+    let widest = h * 3 / 4;
+    // where it can start (the border of the card can be seen before it)
+    let ink = |x: usize| {
+        (top..top + h)
+            .filter(|&y| !covered(x, y) && light(x, y) > 0.5)
+            .count()
+    };
+    let starts = (right + 1..right + h / 2 + 1)
+        .filter(|&x| x + widest <= patch.w && top + h <= patch.h && ink(x) > ink(x - 1));
+    let mut best: Option<(f32, u32, usize)> = None;
+    for left in starts {
+        let pixels: Vec<(usize, usize, f32)> = (0..h)
+            .flat_map(|y| (0..widest).map(move |x| (x, y)))
+            .filter(|&(x, y)| !covered(left + x, top + y))
+            .map(|(x, y)| (x, y, light(left + x, top + y)))
+            .collect();
+        let seen = pixels.len() as f32 / (h * widest) as f32;
+        // (its top is seen: it is not only the border of the next card)
+        let has_top = pixels.iter().any(|&(_, y, light)| y < 2 && light > 0.5);
+        if !has_top || !(SEEN..1.0).contains(&seen) {
+            continue;
+        }
+        for t in &reader.templates {
+            let Some(digit) = t.ch.to_digit(10) else {
+                continue;
+            };
+            let off = |&(x, y, light): &(usize, usize, f32)| {
+                let cx = ((x as f32 + 0.5) / (t.aspect * h as f32) * TW as f32) as usize;
+                let cy = ((y as f32 + 0.5) / h as f32 * TH as f32) as usize;
+                let cell = if cx < TW { t.cells[cy * TW + cx] } else { 0 };
+                (light - f32::from(cell) / 255.0).abs()
+            };
+            let dist = pixels.iter().map(off).sum::<f32>() / pixels.len() as f32;
+            if best.is_none_or(|(d, ..)| dist < d) {
+                best = Some((dist, digit, left));
+            }
+        }
+    }
+    let (dist, digit, left) = best?;
+    let n = number.n * 10 + digit;
+    (dist < HALF_HIDDEN && n <= 50).then(|| Number {
+        n,
+        digits: 2,
+        sure: number.sure.min((0.45 - dist) * 1.5),
+        area: Rect {
+            w: (patch.x + left + widest) as f32 - first.x,
+            ..first
+        },
+        ..number.clone()
+    })
 }
 
 /// The numbers at the end of a word.
@@ -601,7 +689,8 @@ fn numbers_of(reader: &Reader, word: &[Glyph], card: usize, out: &mut Vec<Number
             continue;
         };
         let mut sure = 0.45 - dist;
-        if before.last().is_some_and(|(c, _)| c.ch == 'x') {
+        let after_x = before.last().is_some_and(|(c, _)| c.ch == 'x');
+        if after_x {
             sure *= 1.5;
         } else if digits < run {
             sure *= 0.5;
@@ -612,6 +701,7 @@ fn numbers_of(reader: &Reader, word: &[Glyph], card: usize, out: &mut Vec<Number
             n,
             digits,
             sure,
+            after_x,
             area: Rect::upright(left.x, left.y, last.x + last.w - left.x, last.h),
         });
     }
@@ -717,7 +807,7 @@ fn styled(
         numbers.retain(|n| n.n > 0);
         numbers
     };
-    let numbers: Vec<Number> = (0..cards.len())
+    let mut numbers: Vec<Number> = (0..cards.len())
         .flat_map(|i| closer(&style, cards, i))
         .collect();
     let (_, style) = self::style(cards, ids, &numbers, style.dark)?;
@@ -726,7 +816,9 @@ fn styled(
     // the labels of a grid are aligned: a card found a bit off has its label in line with them
     let aligned = &style.align(cards, &read)[..];
     for (i, read) in read.iter_mut().enumerate().filter(|(_, r)| r.is_none()) {
-        *read = style.read_all(aligned, &closer(&style, aligned, i))[i];
+        let found = closer(&style, aligned, i);
+        *read = style.read_all(aligned, &found)[i];
+        numbers.extend(found);
     }
     let written: Vec<(u32, Rect)> = read.iter().flatten().copied().collect();
     let badge = badge(img, &written);
@@ -765,8 +857,13 @@ fn styled(
             })
             .collect();
         for i in 0..cards.len() {
-            // (a number without a badge is something else when some cards have no label)
-            if !ones && read[i].is_some_and(|(_, digits)| !in_badge(&digits)) {
+            // (a number without a badge is something else when some cards have no label, but nothing
+            // else looks like a number after an "x")
+            let after_x = |(n, digits): (u32, Rect)| {
+                let is_it = |k: &Number| (k.card, k.n) == (i, n) && k.area.overlap(&digits) > 0.5;
+                numbers.iter().any(|k| k.after_x && is_it(k))
+            };
+            if !ones && read[i].is_some_and(|r| !in_badge(&r.1) && !after_x(r)) {
                 labels[i] = None;
             }
             // (no label at its place: not in a badge, or nothing written in it)
