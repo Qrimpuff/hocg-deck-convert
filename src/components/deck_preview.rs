@@ -10,7 +10,7 @@ use crate::{
         tooltip::Tooltip,
     },
     settings::SETTINGS,
-    sources::{DeckLike, DeckOrPile, DeckType, ImageOptions},
+    sources::{DeckLike, DeckOrPile, DeckType, ImageOptions, PileOfCards},
     tracker::{EventType, TrackEvent, track_event},
 };
 
@@ -76,6 +76,34 @@ pub fn DeckPreview(
         common_deck.write().sort(&db.read());
         AUTO_SAVE_DECK.write().replace(common_deck.read().clone());
         *is_pile.write() ^= true;
+    };
+
+    let mut pending_clear = use_signal(|| false);
+    // any change to the deck cancels the confirmation
+    use_effect(move || {
+        let _ = common_deck.read();
+        pending_clear.set(false);
+    });
+    let clear_deck = move |_| {
+        if !*pending_clear.read() {
+            pending_clear.set(true);
+            return;
+        }
+
+        // not auto-saved, so the last deck can still be loaded back
+        let empty_deck = match &*common_deck.read() {
+            DeckOrPile::Deck(_) => DeckOrPile::default(),
+            DeckOrPile::Pile(_) => DeckOrPile::Pile(PileOfCards::default()),
+        };
+        common_deck.set(empty_deck);
+        deck_name.set(String::new());
+
+        track_event(
+            EventType::EditDeck,
+            EventData {
+                action: "Clear deck".into(),
+            },
+        );
     };
 
     let is_picture_import =
@@ -238,7 +266,6 @@ pub fn DeckPreview(
     };
 
     let db = db.read();
-    let db_clone = db.clone();
 
     let prices = CARDS_PRICES.read();
     let price_service = *PRICE_SERVICE.read();
@@ -307,15 +334,23 @@ pub fn DeckPreview(
                 }
                 div { class: "field",
                     div { class: "control",
-                        div { class: "is-flex is-align-items-center",
-                            a {
-                                href: "#",
-                                role: "button",
-                                onclick: move |evt| {
-                                    evt.prevent_default();
-                                    common_deck.write().remove_all_cards(&db_clone);
-                                },
-                                " Deck reset button"
+                        button {
+                            class: if *pending_clear.read() { "button is-small is-danger" } else { "button is-small" },
+                            r#type: "button",
+                            disabled: deck.is_empty() && deck.name().is_none(),
+                            onclick: clear_deck,
+                            onblur: move |_| pending_clear.set(false),
+                            span { class: if *pending_clear.read() { "icon" } else { "icon has-text-danger" },
+                                i { class: "fa-solid fa-trash" }
+                            }
+                            span {
+                                if *pending_clear.read() {
+                                    "Click again to clear"
+                                } else if *is_pile.read() {
+                                    "Clear pile"
+                                } else {
+                                    "Clear deck"
+                                }
                             }
                         }
                     }

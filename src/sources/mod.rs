@@ -845,8 +845,6 @@ pub trait DeckLike: Clone + Hash {
 
     fn remove_card(&mut self, card: CommonCard, card_type: CardType, db: &CardsDatabase);
 
-    fn remove_all_cards(&mut self, db: &CardsDatabase);
-
     fn price(
         &self,
         db: &CardsDatabase,
@@ -1035,12 +1033,6 @@ impl DeckLike for CommonDeck {
         }
         self.merge();
     }
-
-    fn remove_all_cards(&mut self, db: &CardsDatabase) {
-        self.oshi = None;
-        self.main_deck.clear();
-        self.cheer_deck.clear();
-    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1126,10 +1118,6 @@ impl DeckLike for PileOfCards {
             }
         });
         self.merge();
-    }
-
-    fn remove_all_cards(&mut self, db: &CardsDatabase) {
-        self.cards.clear();
     }
 }
 
@@ -1221,13 +1209,6 @@ impl DeckLike for DeckOrPile {
         match self {
             DeckOrPile::Deck(d) => d.remove_card(card, card_type, db),
             DeckOrPile::Pile(p) => p.remove_card(card, card_type, db),
-        }
-    }
-
-    fn remove_all_cards(&mut self, db: &CardsDatabase) {
-        match self {
-            DeckOrPile::Deck(d) => d.remove_all_cards(db),
-            DeckOrPile::Pile(p) => p.remove_all_cards(db),
         }
     }
 }
