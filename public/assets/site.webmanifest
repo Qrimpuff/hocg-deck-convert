@@ -1,6 +1,10 @@
 {
+    "id": "/hocg-deck-convert/",
     "name": "hololive OCG Deck Converter",
     "short_name": "hOCG Deck Converter",
+    "description": "Build, edit, price-check, print PDF proxies, and convert hololive OCG (hOCG) decks across Deck Log, holoDelta, holoBuri, OshiPocket, TTS, CSV, and pictures.",
+    "start_url": "/hocg-deck-convert/",
+    "scope": "/hocg-deck-convert/",
     "icons": [
         {
             "src": "/hocg-deck-convert/assets/android-chrome-192x192.png",
