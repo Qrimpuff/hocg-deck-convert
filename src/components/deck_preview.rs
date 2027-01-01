@@ -238,6 +238,7 @@ pub fn DeckPreview(
     };
 
     let db = db.read();
+    let db_clone = db.clone();
 
     let prices = CARDS_PRICES.read();
     let price_service = *PRICE_SERVICE.read();
@@ -300,6 +301,21 @@ pub fn DeckPreview(
                                     ),
                                     "pile of cards"
                                 }
+                            }
+                        }
+                    }
+                }
+                div { class: "field",
+                    div { class: "control",
+                        div { class: "is-flex is-align-items-center",
+                            a {
+                                href: "#",
+                                role: "button",
+                                onclick: move |evt| {
+                                    evt.prevent_default();
+                                    common_deck.write().remove_all_cards(&db_clone);
+                                },
+                                " Deck reset button"
                             }
                         }
                     }
