@@ -265,7 +265,7 @@ pub fn Export(
     }
     if matches!(*common_deck.read(), DeckOrPile::Pile(_)) {
         return rsx! {
-            p { "A pile of cards has no main deck to draw from. Turn it into a deck on the Edit page to see its stats." }
+            p { "A pile of cards has no main deck or cheer deck. Uncheck \"It's a pile of cards\" in Edit deck to see deck stats." }
         };
     }
     if common_deck.read().is_empty() {
@@ -292,7 +292,7 @@ pub fn Export(
                 }
             } else {
                 p {
-                    "Add at least {HAND_SIZE} cards to the main deck to see the odds and draw test hands. ({cards_text(stats.main_deck)} now)"
+                    "Add at least {HAND_SIZE} cards to your main deck to see starting odds and draw test hands. ({cards_text(stats.main_deck)} so far)"
                 }
             }
             LevelBars { stats: stats.clone() }
@@ -322,7 +322,7 @@ fn StartingHand(chance: f64, main_deck: u32, has_unknown: bool) -> Element {
             if main_deck != 50 || has_unknown {
                 p { class: "deck-stats-note mt-2",
                     if main_deck != 50 {
-                        "These odds are for the {cards_text(main_deck)} now in the main deck, not 50. "
+                        "These odds are based on the {cards_text(main_deck)} in your main deck, not 50. "
                     }
                     if has_unknown {
                         "Unknown cards are not counted as Debuts."
@@ -447,7 +447,7 @@ fn ColorBars(stats: DeckStats) -> Element {
             }
             if stats.multicolor > 0 {
                 p { class: "deck-stats-note mt-2",
-                    "Holomem with several colors count in each one. ({cards_text(stats.multicolor)})"
+                    "Multicolor holomem count in each of their colors. ({cards_text(stats.multicolor)})"
                 }
             }
         }
@@ -604,7 +604,7 @@ fn TestHands(
                             if step == Some(NextStep::MandatoryRedraw) {
                                 "Redraw (−1 card)"
                             } else {
-                                "Redraw (once)"
+                                "Redraw (free)"
                             }
                         }
                     }
@@ -613,7 +613,7 @@ fn TestHands(
         }
         p { class: "deck-stats-note mt-2",
             "You need a Debut to start: a Spot doesn't count. "
-            "Any hand can be redrawn once for free. After that, a hand without a Debut must be redrawn, and each time costs you a card."
+            "You can redraw any hand once for free. After that, you must redraw if you have no Debut, and each redraw costs a card."
         }
     }
 }
@@ -624,9 +624,9 @@ fn step_text(hand: &TestHand, step: NextStep, db: &CardsDatabase) -> String {
         debuts => format!("{debuts} Debuts"),
     };
     match step {
-        NextStep::KeepOrRedraw => format!("{debuts}: keep this hand, or redraw it once."),
-        NextStep::FreeRedraw => "No Debut: you must redraw. The first redraw is free.".into(),
-        NextStep::MandatoryRedraw => "No Debut: you must redraw, and it costs you a card.".into(),
+        NextStep::KeepOrRedraw => format!("{debuts}: keep this hand, or redraw once for free."),
+        NextStep::FreeRedraw => "No Debut: you must redraw. Your first redraw is free.".into(),
+        NextStep::MandatoryRedraw => "No Debut: you must redraw. This redraw costs a card.".into(),
         NextStep::Keep if hand.mandatory_redraws > 0 => format!(
             "{debuts}: you start with this hand. After placing your center Debut, put {} from your hand on the bottom of the deck.",
             cards_text(hand.mandatory_redraws),
