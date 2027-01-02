@@ -504,6 +504,41 @@
     line-height: 1.1;
 }
 
+.deck-stats-more {
+    display: grid;
+    gap: 0.35rem;
+}
+
+.deck-stats-more-row {
+    align-items: center;
+    display: grid;
+    gap: 0.75rem;
+    grid-template-columns: 4.75rem 1fr 3.5rem 3.5rem;
+}
+
+.deck-stats-more-row > span:first-child {
+    font-size: 0.9rem;
+}
+
+.deck-stats-meter {
+    background-color: color-mix(in srgb, var(--bulma-link) 15%, transparent);
+    border-radius: 4px;
+    height: 0.6rem;
+    overflow: hidden;
+    position: relative;
+}
+
+.deck-stats-meter span {
+    background-color: var(--bulma-link);
+    inset: 0 auto 0 0;
+    position: absolute;
+}
+
+/* what the free redraw adds */
+.deck-stats-meter .is-redrawn {
+    opacity: 0.45;
+}
+
 .deck-stats-levels {
     display: grid;
     gap: 0.5rem;
@@ -630,6 +665,42 @@
     container-type: inline-size;
     overflow: hidden;
     padding: 1rem 0.75rem;
+}
+
+/* how far the test hand is in the redraws */
+.redraw-tracker {
+    margin-bottom: 0.9rem;
+}
+
+.redraw-tracker-text {
+    color: var(--bulma-text-strong);
+    display: flex;
+    font-size: 0.875rem;
+    justify-content: space-between;
+    margin-bottom: 0.35rem;
+}
+
+.redraw-tracker-pips {
+    display: flex;
+    gap: 3px;
+}
+
+.redraw-tracker-pips span {
+    background-color: var(--bulma-text-weak);
+    border-radius: 3px;
+    flex: 1;
+    height: 6px;
+    opacity: 0.3;
+}
+
+.redraw-tracker-pips .is-done {
+    background-color: var(--bulma-link);
+    opacity: 1;
+}
+
+/* the redraws that cost a card */
+.redraw-tracker-pips .is-done.is-cost {
+    background-color: var(--bulma-danger);
 }
 
 /* on a phone, two rows of cards: 4 then 3, easier to read than a fan */

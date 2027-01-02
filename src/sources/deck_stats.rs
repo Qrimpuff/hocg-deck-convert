@@ -106,7 +106,17 @@ impl DeckStats {
     /// Only Debuts can start in the center position: Spots can't. (6.2.1.10.1)
     fn no_debut_chance(&self) -> Option<f64> {
         let debuts = self.level(hocg::BloomLevel::Debut).cards;
-        (self.main_deck >= HAND_SIZE).then(|| chance_of_none(self.main_deck, debuts, HAND_SIZE))
+        (self.main_deck >= HAND_SIZE)
+            .then(|| chance_of_exactly(0, self.main_deck, debuts, HAND_SIZE))
+    }
+
+    /// Chance that a starting hand has `count` Debuts or more, in a deck with enough cards.
+    fn debuts_chance(&self, count: u32) -> f64 {
+        let debuts = self.level(hocg::BloomLevel::Debut).cards;
+        let fewer = (0..count)
+            .map(|fewer| chance_of_exactly(fewer, self.main_deck, debuts, HAND_SIZE))
+            .sum::<f64>();
+        (1.0 - fewer).clamp(0.0, 1.0)
     }
 }
 
@@ -128,13 +138,24 @@ fn is_debut(card: &CommonCard, db: &CardsDatabase) -> bool {
     })
 }
 
-/// Chance of drawing none of the `wanted` cards when drawing `drawn` of the `total` cards.
-/// (hypergeometric distribution)
-fn chance_of_none(total: u32, wanted: u32, drawn: u32) -> f64 {
-    let others = total.saturating_sub(wanted);
-    (0..drawn)
-        .map(|i| f64::from(others.saturating_sub(i)) / f64::from(total - i))
+/// Ways to pick `picked` of the `total` cards.
+fn combinations(total: u32, picked: u32) -> f64 {
+    (0..picked)
+        .map(|i| f64::from(total.saturating_sub(i)) / f64::from(i + 1))
         .product()
+}
+
+/// Chance of drawing exactly `count` of the `wanted` cards when drawing `drawn` of the `total`
+/// cards. (hypergeometric distribution)
+fn chance_of_exactly(count: u32, total: u32, wanted: u32, drawn: u32) -> f64 {
+    let others = total.saturating_sub(wanted);
+    combinations(wanted, count) * combinations(others, drawn - count) / combinations(total, drawn)
+}
+
+/// Chance of something in the first hand or, failing that, after the free redraw: the hand is
+/// shuffled back, so both hands have the same chance.
+fn with_redraw(chance: f64) -> f64 {
+    1.0 - (1.0 - chance) * (1.0 - chance)
 }
 
 /// e.g. 5.4%, without rounding a small chance to 0%, or a high one to 100%.
@@ -279,11 +300,7 @@ pub fn Export(
     rsx! {
         div { class: "deck-stats",
             if let Some(chance) = stats.no_debut_chance() {
-                StartingHand {
-                    chance,
-                    main_deck: stats.main_deck,
-                    has_unknown: stats.unknown > 0,
-                }
+                StartingHand { chance, stats: stats.clone() }
                 TestHands {
                     card_lang,
                     image_options,
@@ -304,7 +321,10 @@ pub fn Export(
 }
 
 #[component]
-fn StartingHand(chance: f64, main_deck: u32, has_unknown: bool) -> Element {
+fn StartingHand(chance: f64, stats: DeckStats) -> Element {
+    let main_deck = stats.main_deck;
+    let has_unknown = stats.unknown > 0;
+
     rsx! {
         section {
             h3 { class: "deck-stats-title", "Starting without a Debut" }
@@ -317,6 +337,33 @@ fn StartingHand(chance: f64, main_deck: u32, has_unknown: bool) -> Element {
                 div {
                     div { class: "deck-stats-odd", "{format_chance(chance * chance)}" }
                     div { class: "deck-stats-note", "even after the free redraw" }
+                }
+            }
+            // what players aim for: 3 Debuts is a comfortable start
+            h3 { class: "deck-stats-title mt-4", "Starting with more Debuts" }
+            div { class: "deck-stats-more",
+                div { class: "deck-stats-more-row deck-stats-note",
+                    span {}
+                    span {}
+                    span { class: "has-text-right", "First hand" }
+                    span { class: "has-text-right", "With free redraw" }
+                }
+                for count in [2, 3] {
+                    {
+                        let first = stats.debuts_chance(count);
+                        let redrawn = with_redraw(first);
+                        rsx! {
+                            div { key: "{count}", class: "deck-stats-more-row",
+                                span { "{count} or more" }
+                                div { class: "deck-stats-meter", "aria-hidden": "true",
+                                    span { class: "is-redrawn", width: "{redrawn * 100.0}%" }
+                                    span { width: "{first * 100.0}%" }
+                                }
+                                span { class: "deck-stats-count", "{format_chance(first)}" }
+                                span { class: "deck-stats-count", "{format_chance(redrawn)}" }
+                            }
+                        }
+                    }
                 }
             }
             if main_deck != 50 || has_unknown {
@@ -535,6 +582,10 @@ fn TestHands(
     rsx! {
         section { class: "test-hand",
             if let (Some(hand), Some(step)) = (hand.as_ref(), step) {
+                RedrawTracker {
+                    used_redraw: hand.used_redraw,
+                    mandatory_redraws: hand.mandatory_redraws,
+                }
                 div { class: "test-hand-cards",
                     for (idx , card) in hand.cards.iter().cloned().enumerate() {
                         button {
@@ -612,8 +663,43 @@ fn TestHands(
             }
         }
         p { class: "deck-stats-note mt-2",
-            "You need a Debut to start: a Spot doesn't count. "
+            "You need a Debut to start. "
             "You can redraw any hand once for free. After that, you must redraw if you have no Debut, and each redraw costs a card."
+        }
+    }
+}
+
+/// How far the test hand is in the redraws: the first hand, the free redraw, then the mandatory
+/// ones up to the loss.
+#[component]
+fn RedrawTracker(used_redraw: bool, mandatory_redraws: u32) -> Element {
+    let current = u32::from(used_redraw) + mandatory_redraws;
+
+    rsx! {
+        div { class: "redraw-tracker",
+            div { class: "redraw-tracker-text",
+                strong {
+                    if mandatory_redraws > 0 {
+                        "Mandatory redraw {mandatory_redraws} of {MAX_MANDATORY_REDRAWS}"
+                    } else if used_redraw {
+                        "Free redraw"
+                    } else {
+                        "First hand"
+                    }
+                }
+                if mandatory_redraws > 0 {
+                    span { "−{cards_text(mandatory_redraws)}" }
+                }
+            }
+            div { class: "redraw-tracker-pips", "aria-hidden": "true",
+                for pip in 0..=MAX_MANDATORY_REDRAWS + 1 {
+                    span {
+                        key: "{pip}",
+                        class: if pip <= current { "is-done" },
+                        class: if pip > 1 { "is-cost" },
+                    }
+                }
+            }
         }
     }
 }
@@ -735,22 +821,45 @@ mod tests {
     fn chance_of_none_is_hypergeometric() {
         // C(34, 7) / C(50, 7)
         let expected = 5_379_616.0 / 99_884_400.0;
-        assert!((chance_of_none(50, 16, 7) - expected).abs() < 1e-12);
+        assert!((chance_of_exactly(0, 50, 16, 7) - expected).abs() < 1e-12);
 
-        assert_eq!(chance_of_none(50, 0, 7), 1.0);
-        assert_eq!(chance_of_none(50, 50, 7), 0.0);
+        assert_eq!(chance_of_exactly(0, 50, 0, 7), 1.0);
+        assert_eq!(chance_of_exactly(0, 50, 50, 7), 0.0);
         // 6 other cards can't fill a hand, 7 can in one way: 1 / C(50, 7)
-        assert_eq!(chance_of_none(50, 44, 7), 0.0);
-        assert!((chance_of_none(50, 43, 7) - 1.0 / 99_884_400.0).abs() < 1e-18);
+        assert_eq!(chance_of_exactly(0, 50, 44, 7), 0.0);
+        assert!((chance_of_exactly(0, 50, 43, 7) - 1.0 / 99_884_400.0).abs() < 1e-18);
         // the whole deck is drawn
-        assert_eq!(chance_of_none(7, 1, 7), 0.0);
-        assert_eq!(chance_of_none(7, 0, 7), 1.0);
+        assert_eq!(chance_of_exactly(0, 7, 1, 7), 0.0);
+        assert_eq!(chance_of_exactly(0, 7, 0, 7), 1.0);
+    }
+
+    #[test]
+    fn chance_of_more_debuts() {
+        // (Debuts, chances of 2 and 3 or more with the free redraw), from a community guide:
+        // https://www.holocardstrategy.jp/deckbuilding/
+        for (debuts, two, three) in [(12, 79, 38), (14, 87, 51), (16, 93, 64), (18, 96, 74)] {
+            let stats = stats(&[("debut", debuts), ("item", 50 - debuts)], &[]);
+            let percent = |count| with_redraw(stats.debuts_chance(count)) * 100.0;
+            assert!((percent(2) - f64::from(two)).abs() < 1.0);
+            assert!((percent(3) - f64::from(three)).abs() < 1.0);
+        }
+
+        let chances = |main_deck: &[(&str, u32)]| {
+            let stats = stats(main_deck, &[]);
+            (stats.debuts_chance(1), stats.debuts_chance(3))
+        };
+        assert_eq!(chances(&[("item", 50)]), (0.0, 0.0));
+        assert_eq!(chances(&[("debut", 2), ("item", 48)]).1, 0.0);
+        assert_eq!(chances(&[("debut", 50)]), (1.0, 1.0));
     }
 
     #[test]
     fn chances_are_not_rounded_to_never_or_always() {
-        assert_eq!(format_chance(chance_of_none(50, 16, 7)), "5.4%");
-        assert_eq!(format_chance(chance_of_none(50, 16, 7).powi(2)), "0.3%");
+        assert_eq!(format_chance(chance_of_exactly(0, 50, 16, 7)), "5.4%");
+        assert_eq!(
+            format_chance(chance_of_exactly(0, 50, 16, 7).powi(2)),
+            "0.3%"
+        );
         assert_eq!(format_chance(0.0), "0%");
         assert_eq!(format_chance(0.0004), "<0.1%");
         assert_eq!(format_chance(0.9996), ">99.9%");
@@ -801,14 +910,20 @@ mod tests {
             ]
         );
 
-        assert_eq!(stats.no_debut_chance(), Some(chance_of_none(50, 16, 7)));
+        assert_eq!(
+            stats.no_debut_chance(),
+            Some(chance_of_exactly(0, 50, 16, 7))
+        );
     }
 
     #[test]
     fn unknown_cards_can_be_drawn_but_are_not_debuts() {
         let stats = stats(&[("debut", 4), ("???", 6)], &[("???", 20)]);
         assert_eq!((stats.main_deck, stats.unknown), (10, 6));
-        assert_eq!(stats.no_debut_chance(), Some(chance_of_none(10, 4, 7)));
+        assert_eq!(
+            stats.no_debut_chance(),
+            Some(chance_of_exactly(0, 10, 4, 7))
+        );
         assert_eq!(stats.colors.len(), 1);
     }
 
