@@ -7,14 +7,15 @@ use serde::Serialize;
 
 use crate::{
     CardLanguage, CardType,
-    app_state::use_persisted,
     components::{
-        card::{Card, CardNavList},
+        card::{CardImageSource, CardImg},
         card_details::color_label,
+        modal_popup::{Popup, show_popup},
     },
-    sources::{CommonCard, CommonDeck, DeckLike, DeckOrPile, ImageOptions},
     tracker::{EventType, TrackEvent, track_event},
 };
+
+use super::{CommonCard, CommonDeck, DeckLike, DeckOrPile, ImageOptions};
 
 /// Cards in a starting hand. (comprehensive rules 1.10.0, 6.2.1.6)
 const HAND_SIZE: u32 = 7;
@@ -119,6 +120,14 @@ fn main_deck_cards<'a>(
         .filter(|card| matches!(card.card_type(db), Some(CardType::Main) | None))
 }
 
+/// Whether the card can start in the center position.
+fn is_debut(card: &CommonCard, db: &CardsDatabase) -> bool {
+    card.card_info(db).is_some_and(|info| {
+        info.card_type == hocg::CardType::HoloMember
+            && info.bloom_level == Some(hocg::BloomLevel::Debut)
+    })
+}
+
 /// Chance of drawing none of the `wanted` cards when drawing `drawn` of the `total` cards.
 /// (hypergeometric distribution)
 fn chance_of_none(total: u32, wanted: u32, drawn: u32) -> f64 {
@@ -200,17 +209,12 @@ impl TestHand {
         }
     }
 
-    fn count_level(&self, level: hocg::BloomLevel, db: &CardsDatabase) -> usize {
-        self.cards
-            .iter()
-            .filter_map(|card| card.card_info(db))
-            .filter(|info| info.card_type == hocg::CardType::HoloMember)
-            .filter(|info| info.bloom_level == Some(level))
-            .count()
+    fn count_debuts(&self, db: &CardsDatabase) -> usize {
+        self.cards.iter().filter(|card| is_debut(card, db)).count()
     }
 
     fn next_step(&self, db: &CardsDatabase) -> NextStep {
-        let has_debut = self.count_level(hocg::BloomLevel::Debut, db) > 0;
+        let has_debut = self.count_debuts(db) > 0;
         match (has_debut, self.used_redraw) {
             (true, false) => NextStep::KeepOrRedraw,
             (true, true) => NextStep::Keep,
@@ -242,67 +246,150 @@ fn cards_text(count: u32) -> String {
     format!("{count} {}", if count == 1 { "card" } else { "cards" })
 }
 
-/// Numbers about the deck and test hands, folded by default. Shows nothing for a pile of cards,
-/// which has no main deck to draw from. Never changes the deck.
+/// The numbers of the deck, the odds of its starting hand, and test hands. Never changes the deck.
 #[component]
-pub fn DeckStatsPanel(
+pub fn Export(
+    common_deck: Signal<DeckOrPile>,
+    db: Signal<CardsDatabase>,
     card_lang: Signal<CardLanguage>,
     image_options: Signal<ImageOptions>,
-    db: Signal<CardsDatabase>,
-    common_deck: Signal<DeckOrPile>,
 ) -> Element {
-    #[derive(Serialize)]
-    struct EventData {
-        action: String,
-    }
-    impl TrackEvent for EventData {}
-
-    let mut is_open = use_persisted(Some("edit.deck_stats".into()), || false);
-
-    // everything would be unknown until the cards are loaded
-    let has_stats = use_memo(move || {
-        !db.read().is_empty()
-            && matches!(&*common_deck.read(), DeckOrPile::Deck(deck) if !deck.is_empty())
+    let stats = use_memo(move || match &*common_deck.read() {
+        DeckOrPile::Deck(deck) => DeckStats::new(deck, &db.read()),
+        DeckOrPile::Pile(_) => DeckStats::default(),
     });
 
-    if !*has_stats.read() {
+    // everything would be unknown until the cards are loaded
+    if db.read().is_empty() {
         return rsx! {};
     }
+    if matches!(*common_deck.read(), DeckOrPile::Pile(_)) {
+        return rsx! {
+            p { "A pile of cards has no main deck to draw from. Turn it into a deck on the Edit page to see its stats." }
+        };
+    }
+    if common_deck.read().is_empty() {
+        return rsx! {
+            p { "Import or build a deck to see its stats." }
+        };
+    }
+
+    let stats = stats.read();
 
     rsx! {
-        div { class: "block deck-stats",
-            a {
-                href: "#",
-                role: "button",
-                class: "deck-stats-toggle",
-                "aria-expanded": "{is_open}",
-                onclick: move |evt| {
-                    evt.prevent_default();
-                    is_open.toggle();
-                    if *is_open.peek() {
-                        track_event(
-                            EventType::EditDeck,
-                            EventData {
-                                action: "Show deck stats".into(),
-                            },
-                        );
-                    }
-                },
-                span { class: "icon",
-                    i {
-                        class: "fa-solid",
-                        class: if *is_open.read() { "fa-chevron-down" } else { "fa-chevron-right" },
-                    }
+        div { class: "deck-stats",
+            if let Some(chance) = stats.no_debut_chance() {
+                StartingHand {
+                    chance,
+                    main_deck: stats.main_deck,
+                    has_unknown: stats.unknown > 0,
                 }
-                "Deck stats and test hands"
-            }
-            if *is_open.read() {
-                DeckNumbers { db, common_deck }
                 TestHands {
                     card_lang,
                     image_options,
                     db,
                     common_deck,
+                }
+            } else {
+                p {
+                    "Add at least {HAND_SIZE} cards to the main deck to see the odds and draw test hands. ({cards_text(stats.main_deck)} now)"
+                }
+            }
+            LevelBars { stats: stats.clone() }
+            if !stats.colors.is_empty() {
+                ColorBars { stats: stats.clone() }
+            }
+        }
+    }
+}
+
+#[component]
+fn StartingHand(chance: f64, main_deck: u32, has_unknown: bool) -> Element {
+    rsx! {
+        section {
+            h3 { class: "deck-stats-title", "Starting without a Debut" }
+            div { class: "deck-stats-odds",
+                div {
+                    div { class: "deck-stats-odd", "{format_chance(chance)}" }
+                    div { class: "deck-stats-note", "in your first {HAND_SIZE} cards" }
+                }
+                i { class: "fa-solid fa-arrow-right", "aria-hidden": "true" }
+                div {
+                    div { class: "deck-stats-odd", "{format_chance(chance * chance)}" }
+                    div { class: "deck-stats-note", "even after the free redraw" }
+                }
+            }
+            if main_deck != 50 || has_unknown {
+                p { class: "deck-stats-note mt-2",
+                    if main_deck != 50 {
+                        "These odds are for the {cards_text(main_deck)} now in the main deck, not 50. "
+                    }
+                    if has_unknown {
+                        "Unknown cards are not counted as Debuts."
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Width of a bar, in percents of the longest one.
+fn bar_width(count: u32, max: u32) -> f64 {
+    f64::from(count) * 100.0 / f64::from(max.max(1))
+}
+
+#[component]
+fn LevelBars(stats: DeckStats) -> Element {
+    // label, cards, special cards among them, and their name
+    let level = |level| {
+        let LevelCount { cards, buzz } = stats.level(level);
+        (cards, buzz)
+    };
+    let mut rows = vec![
+        ("Debut", level(hocg::BloomLevel::Debut), "Buzz"),
+        ("1st", level(hocg::BloomLevel::First), "Buzz"),
+        ("2nd", level(hocg::BloomLevel::Second), "Buzz"),
+        ("Spot", level(hocg::BloomLevel::Spot), "Buzz"),
+        ("Support", (stats.supports, stats.limited), "LIMITED"),
+    ];
+    if stats.unknown > 0 {
+        rows.push(("Unknown", (stats.unknown, 0), ""));
+    }
+    let max = rows.iter().map(|(_, (cards, _), _)| *cards).max();
+    let max = max.unwrap_or_default();
+
+    rsx! {
+        section {
+            h3 { class: "deck-stats-title",
+                "Main deck"
+                span { class: "deck-stats-note", "{cards_text(stats.main_deck)}" }
+            }
+            div { class: "deck-stats-levels",
+                for (label , (cards , special) , special_name) in rows {
+                    div {
+                        key: "{label}",
+                        class: "deck-stats-level",
+                        class: if matches!(label, "Support" | "Unknown") { "is-other" },
+                        div { class: "deck-stats-level-name", "{label}" }
+                        div { class: "deck-stats-bar", "aria-hidden": "true",
+                            if cards > special {
+                                span { width: "{bar_width(cards - special, max)}%" }
+                            }
+                            if special > 0 {
+                                span {
+                                    class: "is-special",
+                                    width: "{bar_width(special, max)}%",
+                                }
+                            }
+                        }
+                        div { class: "deck-stats-count", "{cards}" }
+                        if special > 0 {
+                            div { class: "deck-stats-special deck-stats-note",
+                                span { class: "deck-stats-swatch", "aria-hidden": "true" }
+                                "{special} {special_name}"
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -310,106 +397,58 @@ pub fn DeckStatsPanel(
 }
 
 #[component]
-fn DeckNumbers(db: Signal<CardsDatabase>, common_deck: Signal<DeckOrPile>) -> Element {
-    let stats = use_memo(move || match &*common_deck.read() {
-        DeckOrPile::Deck(deck) => DeckStats::new(deck, &db.read()),
-        DeckOrPile::Pile(_) => DeckStats::default(),
-    });
-    let stats = stats.read();
-
-    let levels = [
-        ("Debut", hocg::BloomLevel::Debut),
-        ("1st", hocg::BloomLevel::First),
-        ("2nd", hocg::BloomLevel::Second),
-        ("Spot", hocg::BloomLevel::Spot),
-    ]
-    .map(|(label, level)| {
-        let LevelCount { cards, buzz } = stats.level(level);
-        (label, cards, (buzz > 0).then(|| format!("{buzz} Buzz")))
-    });
-    let limited = (stats.limited > 0).then(|| format!("{} LIMITED", stats.limited));
-    let unknown = (stats.unknown > 0).then_some(("Unknown", stats.unknown, None));
-    let numbers = levels
-        .into_iter()
-        .chain([("Support", stats.supports, limited)])
-        .chain(unknown);
+fn ColorBars(stats: DeckStats) -> Element {
+    let max = stats
+        .colors
+        .values()
+        .map(|count| count.holomem.max(count.cheers))
+        .max()
+        .unwrap_or_default();
 
     rsx! {
-        div { class: "deck-stats-numbers",
-            for (label , count , detail) in numbers {
-                div { key: "{label}",
-                    div { class: "deck-stats-label", "{label}" }
-                    div { class: "deck-stats-number", "{count}" }
-                    if let Some(detail) = detail {
-                        div { class: "deck-stats-label", "{detail}" }
-                    }
+        section {
+            h3 { class: "deck-stats-title", "Colors" }
+            div { class: "deck-stats-colors",
+                div { class: "deck-stats-color deck-stats-note",
+                    span { class: "deck-stats-colors-left", "Holomem" }
+                    span { class: "deck-stats-colors-right", "Cheers" }
                 }
-            }
-        }
-
-        if !stats.colors.is_empty() {
-            table { class: "table is-narrow deck-stats-colors",
-                thead {
-                    tr {
-                        th { "Color" }
-                        th { class: "has-text-right", "Holomem" }
-                        th { class: "has-text-right", "Cheers" }
-                    }
-                }
-                tbody {
-                    for (color , count) in stats.colors.iter() {
-                        tr { key: "{color:?}",
-                            td {
-                                span { class: "icon-text is-flex-wrap-nowrap",
-                                    span { class: "icon",
-                                        img { src: color_icon(*color), alt: "" }
-                                    }
-                                    {color_label(*color, CardLanguage::English).unwrap_or("Colorless")}
-                                }
+                for (color , count) in stats.colors.iter() {
+                    div {
+                        key: "{color:?}",
+                        class: "deck-stats-color",
+                        style: "--bar-color: {bar_color(*color)}",
+                        span { class: "deck-stats-count", "{count.holomem}" }
+                        div { class: "deck-stats-bar is-left", "aria-hidden": "true",
+                            if count.holomem > 0 {
+                                span { width: "{bar_width(count.holomem, max)}%" }
                             }
-                            td { class: "has-text-right", "{count.holomem}" }
-                            td { class: "has-text-right",
-                                // there are no colorless cheers
-                                if *color == hocg::Color::Colorless && count.cheers == 0 {
-                                    "–"
-                                } else {
-                                    "{count.cheers}"
-                                }
+                        }
+                        img {
+                            src: color_icon(*color),
+                            alt: color_name(*color),
+                            title: color_name(*color),
+                        }
+                        div { class: "deck-stats-bar", "aria-hidden": "true",
+                            if count.cheers > 0 {
+                                span { width: "{bar_width(count.cheers, max)}%" }
+                            }
+                        }
+                        span { class: "deck-stats-count",
+                            // there are no colorless cheers
+                            if *color == hocg::Color::Colorless && count.cheers == 0 {
+                                "–"
+                            } else {
+                                "{count.cheers}"
                             }
                         }
                     }
                 }
             }
             if stats.multicolor > 0 {
-                p { class: "help",
+                p { class: "deck-stats-note mt-2",
                     "Holomem with several colors count in each one. ({cards_text(stats.multicolor)})"
                 }
-            }
-        }
-
-        h4 { class: "deck-stats-title", "Starting hand" }
-        if let Some(chance) = stats.no_debut_chance() {
-            p {
-                "No Debut in {HAND_SIZE} cards: "
-                strong { "{format_chance(chance)}" }
-            }
-            p {
-                "Still none after the free redraw: "
-                strong { "{format_chance(chance * chance)}" }
-            }
-            p { class: "help",
-                "You need a Debut to start: a Spot doesn't count. "
-                "Any hand can be redrawn once for free. After that, a hand without a Debut must be redrawn, and each time costs you a card."
-                if stats.main_deck != 50 {
-                    " These odds are for the {cards_text(stats.main_deck)} now in the main deck, not 50."
-                }
-                if stats.unknown > 0 {
-                    " Unknown cards are not counted as Debuts."
-                }
-            }
-        } else {
-            p { class: "help",
-                "Add at least {HAND_SIZE} cards to the main deck to see the odds and draw test hands. ({cards_text(stats.main_deck)} now)"
             }
         }
     }
@@ -424,46 +463,40 @@ fn TestHands(
 ) -> Element {
     #[derive(Serialize)]
     struct EventData {
-        action: String,
+        format: &'static str,
+        action: &'static str,
     }
     impl TrackEvent for EventData {}
+    let track = |action| {
+        track_event(
+            EventType::Export("Deck stats".into()),
+            EventData {
+                format: "Deck stats",
+                action,
+            },
+        );
+    };
 
     let main_deck = use_memo(move || match &*common_deck.read() {
         DeckOrPile::Deck(deck) => main_deck_cards(deck, &db.read()).cloned().collect_vec(),
         DeckOrPile::Pile(_) => vec![],
     });
     let mut hand = use_signal(|| None::<TestHand>);
+    // new cards are dealt each time, even the same ones
+    let mut deals = use_signal(|| 0u32);
     // a hand is only good for the main deck it was drawn from
     use_effect(move || {
         let _ = main_deck.read();
         hand.set(None);
     });
 
-    // the details popup steps through the hand, instead of the deck. It looks cards up, so each
-    // one is there once
-    let mut nav_cards: CardNavList = use_signal(Vec::new);
-    use_context_provider(|| nav_cards);
-    use_effect(move || {
-        nav_cards.set(
-            hand.read()
-                .iter()
-                .flat_map(|hand| &hand.cards)
-                .unique()
-                .map(|card| (card.clone(), CardType::Main))
-                .collect(),
-        );
-    });
-    let not_edit = use_signal(|| false);
-
-    let draw = move || draw_hand(&main_deck.peek(), js_sys::Math::random);
+    let mut draw = move || {
+        deals += 1;
+        draw_hand(&main_deck.peek(), js_sys::Math::random)
+    };
     let new_hand = move |_| {
         hand.set(Some(TestHand::new(draw())));
-        track_event(
-            EventType::EditDeck,
-            EventData {
-                action: "Draw test hand".into(),
-            },
-        );
+        track("Draw test hand");
     };
     let redraw = move |_| {
         let redrawn = hand
@@ -471,17 +504,26 @@ fn TestHands(
             .as_ref()
             .map(|hand| hand.redraw(draw(), &db.peek()));
         hand.set(redrawn);
-        track_event(
-            EventType::EditDeck,
-            EventData {
-                action: "Redraw test hand".into(),
-            },
-        );
+        track("Redraw test hand");
     };
-
-    if main_deck.read().iter().map(|card| card.amount).sum::<u32>() < HAND_SIZE {
-        return rsx! {};
-    }
+    let show_details = move |card: CommonCard| {
+        // the popup looks cards up to step through the hand, so each one is there once
+        let nav_cards = hand
+            .peek()
+            .iter()
+            .flat_map(|hand| &hand.cards)
+            .unique()
+            .map(|card| (card.clone(), CardType::Main))
+            .collect();
+        show_popup(Popup::CardDetails {
+            card,
+            card_type: CardType::Main,
+            is_edit: false,
+            show_price: false,
+            nav_cards,
+        });
+        track("Card details");
+    };
 
     let hand = hand.read();
     let step = hand.as_ref().map(|hand| hand.next_step(&db.read()));
@@ -491,79 +533,125 @@ fn TestHands(
     );
 
     rsx! {
-        div { class: "buttons mt-3 mb-2",
-            button {
-                r#type: "button",
-                class: "button is-small",
-                onclick: new_hand,
-                span { class: "icon",
-                    i { class: "fa-solid fa-hand" }
+        section { class: "test-hand",
+            if let (Some(hand), Some(step)) = (hand.as_ref(), step) {
+                div { class: "test-hand-cards",
+                    for (idx , card) in hand.cards.iter().cloned().enumerate() {
+                        button {
+                            key: "{deals}-{idx}",
+                            r#type: "button",
+                            class: "test-hand-card",
+                            class: if is_debut(&card, &db.read()) { "is-debut" },
+                            style: "--card: {idx}",
+                            title: "Show card details for {card.card_number}",
+                            onclick: {
+                                let card = card.clone();
+                                move |_| show_details(card.clone())
+                            },
+                            CardImg {
+                                img: CardImageSource::new(
+                                    Some(&card),
+                                    card.image_path(&db.read(), *card_lang.read(), *image_options.read()),
+                                    CardType::Main,
+                                    &db.read(),
+                                ),
+                                eager: true,
+                            }
+                        }
+                    }
                 }
-                span {
-                    if hand.is_some() {
-                        "New test hand"
-                    } else {
-                        "Draw a test hand"
+                p { class: "test-hand-step", "aria-live": "polite", {step_text(hand, step, &db.read())} }
+            } else {
+                // face-down cards, in the same place as the hand
+                div { class: "test-hand-cards is-face-down", "aria-hidden": "true",
+                    for idx in 0..HAND_SIZE {
+                        div {
+                            key: "back-{idx}",
+                            class: "test-hand-card",
+                            style: "--card: {idx}",
+                            img { src: "/hocg-deck-convert/assets/card-back.webp", alt: "" }
+                        }
                     }
                 }
             }
-            if can_redraw {
+            div { class: "buttons is-centered mb-0",
                 button {
                     r#type: "button",
-                    class: "button is-small",
-                    onclick: redraw,
+                    class: "button",
+                    class: if !can_redraw { "is-link" },
+                    onclick: new_hand,
                     span { class: "icon",
-                        i { class: "fa-solid fa-rotate" }
+                        i { class: "fa-solid fa-hand" }
                     }
                     span {
-                        if step == Some(NextStep::MandatoryRedraw) {
-                            "Redraw (costs a card)"
+                        if hand.is_some() {
+                            "New hand"
                         } else {
-                            "Redraw (once)"
+                            "Draw a test hand"
+                        }
+                    }
+                }
+                if can_redraw {
+                    button {
+                        r#type: "button",
+                        class: "button",
+                        class: if step != Some(NextStep::KeepOrRedraw) { "is-link" },
+                        onclick: redraw,
+                        span { class: "icon",
+                            i { class: "fa-solid fa-rotate" }
+                        }
+                        span {
+                            if step == Some(NextStep::MandatoryRedraw) {
+                                "Redraw (−1 card)"
+                            } else {
+                                "Redraw (once)"
+                            }
                         }
                     }
                 }
             }
         }
-        if let (Some(hand), Some(step)) = (hand.as_ref(), step) {
-            p { "aria-live": "polite",
-                match step {
-                    NextStep::KeepOrRedraw => "You can keep this hand, or redraw it once.".to_string(),
-                    NextStep::FreeRedraw => "No Debut: you must redraw. The first redraw is free.".to_string(),
-                    NextStep::MandatoryRedraw => {
-                        "No Debut: you must redraw, and it costs you a card.".to_string()
-                    }
-                    NextStep::Keep if hand.mandatory_redraws > 0 => {
-                        format!(
-                            "You start with this hand. After placing your center Debut, put {} from your hand on the bottom of the deck.",
-                            cards_text(hand.mandatory_redraws),
-                        )
-                    }
-                    NextStep::Keep => "You start with this hand.".to_string(),
-                    NextStep::Lost => {
-                        format!("Still no Debut after {MAX_MANDATORY_REDRAWS} mandatory redraws: you lose the game.")
-                    }
-                }
-            }
-            div { class: "is-flex is-flex-wrap-wrap",
-                for (idx , card) in hand.cards.iter().enumerate() {
-                    Card {
-                        key: "{idx}-{card.html_id()}",
-                        // without an amount, no badge is shown
-                        card: CommonCard {
-                            amount: 0,
-                            ..card.clone()
-                        },
-                        card_type: CardType::Main,
-                        card_lang,
-                        is_preview: true,
-                        image_options: *image_options.read(),
-                        db,
-                        is_edit: not_edit,
-                    }
-                }
-            }
+        p { class: "deck-stats-note mt-2",
+            "You need a Debut to start: a Spot doesn't count. "
+            "Any hand can be redrawn once for free. After that, a hand without a Debut must be redrawn, and each time costs you a card."
         }
+    }
+}
+
+fn step_text(hand: &TestHand, step: NextStep, db: &CardsDatabase) -> String {
+    let debuts = match hand.count_debuts(db) {
+        1 => "1 Debut".to_string(),
+        debuts => format!("{debuts} Debuts"),
+    };
+    match step {
+        NextStep::KeepOrRedraw => format!("{debuts}: keep this hand, or redraw it once."),
+        NextStep::FreeRedraw => "No Debut: you must redraw. The first redraw is free.".into(),
+        NextStep::MandatoryRedraw => "No Debut: you must redraw, and it costs you a card.".into(),
+        NextStep::Keep if hand.mandatory_redraws > 0 => format!(
+            "{debuts}: you start with this hand. After placing your center Debut, put {} from your hand on the bottom of the deck.",
+            cards_text(hand.mandatory_redraws),
+        ),
+        NextStep::Keep => format!("{debuts}: you start with this hand."),
+        NextStep::Lost => format!(
+            "Still no Debut after {MAX_MANDATORY_REDRAWS} mandatory redraws: you lose the game."
+        ),
+    }
+}
+
+fn color_name(color: hocg::Color) -> &'static str {
+    color_label(color, CardLanguage::English).unwrap_or("Colorless")
+}
+
+/// The color of the cards of the game. The icon beside the bar names it too.
+fn bar_color(color: hocg::Color) -> &'static str {
+    match color {
+        hocg::Color::White => "#d5dae1",
+        hocg::Color::Green => "#10a139",
+        hocg::Color::Red => "#d9232e",
+        hocg::Color::Blue => "#0a86cf",
+        hocg::Color::Purple => "#946ab4",
+        hocg::Color::Yellow => "#dba31c",
+        hocg::Color::Colorless => "#8a8f98",
     }
 }
 

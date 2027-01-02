@@ -21,6 +21,7 @@ use crate::{
 pub mod csv;
 pub mod deck_file;
 pub mod deck_log;
+pub mod deck_stats;
 pub mod edit_deck;
 pub mod holoburi;
 pub mod holodelta;
@@ -42,6 +43,7 @@ pub enum DeckType {
     OshiPocket,
     ProxySheets,
     PriceCheck,
+    DeckStats,
     Csv,
     Picture,
     Unknown,
