@@ -6,12 +6,12 @@ use itertools::Itertools;
 use serde::Serialize;
 
 use crate::{
-    AUTO_SAVE_DECK, CURRENT_PAGE, CardType, EDIT_DECK, FREE_BASIC_CHEERS, PREVIEW_CARD_LANG,
-    PREVIEW_IMAGE_OPTIONS, Page, SHOW_PRICE,
+    CURRENT_PAGE, CardType, EDIT_DECK, FREE_BASIC_CHEERS, PREVIEW_CARD_LANG, PREVIEW_IMAGE_OPTIONS,
+    Page, SHOW_PRICE,
     app_state::use_persisted,
     components::{
         card::{Card, CardNavList},
-        save_load::list_saved_piles,
+        save_load::{auto_save_now, list_saved_piles},
     },
     settings::SETTINGS,
     sources::{
@@ -20,6 +20,15 @@ use crate::{
     },
     tracker::{EventType, TrackEvent, track_event, track_external_url, track_internal_url},
 };
+
+/// The deck replaced by its missing cards, to go back to it.
+static REPLACED_DECK: GlobalSignal<Option<ReplacedDeck>> = Signal::global(|| None);
+
+struct ReplacedDeck {
+    deck: DeckOrPile,
+    /// The name of the missing cards: they are still the current pile while it has this name.
+    missing_name: Option<String>,
+}
 
 /// What makes two cards the same for play: the card number, or the color for cheers.
 fn play_key(card: &CommonCard, db: &CardsDatabase) -> String {
@@ -116,8 +125,6 @@ pub fn MissingCards(
     // empty when no collection is selected
     let mut collection_id = use_persisted(Some("missing_cards.collection".into()), String::new);
     let mut exact_printing = use_persisted(Some("missing_cards.exact_printing".into()), || false);
-    // the missing cards last used as the current pile
-    let mut used_pile = use_signal(|| None::<DeckOrPile>);
 
     let collections = use_resource(move || {
         // this page stays mounted while the user saves a collection on another one
@@ -142,6 +149,15 @@ pub fn MissingCards(
         )))
     });
 
+    // the page can open without prices, e.g. when the deck was still empty
+    use_effect(move || {
+        let is_shown = *CURRENT_PAGE.read() == Page::Export;
+        let has_missing = missing.read().as_ref().is_some_and(|m| !m.is_empty());
+        if is_shown && has_missing && !*has_prices.read() && !*loading.peek() {
+            load_prices.call(());
+        }
+    });
+
     // display order, used for popup navigation
     let mut nav_cards: CardNavList = use_signal(Vec::new);
     use_context_provider(|| nav_cards);
@@ -160,11 +176,7 @@ pub fn MissingCards(
 
     let select_collection = move |event: Event<FormData>| {
         collection_id.set(event.value());
-        used_pile.set(None);
         if !event.value().is_empty() {
-            if !*has_prices.peek() && !*loading.peek() {
-                load_prices.call(());
-            }
             track("Compare with a collection");
         }
     };
@@ -187,13 +199,25 @@ pub fn MissingCards(
         let Some(pile) = missing.peek().clone() else {
             return;
         };
-        // only the deck is auto-saved, so it can still be loaded back
-        AUTO_SAVE_DECK.write().replace(common_deck.peek().clone());
-        common_deck.set(pile.clone());
-        used_pile.set(Some(pile));
+        let deck = common_deck.peek().clone();
+        // only the deck is auto-saved, so it can still be loaded back after a reload
+        auto_save_now(&deck, &db.peek());
+        *REPLACED_DECK.write() = Some(ReplacedDeck {
+            deck,
+            missing_name: pile.name().clone(),
+        });
+        common_deck.set(pile);
         // the missing cards are not to be compared with the same collection again
         collection_id.set(String::new());
         track("Use as a pile of cards");
+    };
+
+    let go_back = move |_| {
+        let replaced = REPLACED_DECK.write().take();
+        if let Some(replaced) = replaced {
+            common_deck.set(replaced.deck);
+            track("Go back to the deck");
+        }
     };
 
     let deck_kind = match *common_deck.read() {
@@ -211,7 +235,7 @@ pub fn MissingCards(
         },
         Some(Ok(collections)) if collections.is_empty() => rsx! {
             div { class: "notification",
-                "No saved collection yet. Import or build your collection as a pile of cards, then save it in "
+                "No saved collection yet. Import your card list (CSV), or check \"It's a pile of cards\" in Edit deck and add your cards. Then save it in "
                 a {
                     href: "#",
                     role: "button",
@@ -252,6 +276,7 @@ pub fn MissingCards(
                     }
                 }
             }
+            if missing.read().is_some() {
             div { class: "field",
                 div { class: "control",
                     label { class: "checkbox",
@@ -260,9 +285,10 @@ pub fn MissingCards(
                             checked: *exact_printing.read(),
                             onclick: move |_| exact_printing.toggle(),
                         }
-                        " Only count the exact printings"
+                        " Only count the same art and rarity"
                     }
                 }
+            }
             }
         },
     };
@@ -272,7 +298,7 @@ pub fn MissingCards(
         if missing.is_empty() {
             return rsx! {
                 div { class: "notification is-success is-light",
-                    "Nothing is missing: this collection has every card of the {deck_kind}."
+                    "You already have every card in this {deck_kind}!"
                 }
             };
         }
@@ -288,7 +314,8 @@ pub fn MissingCards(
                 .is_some()
         });
         let unpriced = unpriced.iter().map(|card| card.amount).sum::<u32>();
-        let price = if priced.is_empty() {
+        let has_prices = *has_prices.read();
+        let price = if priced.is_empty() || !has_prices {
             "unknown".to_string()
         } else {
             missing.price_display(&db_ref, &prices, service, free_basic_cheers)
@@ -304,12 +331,12 @@ pub fn MissingCards(
             div { class: "block",
                 p { class: "has-text-weight-semibold", "Missing: {count_cards(copies)}" }
                 p { "Price: {price}" }
-                if unpriced > 0 && !*loading.read() {
+                if unpriced > 0 && has_prices {
                     p { class: "help is-warning",
-                        "{count_cards(unpriced)} without a price on {service.name()}, not counted in the total."
+                        "{service.name()} has no price for {count_cards(unpriced)}, not counted in the total."
                     }
                 }
-                p { class: "help", "Prices are for the printings in your {deck_kind}." }
+                p { class: "help", "Prices are for the card versions in your {deck_kind}." }
             }
             div {
                 class: "block is-flex is-flex-wrap-wrap",
@@ -328,6 +355,8 @@ pub fn MissingCards(
                     }
                 }
             }
+            // only free basic cheers are missing otherwise
+            if !on_tcgplayer.is_empty() || not_on_tcgplayer > 0 {
             div { class: "field",
                 div { class: "control",
                     button {
@@ -338,47 +367,61 @@ pub fn MissingCards(
                         span { class: "icon",
                             i { class: "fa-solid fa-external-link" }
                         }
-                        span { "Mass Entry for missing cards" }
+                        span { "Buy missing cards (TCGplayer Mass Entry)" }
                     }
                 }
                 if not_on_tcgplayer > 0 {
                     p { class: "help is-warning",
-                        "{count_cards(not_on_tcgplayer)} missing from TCGplayer, not included in the mass entry."
+                        "TCGplayer doesn't have {count_cards(not_on_tcgplayer)}, not included in the mass entry."
                     }
                 }
+            }
             }
             div { class: "field",
                 div { class: "control",
                     button {
                         r#type: "button",
                         class: "button",
-                        // the deck is in use while the prices load
-                        disabled: *loading.read(),
                         onclick: use_as_pile,
                         span { class: "icon",
                             i { class: "fa-solid fa-layer-group" }
                         }
-                        span { "Use missing cards as a pile" }
+                        span { "Switch to missing cards" }
                     }
                 }
                 p { class: "help",
-                    "Replaces your {deck_kind}, to export or print only the missing cards. Your {deck_kind} stays in Save/Load as the auto-saved {deck_kind}."
+                    "Shows the missing cards instead of your {deck_kind}, so you can export or print just those. You can go back after."
                 }
             }
         }
     });
 
-    let is_used = used_pile.read().as_ref() == Some(&*common_deck.read());
+    let replaced_deck = REPLACED_DECK.read();
+    let replaced_kind = replaced_deck
+        .as_ref()
+        .filter(|replaced| replaced.missing_name == *common_deck.read().name())
+        .map(|replaced| match replaced.deck {
+            DeckOrPile::Deck(_) => "deck",
+            DeckOrPile::Pile(_) => "pile",
+        });
 
     rsx! {
         div { class: "block", style: "margin-top: 1.5rem;",
             h3 { class: "subtitle mb-3", "What am I missing?" }
-            {picker}
-            if is_used {
+            if let Some(kind) = replaced_kind {
                 div { class: "notification is-success is-light",
-                    "The missing cards are now your current pile. Load the auto-saved one in Save/Load to go back."
+                    p { class: "mb-3",
+                        "You are now seeing only the missing cards. Pick an export format above to export or print them."
+                    }
+                    button { r#type: "button", class: "button", onclick: go_back,
+                        span { class: "icon",
+                            i { class: "fa-solid fa-arrow-left" }
+                        }
+                        span { "Back to my {kind}" }
+                    }
                 }
             }
+            {picker}
             {result}
         }
     }

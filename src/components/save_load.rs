@@ -300,6 +300,12 @@ fn auto_save_deck(save: &SaveData) -> Option<()> {
     Some(())
 }
 
+/// Auto-saves the deck right away, without waiting for the last edit.
+pub fn auto_save_now(deck: &DeckOrPile, db: &CardsDatabase) {
+    auto_save_deck(&SaveData::from_deck_or_pile(deck.clone(), db));
+    AUTO_SAVE_DECK.write().replace(deck.clone());
+}
+
 fn delete_auto_saved_deck() -> Option<()> {
     let ls = window().local_storage().unwrap().unwrap();
     ls.remove_item(AUTO_SAVE_KEY).unwrap();

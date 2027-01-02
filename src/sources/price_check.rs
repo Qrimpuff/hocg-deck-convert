@@ -90,17 +90,14 @@ fn is_fresh(cache_time: Timestamp) -> bool {
     Timestamp::now().duration_since(cache_time) <= SignedDuration::from_hours(1)
 }
 
-async fn price_check(
+/// Whether some prices of the deck are missing from the cache, or too old.
+fn needs_prices(
     deck: &DeckOrPile,
     db: &CardsDatabase,
     prices: &PriceCache,
     service: PriceCheckService,
-) -> Result<PriceCache, Box<dyn Error>> {
-    debug!("price check");
-
-    // read price from cache
-    let need_prices = deck
-        .all_cards()
+) -> bool {
+    deck.all_cards()
         // check price for all versions
         .flat_map(|c| c.alt_cards(db).into_iter())
         .filter(|c| {
@@ -117,8 +114,20 @@ async fn price_check(
             c.price_cache(db, prices, service)
                 .map(|(_, (cache_time, _))| !is_fresh(*cache_time))
                 .unwrap_or(true)
-        });
-    if !need_prices {
+        })
+}
+
+/// The signals are not borrowed during the download, so they can change in the meantime.
+async fn price_check(
+    deck: Signal<DeckOrPile>,
+    db: Signal<CardsDatabase>,
+    prices: Signal<PriceCache>,
+    service: PriceCheckService,
+) -> Result<PriceCache, Box<dyn Error>> {
+    debug!("price check");
+
+    // read price from cache
+    if !needs_prices(&deck.peek(), &db.peek(), &prices.peek(), service) {
         return Ok(PriceCache::new());
     }
 
@@ -139,6 +148,7 @@ async fn price_check(
 
     // it contains all the prices
     let prices: PriceCache = db
+        .peek()
         .values()
         .flat_map(|c| &c.illustrations)
         .cartesian_product([Yuyutei, TcgPlayer])
@@ -474,18 +484,11 @@ pub fn Export(
     });
 
     let price_check = move || async move {
-        let common_deck = common_deck.read();
-
         *loading.write() = true;
         *deck_error.write() = String::new();
 
-        let price_check = price_check(
-            &common_deck,
-            &db.read(),
-            &prices.read(),
-            *price_service.read(),
-        )
-        .await;
+        let service = *price_service.peek();
+        let price_check = price_check(common_deck, db, prices, service).await;
         match price_check {
             Ok(price_check) => {
                 prices.write().extend(price_check);
