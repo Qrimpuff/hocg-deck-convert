@@ -676,6 +676,12 @@ fn to_import(found: &[FoundCard], (w, h): (u32, u32), db: &CardsDatabase) -> Pic
     let all_upright = found.iter().all(|f| f.angle == 0.0);
     let cheer_has_labels =
         has_labels || (all_upright && cheer_total > 0 && cheer_labelled * 2 >= cheer_total);
+    // the oshis of a card list have a label like its other cards (a deck can show its oshi twice)
+    let mut oshis = cards.iter().filter(|c| is_oshi(c)).map(|c| &c.card_number);
+    let first_oshi = oshis.next();
+    let (oshi_labelled, oshi_total) = count_labelled(&is_oshi);
+    let oshis_have_labels =
+        has_labels && oshi_labelled * 2 >= oshi_total && oshis.any(|o| Some(o) != first_oshi);
     let (w, h) = (w as f32, h as f32);
     let in_percent =
         |[x, y, rw, rh]: [f32; 4]| [x / w * 100.0, y / h * 100.0, rw / w * 100.0, rh / h * 100.0];
@@ -686,13 +692,13 @@ fn to_import(found: &[FoundCard], (w, h): (u32, u32), db: &CardsDatabase) -> Pic
             // a deck has one oshi (its label can be its life, or nothing), and without labels,
             // each copy is shown, or stacked under the card (what is read as a label is something
             // else, e.g. in an art)
-            let is_oshi = is_oshi(&card);
+            let is_alone = is_oshi(&card) && !oshis_have_labels;
             let section_labelled = if is_cheer(&card) {
                 cheer_has_labels
             } else {
                 has_labels
             };
-            if is_oshi {
+            if is_alone {
                 card.amount = 1;
             } else if !section_labelled {
                 // (more copies than a deck can have are a miscount, but the photo can be older than
@@ -708,7 +714,7 @@ fn to_import(found: &[FoundCard], (w, h): (u32, u32), db: &CardsDatabase) -> Pic
                 area: in_percent(area),
                 angle,
                 card,
-                unsure: section_labelled && f.amount.is_none() && !is_oshi,
+                unsure: section_labelled && f.amount.is_none() && !is_alone,
                 uncertain: f.uncertain,
             }
         })
@@ -1673,6 +1679,49 @@ mod tests {
             panic!("expected deck");
         };
         assert_eq!(photo_deck.cheer_deck[0].amount, 1);
+    }
+
+    #[test]
+    fn labels_of_the_oshis_of_a_card_list_are_kept() {
+        let db = fixture_db();
+        let amounts = |cards: &[FoundCard]| -> Vec<(u32, bool)> {
+            let cards = to_import(cards, (100, 100), &db).cards;
+            cards.iter().map(|c| (c.card.amount, c.unsure)).collect()
+        };
+        // a card list: one of its oshis has a label that can't be read
+        let list = [
+            found("hYS01-001", 0, Some(3)),
+            found("hBP01-007", 0, None),
+            found("hBP01-021", 0, Some(4)),
+        ];
+        assert_eq!(amounts(&list), [(3, false), (1, true), (4, false)]);
+        // a deck has one oshi, whatever is next to it
+        let deck = [
+            found("hYS01-001", 0, Some(5)),
+            found("hBP01-021", 0, Some(4)),
+        ];
+        assert_eq!(amounts(&deck), [(1, false), (4, false)]);
+        // (it can be shown twice)
+        let twice = [
+            found("hYS01-001", 0, None),
+            found("hYS01-001", 0, Some(1)),
+            found("hBP01-021", 0, Some(4)),
+        ];
+        assert_eq!(amounts(&twice), [(1, false), (1, false), (4, false)]);
+        // two decks, with labels on the other cards only
+        let decks = [
+            found("hYS01-001", 0, None),
+            found("hBP01-007", 0, None),
+            found("hBP01-021", 0, Some(4)),
+        ];
+        assert_eq!(amounts(&decks), [(1, false), (1, false), (4, false)]);
+        // the oshis of cards without labels
+        let cards = [
+            found("hYS01-001", 0, Some(5)),
+            found("hBP01-007", 0, None),
+            found("hBP01-021", 0, None),
+        ];
+        assert_eq!(amounts(&cards), [(1, false), (1, false), (1, false)]);
     }
 
     #[test]

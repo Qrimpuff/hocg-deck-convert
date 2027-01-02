@@ -3,6 +3,7 @@
 
 use crate::matcher::Found;
 use crate::rect::Rect;
+use std::ops::RangeInclusive;
 
 /// Windows of the size of a card (`w` x `h`, at angle `a`) across the picture, a `step` of a card
 /// apart (farther when there would be more than `max`), allowing cards to extend past the picture
@@ -172,6 +173,29 @@ fn pitch(positions: &[f32], size: f32) -> Option<f32> {
         .max_by(f32::total_cmp)
 }
 
+/// The other places of a grid with this step, that has cards of this size at these `values` (in
+/// order): between them, and out of them up to the `limit` of the picture.
+fn places_along(values: &[f32], step: f32, size: f32, limit: f32) -> Vec<f32> {
+    let mut places = vec![];
+    let (first, last) = (values[0], values[values.len() - 1]);
+    let mut v = first - step;
+    while v >= -size * 0.05 {
+        places.push(v);
+        v -= step;
+    }
+    // fill the gaps between known positions too
+    for pair in values.windows(2) {
+        let n = ((pair[1] - pair[0]) / step).round().max(1.0) as usize;
+        places.extend((1..n).map(|i| pair[0] + (pair[1] - pair[0]) * i as f32 / n as f32));
+    }
+    let mut v = last + step;
+    while v + size <= limit + size * 0.05 {
+        places.push(v);
+        v += step;
+    }
+    places
+}
+
 /// The places of a row under the ones of the sections of a deck list (with these tops, of cards of
 /// this height): the sections are farther apart than their rows, that have the same step.
 fn under_rows(tops: &[f32], h: f32) -> Vec<f32> {
@@ -249,6 +273,68 @@ fn is_list(cards: &[&Found], (w, h): (f32, f32)) -> bool {
             .all(|c| (center(c[0]) - center(c[1])).abs() <= w * 0.06 && c[1].y - c[0].y >= h)
 }
 
+/// A row tells that the cards are in a deck list with at least this many of them, the same distance
+/// apart. (centers this much off at most, in card sizes: cards laid by hand are more)
+const ROW: usize = 4;
+const IN_ROW: f32 = 0.04;
+
+/// The places of a row of a deck list.
+struct Row {
+    top: f32,
+    /// the left sides of its places across the picture, and the part of the picture its cards are in
+    lefts: Vec<f32>,
+    range: RangeInclusive<f32>,
+    cards: usize,
+}
+
+/// The rows of the cards (`w` x `h`), when most of them are in rows with the same step: a deck list
+/// with too few cards to tell its columns, or with rows that don't start at the same place, e.g. next
+/// to a large oshi.
+fn even_rows(cards: &[&Found], (w, h): (f32, f32), width: f32) -> Option<Vec<Row>> {
+    let mut centers: Vec<(f32, f32)> = (cards.iter())
+        .map(|f| (f.rect.x + f.rect.w / 2.0, f.rect.y + f.rect.h / 2.0))
+        .collect();
+    centers.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut rows: Vec<Vec<(f32, f32)>> = vec![];
+    for center in centers {
+        match rows.last_mut() {
+            Some(row) if center.1 - row[row.len() - 1].1 <= h * IN_ROW => row.push(center),
+            _ => rows.push(vec![center]),
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let longest = rows.iter().max_by_key(|row| row.len())?;
+    let xs: Vec<f32> = longest.iter().map(|c| c.0).collect();
+    let step = pitch(&xs, w).filter(|_| xs.len() >= ROW)?;
+    let is_even = |row: &&Vec<(f32, f32)>| {
+        let off = |d: f32| (d - (d / step).round().max(1.0) * step).abs();
+        row.len() >= 2 && (row.windows(2)).all(|c| off(c[1].0 - c[0].0) <= w * IN_ROW * 2.0)
+    };
+    let even: usize = rows.iter().filter(is_even).map(Vec::len).sum();
+    if !is_even(&longest) || even * 5 < cards.len() * 4 {
+        return None;
+    }
+    // (more exactly, along the whole row)
+    let along = xs[xs.len() - 1] - xs[0];
+    let step = along / (along / step).round();
+    let row = |row: &Vec<(f32, f32)>| {
+        let mut lefts: Vec<f32> = row.iter().map(|c| c.0 - w / 2.0).collect();
+        let (first, last) = (lefts[0], lefts[lefts.len() - 1]);
+        lefts.extend(places_along(&lefts, step, w, width));
+        lefts.sort_by(f32::total_cmp);
+        let y = row.iter().map(|c| c.1).sum::<f32>() / row.len() as f32;
+        Row {
+            top: y - h / 2.0,
+            lefts,
+            range: first - w * 0.08..=last + w * 0.08,
+            cards: row.len(),
+        }
+    };
+    Some(rows.iter().map(row).collect())
+}
+
 /// Places of a grid of cards of the same size as the cards found with confidence.
 /// `true` with the places between cards in regular columns, `false` with the others (that
 /// extend the grid, or between cards that are not in a grid). Also if there are columns (fewer
@@ -295,6 +381,23 @@ pub fn grid_hypotheses(
                 columns = true;
             }
         }
+        // (or only its rows)
+        let even = (screenshot && !columns).then(|| even_rows(&cards, (w, h), width));
+        let mut even = even.flatten().unwrap_or_default();
+        // (a known column tells where a place is better than the step from the cards of its row)
+        for left in even.iter_mut().flat_map(|row| &mut row.lefts) {
+            if let Some(x) = xs.iter().find(|x| (*x - *left).abs() <= w * 0.08) {
+                *left = *x;
+            }
+        }
+        if let Some(longest) = even.iter().max_by_key(|row| row.cards) {
+            // (the other rows can be the ones of another deck next to it, in any of the columns)
+            let lefts = &longest.lefts;
+            xs.retain(|x| lefts.iter().all(|left| (x - left).abs() > w * 0.08));
+            xs.extend(lefts);
+            xs.sort_by(f32::total_cmp);
+            columns = true;
+        }
         columns |= screenshot && is_list(&cards, (w, h));
         in_columns |= columns;
         // the part of the picture the cards are in, with the columns of a single card
@@ -311,31 +414,16 @@ pub fn grid_hypotheses(
             let Some(step) = pitch(values, size) else {
                 continue;
             };
-            let mut extra = vec![];
-            let (first, last) = (values[0], values[values.len() - 1]);
-            let mut v = first - step;
-            while v >= -size * 0.05 {
-                extra.push(v);
-                v -= step;
-            }
-            // fill the gaps between known positions too
-            for pair in values.windows(2) {
-                let n = ((pair[1] - pair[0]) / step).round().max(1.0) as usize;
-                extra.extend((1..n).map(|i| pair[0] + (pair[1] - pair[0]) * i as f32 / n as f32));
-            }
-            let mut v = last + step;
-            while v + size <= limit + size * 0.05 {
-                extra.push(v);
-                v += step;
-            }
-            values.extend(extra);
+            values.extend(places_along(values, step, size, limit));
         }
         // (the last row of a section can have a single card)
         let under = if columns { under_rows(&ys, h) } else { vec![] };
         let rows = (ys.iter().map(|&y| (y, columns && y_range.contains(&y))))
             .chain(under.into_iter().chain(over).map(|y| (y, false)));
         for (y, between) in rows {
-            for &x in &xs {
+            let even = even.iter().find(|row| (row.top - y).abs() <= h * 0.1);
+            let (lefts, x_range) = even.map_or((&xs, &x_range), |row| (&row.lefts, &row.range));
+            for &x in lefts {
                 out.push((Rect::upright(x, y, w, h), between && x_range.contains(&x)));
             }
         }
@@ -500,6 +588,32 @@ mod tests {
         };
         assert_eq!(at(360.0, 160.0), Some(true));
         assert_eq!(at(480.0, 160.0), Some(false));
+    }
+
+    #[test]
+    fn even_rows_tell_a_deck_list_with_few_cards() {
+        // a row of 6 cards and the start of another one, under cheers next to the oshi
+        let at = |x: f32, y: f32| found(Rect::upright(x, y, 100.0, 140.0));
+        let mut cards: Vec<Found> = (0..8)
+            .map(|i| at((i % 6) as f32 * 110.0, 250.0 + (i / 6) as f32 * 160.0))
+            .chain([at(183.0, 50.0), at(293.0, 50.0)])
+            .collect();
+        let (grid, in_columns) = places(&cards, true);
+        assert!(in_columns);
+        // the next card of the second row, and a third cheer: each row has its own places
+        for (x, y) in [(220.0, 410.0), (403.0, 50.0)] {
+            let place = Rect::upright(x, y, 100.0, 140.0);
+            assert!(grid.iter().any(|(r, _)| r.iou(&place) > 0.95));
+        }
+        let in_line = |x: f32| ((x - 183.0) / 110.0).fract().abs() < 0.01;
+        assert!(grid.iter().all(|(r, _)| r.y != 50.0 || in_line(r.x)));
+        // (it can be a photo)
+        assert!(!places(&cards, false).1);
+        // cards laid by hand are not as even
+        for (i, card) in cards.iter_mut().enumerate() {
+            card.rect.x += [0.0, 11.0, -9.0, 6.0, -12.0][i % 5];
+        }
+        assert!(!places(&cards, true).1);
     }
 
     #[test]
