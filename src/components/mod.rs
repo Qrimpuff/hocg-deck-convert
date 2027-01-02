@@ -7,4 +7,5 @@ pub mod deck_validation;
 pub mod modal_popup;
 pub mod price_history;
 pub mod save_load;
+pub mod search_terms;
 pub mod tooltip;

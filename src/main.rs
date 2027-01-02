@@ -523,6 +523,7 @@ fn Form() -> Element {
                                 Some(DeckType::TabletopSim) => ImageOptions::deck_log(),
                                 Some(DeckType::HoloBuri) => ImageOptions::holodelta(),
                                 Some(DeckType::Csv) => ImageOptions::card_details(),
+                                Some(DeckType::TextList) => ImageOptions::card_details(),
                                 Some(DeckType::Picture) => ImageOptions::card_details(),
                                 Some(DeckType::OshiPocket) => ImageOptions::holodelta(),
                                 _ => ImageOptions::holodelta(),
@@ -622,6 +623,7 @@ pub fn ImportPage() -> Element {
                                 "oshipocket" => ImageOptions::holodelta(),
                                 "hocg_tts" => ImageOptions::deck_log(),
                                 "csv" => ImageOptions::card_details(),
+                                "text_list" => ImageOptions::card_details(),
                                 "picture" => ImageOptions::card_details(),
                                 _ => ImageOptions::holodelta(),
                             };
@@ -633,6 +635,7 @@ pub fn ImportPage() -> Element {
                                 "oshipocket" => Some(DeckType::OshiPocket),
                                 "hocg_tts" => Some(DeckType::TabletopSim),
                                 "csv" => Some(DeckType::Csv),
+                                "text_list" => Some(DeckType::TextList),
                                 "picture" => Some(DeckType::Picture),
                                 "unknown" => Some(DeckType::Unknown),
                                 _ => None,
@@ -657,6 +660,11 @@ pub fn ImportPage() -> Element {
                             value: "csv",
                             selected: *import_format.read() == Some(DeckType::Csv),
                             "Card list (CSV)"
+                        }
+                        option {
+                            value: "text_list",
+                            selected: *import_format.read() == Some(DeckType::TextList),
+                            "Card list (written by hand)"
                         }
                         option {
                             value: "picture",
@@ -709,6 +717,13 @@ pub fn ImportPage() -> Element {
             }
             if *import_format.read() == Some(DeckType::Csv) {
                 csv::Import {
+                    common_deck: COMMON_DECK.signal(),
+                    db: CARDS_DB.signal(),
+                    products: PRODUCTS_DB.signal(),
+                }
+            }
+            if *import_format.read() == Some(DeckType::TextList) {
+                text_list::Import {
                     common_deck: COMMON_DECK.signal(),
                     db: CARDS_DB.signal(),
                     products: PRODUCTS_DB.signal(),
