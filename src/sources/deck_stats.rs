@@ -339,6 +339,8 @@ pub fn Export(
         DeckOrPile::Deck(deck) => DeckStats::new(deck, &db.read()),
         DeckOrPile::Pile(_) => DeckStats::default(),
     });
+    // the specific cards to start with, also highlighted in the test hands
+    let picked_numbers = use_signal(Vec::<String>::new);
 
     // everything would be unknown until the cards are loaded
     if db.read().is_empty() {
@@ -346,7 +348,9 @@ pub fn Export(
     }
     if matches!(*common_deck.read(), DeckOrPile::Pile(_)) {
         return rsx! {
-            p { "A pile of cards has no main deck or cheer deck. Uncheck \"It's a pile of cards\" in Edit deck to see deck stats." }
+            p {
+                "A pile of cards has no main deck or cheer deck. Uncheck \"It's a pile of cards\" in Edit deck to see deck stats."
+            }
         };
     }
     if common_deck.read().is_empty() {
@@ -363,12 +367,14 @@ pub fn Export(
                 StartingHand {
                     no_debut: chance,
                     stats: stats.clone(),
+                    picked_numbers,
                     card_lang,
                     image_options,
                     db,
                     common_deck,
                 }
                 TestHands {
+                    picked_numbers,
                     card_lang,
                     image_options,
                     db,
@@ -392,6 +398,7 @@ pub fn Export(
 fn StartingHand(
     no_debut: f64,
     stats: DeckStats,
+    mut picked_numbers: Signal<Vec<String>>,
     card_lang: Signal<CardLanguage>,
     image_options: Signal<ImageOptions>,
     db: Signal<CardsDatabase>,
@@ -402,7 +409,6 @@ fn StartingHand(
         DeckOrPile::Pile(_) => vec![],
     });
     let mut show_cards = use_signal(|| false);
-    let mut picked_numbers = use_signal(Vec::<String>::new);
     let mut toggle_card = move |card_number: String| {
         let mut numbers = picked_numbers.write();
         if let Some(idx) = numbers.iter().position(|number| *number == card_number) {
@@ -479,50 +485,53 @@ fn StartingHand(
                     }
                 }
                 if *show_cards.read() {
-                div {
-                    class: "hand-odds-cards",
-                    class: if !picked.is_empty() { "has-picked" },
-                    for card in cards.iter().cloned() {
-                        button {
-                            key: "{card.card_number}",
-                            r#type: "button",
-                            class: "hand-odds-card",
-                            class: if is_picked(&card) { "is-picked" },
-                            title: card_name(&card, *card_lang.read(), &db_read),
-                            "aria-pressed": is_picked(&card),
-                            onclick: {
-                                let card_number = card.card_number.clone();
-                                move |_| toggle_card(card_number.clone())
-                            },
-                            CardImg {
-                                img: CardImageSource::new(
-                                    Some(&card),
-                                    card.image_path(&db_read, *card_lang.read(), *image_options.read()),
-                                    CardType::Main,
-                                    &db_read,
-                                ),
+                    div {
+                        class: "hand-odds-cards",
+                        class: if !picked.is_empty() { "has-picked" },
+                        for card in cards.iter().cloned() {
+                            button {
+                                key: "{card.card_number}",
+                                r#type: "button",
+                                class: "hand-odds-card",
+                                class: if is_picked(&card) { "is-picked" },
+                                title: card_name(&card, *card_lang.read(), &db_read),
+                                "aria-pressed": is_picked(&card),
+                                onclick: {
+                                    let card_number = card.card_number.clone();
+                                    move |_| toggle_card(card_number.clone())
+                                },
+                                CardImg {
+                                    img: CardImageSource::new(
+                                        Some(&card),
+                                        card.image_path(&db_read, *card_lang.read(), *image_options.read()),
+                                        CardType::Main,
+                                        &db_read,
+                                    ),
+                                }
+                                if is_picked(&card) {
+                                    PickedStar {}
+                                }
+                                span { class: "hand-odds-copies", "{card.amount}" }
                             }
-                            span { class: "hand-odds-copies", "{card.amount}" }
                         }
                     }
-                }
-                match picked.as_slice() {
-                    [] => rsx! {
-                        p { class: "deck-stats-note", "Pick the cards you want to start with." }
-                    },
-                    [_] => rsx! {
-                        OddsRow { label: "This card", chance: stats.any_card_chance(&picked) }
-                    },
-                    _ => rsx! {
-                        OddsRow { label: "Any of them", chance: stats.any_card_chance(&picked) }
-                        OddsRow { label: "All of them", chance: stats.all_cards_chance(&picked) }
-                    },
-                }
-                if !picked.is_empty() {
-                    p { class: "deck-stats-note",
-                        "These odds only count hands with a Debut, since you need one to start."
+                    match picked.as_slice() {
+                        [] => rsx! {
+                            p { class: "deck-stats-note", "Pick the cards you want to start with." }
+                        },
+                        [_] => rsx! {
+                            OddsRow { label: "This card", chance: stats.any_card_chance(&picked) }
+                        },
+                        _ => rsx! {
+                            OddsRow { label: "Any of them", chance: stats.any_card_chance(&picked) }
+                            OddsRow { label: "All of them", chance: stats.all_cards_chance(&picked) }
+                        },
                     }
-                }
+                    if !picked.is_empty() {
+                        p { class: "deck-stats-note",
+                            "These odds only count hands with a Debut, since you need one to start."
+                        }
+                    }
                 }
             }
 
@@ -536,6 +545,19 @@ fn StartingHand(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Marks a specific card, the same way in the card picker and in the test hands.
+#[component]
+fn PickedStar() -> Element {
+    rsx! {
+        span {
+            class: "picked-star",
+            role: "img",
+            "aria-label": "Specific card",
+            i { class: "fa-solid fa-star" }
         }
     }
 }
@@ -601,7 +623,7 @@ fn LevelBars(stats: DeckStats) -> Element {
                 span { class: "deck-stats-note", "{cards_text(stats.main_deck)}" }
             }
             div { class: "deck-stats-levels",
-                for (label , (cards , special) , special_name) in rows {
+                for (label, (cards, special), special_name) in rows {
                     div {
                         key: "{label}",
                         class: "deck-stats-level",
@@ -621,7 +643,10 @@ fn LevelBars(stats: DeckStats) -> Element {
                         div { class: "deck-stats-count", "{cards}" }
                         if special > 0 {
                             div { class: "deck-stats-special deck-stats-note",
-                                span { class: "deck-stats-swatch", "aria-hidden": "true" }
+                                span {
+                                    class: "deck-stats-swatch",
+                                    "aria-hidden": "true",
+                                }
                                 "{special} {special_name}"
                             }
                         }
@@ -649,13 +674,15 @@ fn ColorBars(stats: DeckStats) -> Element {
                     span { class: "deck-stats-colors-left", "Holomem" }
                     span { class: "deck-stats-colors-right", "Cheers" }
                 }
-                for (color , count) in stats.colors.iter() {
+                for (color, count) in stats.colors.iter() {
                     div {
                         key: "{color:?}",
                         class: "deck-stats-color",
                         style: "--bar-color: {bar_color(*color)}",
                         span { class: "deck-stats-count", "{count.holomem}" }
-                        div { class: "deck-stats-bar is-left", "aria-hidden": "true",
+                        div {
+                            class: "deck-stats-bar is-left",
+                            "aria-hidden": "true",
                             if count.holomem > 0 {
                                 span { width: "{bar_width(count.holomem, max)}%" }
                             }
@@ -692,6 +719,7 @@ fn ColorBars(stats: DeckStats) -> Element {
 
 #[component]
 fn TestHands(
+    picked_numbers: Signal<Vec<String>>,
     card_lang: Signal<CardLanguage>,
     image_options: Signal<ImageOptions>,
     db: Signal<CardsDatabase>,
@@ -761,6 +789,8 @@ fn TestHands(
         track("Card details");
     };
 
+    let is_picked = |card: &CommonCard| picked_numbers.read().contains(&card.card_number);
+
     let hand = hand.read();
     let step = hand.as_ref().map(|hand| hand.next_step(&db.read()));
     let can_redraw = matches!(
@@ -776,12 +806,13 @@ fn TestHands(
                     mandatory_redraws: hand.mandatory_redraws,
                 }
                 div { class: "test-hand-cards",
-                    for (idx , card) in hand.cards.iter().cloned().enumerate() {
+                    for (idx, card) in hand.cards.iter().cloned().enumerate() {
                         button {
                             key: "{deals}-{idx}",
                             r#type: "button",
                             class: "test-hand-card",
                             class: if is_debut(&card, &db.read()) { "is-debut" },
+                            class: if is_picked(&card) { "is-picked" },
                             style: "--card: {idx}",
                             title: "Show card details for {card.card_number}",
                             onclick: {
@@ -797,19 +828,29 @@ fn TestHands(
                                 ),
                                 eager: true,
                             }
+                            if is_picked(&card) {
+                                PickedStar {}
+                            }
                         }
                     }
                 }
-                p { class: "test-hand-step", "aria-live": "polite", {step_text(hand, step, &db.read())} }
+                p { class: "test-hand-step", "aria-live": "polite",
+                    {step_text(hand, step, &db.read())}
+                }
             } else {
                 // face-down cards, in the same place as the hand
-                div { class: "test-hand-cards is-face-down", "aria-hidden": "true",
+                div {
+                    class: "test-hand-cards is-face-down",
+                    "aria-hidden": "true",
                     for idx in 0..HAND_SIZE {
                         div {
                             key: "back-{idx}",
                             class: "test-hand-card",
                             style: "--card: {idx}",
-                            img { src: "/hocg-deck-convert/assets/card-back.webp", alt: "" }
+                            img {
+                                src: "/hocg-deck-convert/assets/card-back.webp",
+                                alt: "",
+                            }
                         }
                     }
                 }
