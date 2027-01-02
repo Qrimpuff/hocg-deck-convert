@@ -228,7 +228,7 @@ impl SavePileOfCards {
         }
     }
 
-    fn to_pile_of_cards(&self, db: &CardsDatabase) -> PileOfCards {
+    pub fn to_pile_of_cards(&self, db: &CardsDatabase) -> PileOfCards {
         let cards = self
             .cards
             .iter()
@@ -300,6 +300,12 @@ fn auto_save_deck(save: &SaveData) -> Option<()> {
     Some(())
 }
 
+/// Auto-saves the deck right away, without waiting for the last edit.
+pub fn auto_save_now(deck: &DeckOrPile, db: &CardsDatabase) {
+    auto_save_deck(&SaveData::from_deck_or_pile(deck.clone(), db));
+    AUTO_SAVE_DECK.write().replace(deck.clone());
+}
+
 fn delete_auto_saved_deck() -> Option<()> {
     let ls = window().local_storage().unwrap().unwrap();
     ls.remove_item(AUTO_SAVE_KEY).unwrap();
@@ -353,6 +359,37 @@ async fn list_saved_decks() -> Result<Vec<SavedResult>, String> {
     // sort by save time uuid v7
     values.sort_by_key(|value| Reverse(value.id().to_string()));
     Ok(values)
+}
+
+/// A pile of cards saved by the user, like their collection.
+pub struct SavedPile {
+    pub id: String,
+    pub name: String,
+    pub pile: SavePileOfCards,
+}
+
+impl SavedPile {
+    pub fn card_count(&self) -> u32 {
+        self.pile.cards.iter().map(|card| card.amount).sum()
+    }
+}
+
+/// The saved piles that can be read, latest first. Saved decks are left out.
+pub async fn list_saved_piles() -> Result<Vec<SavedPile>, String> {
+    let piles = list_saved_decks()
+        .await?
+        .into_iter()
+        .filter_map(|save| match save {
+            SavedResult::Ok(SaveData {
+                id,
+                name,
+                deck: SaveDeckOrPile::Pile(pile),
+                ..
+            }) => Some(SavedPile { id, name, pile }),
+            _ => None,
+        })
+        .collect();
+    Ok(piles)
 }
 
 async fn save_deck(save: &SaveData) -> Result<(), String> {
