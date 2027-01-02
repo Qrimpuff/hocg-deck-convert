@@ -1,0 +1,527 @@
+{
+ "then": {
+  "hBP01-104": {
+   "card_number": "hBP01-104",
+   "illustrations": [
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       145
+      ],
+      "en": [
+       18
+      ]
+     },
+     "img_hash": "v2|H32=TJtNm1aVQqSrKJJkkkytT6XKEn+7Oj01JDpsG6marJqsqjLNzDaPu4PMbb6fGe2qo8+Nqh+b6aoxMG248Hjo6vBg4Pg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       184
+      ],
+      "en": [
+       1117
+      ]
+     },
+     "img_hash": "v2|H32=TJtNm1aVAqSrKJJkkkytT6XKUnu7Oi01JCpMP6mKvJqsqjJNzDaPm4fMbb6fmW2mI8+Nqhv66aoxMOm48HjpqvDw4Pg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "SR",
+     "manage_id": {
+      "jp": [
+       841
+      ]
+     },
+     "img_hash": "v2|H32=1FRlJNrqLFZbi1I9wtq3tEqLstA0bJKrqUTdtuskpZK1lJakLF2KJHWipa6a0lXLydpgfWmlqVV1hauWrtBRUlZr6lU"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "S",
+     "manage_id": {
+      "en": [
+       251
+      ]
+     },
+     "img_hash": "v2|H32=TJtNm1aVAqSrqJJkkkytTaVKUn87Oj01JCpIPamarJqsmjLNzDaPm4fMbbqfGe2uI8+Nqju76aoxMO048HjoqvDw4Hg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "img_hash": "v2|H32=UrXLqlW1JA2jDiRVqYqMmY2qzGetJkx1Ky5aH1uaWtlaylZVV8GtqgqGrargeK2q0D+pquDwqaqqwq2qOhjpqurD6Lg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "img_hash": "v2|H32=RKWpqsWlQrmDulJVq0pMx6mqfN+rqlZVOy5WVC8uPlSuqlZVUZGtqgqeraqOz6mqcDypquDwqarqEqmqqsOpqvoC6Ko"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "img_hash": "v2|H32=YKurqlWr0q2LpNTVi6xkNyUyNDMvKlxVjsxMzc3IXBk6OlZVUfGt6go2rSoOT6nq8DGpqg5+6arqgqmq6kjp6uoCqAo"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "img_hash": "v2|H32=cIsrilOrkiWDJNR1iyRMma2LbJkvinR1K2pedw9iXFOMilZVVeGtqg4eraoOfqmq8Aetqr7w6aqqOumq8GCtqg8P4II"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "img_hash": "v2|H32=UourqlWphiWrJJR1qyZk5y2qbJ+pKlxVi2pcVU/KXlk7qlZVVcEtqgo+raqOT62q8DmpqqIe6arq0qmq4EGpqvoa6Dg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "img_hash": "v2|H32=5KmpqqWrEqWT5lJVi2NMce06fB87jlTVOs5WVK9qrHGsKlZVUfEtqgo+raoPz6mq8YOpqnB4qaqqBqmq6sPp6no4qDo"
+    }
+   ]
+  },
+  "hBP05-074": {
+   "card_number": "hBP05-074",
+   "illustrations": [
+    {
+     "card_number": "hBP05-074",
+     "rarity": "C",
+     "manage_id": {
+      "en": [
+       1231
+      ]
+     },
+     "img_hash": "v2|H32=KJmpu1Sn1mbnbqRkq1krkTubUJnLrtts1G5WbjNbZhM2k5JduMllog/eLermhz26T1uNi7C06eoPx42P8PCp6w8f4OE"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       1264
+      ]
+     },
+     "img_hash": "v2|H32=0qqxqpSqoaqrnCtVKlUqVetUdFU2qxSrVKpULlZ8VFUcVTJdB8EtsiMGL7IzQy/izhytrLjw4Wt4eOAr+DjgK/B44Dk"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       1768
+      ],
+      "en": [
+       1702
+      ]
+     },
+     "img_hash": "v2|H32=NrOjKkDliM2Nztzcu5h0M5MzVjMvqxbNyYpMHJs4TDbKJlZVYxyhqmDzjcucty26GFstKrCk6ehPy42uHj7peHh4qKs"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       2567
+      ],
+      "en": [
+       1834
+      ]
+     },
+     "img_hash": "v2|H32=kJ+rqgmVCMVqZVJl0+x2pHe0TpYtFixdb2pkLS2pTauZqlZVIDOx7HgK5cuW5OWqT0utqpa0qepLS6mq4Kdp+g8HrvA"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "S",
+     "manage_id": {
+      "en": [
+       1354
+      ]
+     },
+     "img_hash": "v2|H32=KJmpu1Sn1mbnbqRkq1krkTubUJnLrtts1G5WbjNbZhM2k5JduMllog+eLermhz26T1uNi7C06eoPx42P8PCpyw8P4OE"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "S",
+     "manage_id": {
+      "jp": [
+       1375
+      ]
+     },
+     "img_hash": "v2|H32=0qqxqpSqIaqrnCtVKlUqVetUVFU2q1SrVKpUKlZ8VFUcVTJdB8ktsCMGLaIzQy/izpztuPjw4et4+OAr+HjgK/B44Hk"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       1455
+      ]
+     },
+     "img_hash": "v2|H32=GqnsDMyzNnK2VGxmLd2bLUut04qZbdaWbFO0tHbZCi20rJrV8OpMZI2Vs2hCZSyf1S5JlSqaVqlfUvnqq6VS1Q4rkio"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       2693
+      ]
+     },
+     "img_hash": "v2|H32=NjOjqkDl4M2Nztzcq5gwM/MyVrMrq1bdjYpcHM84XDLKJlZVYxyxqvCmjaucWy2KmLy9rjBk6epPw42KHj7oOHB4Kas"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "img_hash": "v2|H32=lNulsgN3tLZvZKhWVOlrS1ypUWr7pJ5itXZawrdSc6tWWpZGsWlLaSmtSTbJpEkuabJNq+lSabVLqvpQUry1QlqltJI"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "img_hash": "v2|H32=fH2tJVWd1lKXktLaY1I7jWllO0mpZZZpG1N2tWvdabW2LVSWKloeLYuV9WpWjWlLtHqdKnGlNUnpWlm1Lq1p0qSnUjQ"
+    }
+   ]
+  }
+ },
+ "now": {
+  "hBP01-104": {
+   "card_number": "hBP01-104",
+   "illustrations": [
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       145
+      ],
+      "en": [
+       18
+      ]
+     },
+     "img_hash": "v3|H32=TJtNu1aVQqSrKJJkkmytT6XKEn87Oj01JCpMHamarJ6sujJNzDaPu4PMbb6fE+2uY86Nqh/76aoxeG248HDoqvDw4Hg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       2076
+      ],
+      "en": [
+       2010
+      ]
+     },
+     "img_hash": "v3|H32=2qvLqkSlJKWjjiBVqYqsnY2qjGatJlx3Oy46nzufWttaylbVl9mNbkcm7ap4Pi2qAD+p6vD4qejBw62qOT7hi/GB4Pg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       2087
+      ],
+      "en": [
+       2011
+      ]
+     },
+     "img_hash": "v3|H32=rKutqsSpgrmjWkJVqUps5lumGK+5qhxVO04+Rj9mUmQaqFbVM8GNaEc+LbrGZy2reD4t6oDjqejwOKmr28Ph6/kB6Ok"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       2097
+      ],
+      "en": [
+       2012
+      ]
+     },
+     "img_hash": "v3|H32=YqqrqlSrkqWLrNJVqaokFzMyMDcsJlxVjs5MzQzcXhg6OlZVMdmN6EwmLSrPbu2r8PEtqhy+qejwg6kL+LDh6PuCKAs"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       2108
+      ],
+      "en": [
+       2013
+      ]
+     },
+     "img_hash": "v3|H32=YIsrilGrkmWDJNB1rCSMnQybbJ0tinR0emJcdw9TXhuaClZVMNGN60Y2LbrHfK2q8Aetqp/wqao/POno8OCtig+H4Io"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       2118
+      ],
+      "en": [
+       2014
+      ]
+     },
+     "img_hash": "v3|H32=UqvrqkWphjWLLJJ1qSIkty2KKJetqlxVimpcXQ9aWlo7mlZVM8GN6EY+rarPN62q8H6tqjCeqar54Omq8KCpqvkc6Lo"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       2129
+      ],
+      "en": [
+       2015
+      ]
+     },
+     "img_hash": "v3|H32=pKqpqsSpkqWTZlJV6WJEcVI7WI84jjRVO44e1K58lnC2MlbVMcGN6Ew+LTrHZ62r+IMpqjB4qejbQamL+YPh6nw4IDg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "S",
+     "manage_id": {
+      "en": [
+       251
+      ]
+     },
+     "img_hash": "v3|H32=TJtNm1aVAqSrqJJkkkytTaVKUn87Oj01JCpIPamarJqsmjLNzDaPm4fMbbqfGe2uI8+Nqju76aoxMO048HjoqvDw4Hg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "SR",
+     "manage_id": {
+      "jp": [
+       841
+      ]
+     },
+     "img_hash": "v3|H32=1FRlJNrqLFZbi1I9wtq3tEqLstA0bJKrqUTdtuskpZK1lJakLF2KJHWipa6a0lXLydpgfWmlqVV1hauWrtBRUlZr6lU"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       184
+      ],
+      "en": [
+       1117
+      ]
+     },
+     "img_hash": "v3|H32=TJtNm1aVAqSrKJJkkkytT6XKUnu7Oi01JCpMP6mKvJqsqjJNzDaPm4fMbb6fmW2mI8+Nqhv66aoxMOm48HjpqvDw4Pg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       2686
+      ]
+     },
+     "img_hash": "v3|H32=UrHLqkW1JCWjrjBVqYqsva2qjHatLlx1OypaHzuaWttbylZVB9mtrkeGrar4Pi2qMD+t6nDwqaqKgqmquCzpC/nB6Pg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       2687
+      ]
+     },
+     "img_hash": "v3|H32=bKupqsWl0pWDOlJVqUpUR3vmWNe5qhRVOw42Rj9mXpSeqlZVMcmNqEa2rarHpq2q+Dytqpnhqer5EKmqv2np6niB6Ko"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       2688
+      ]
+     },
+     "img_hash": "v3|H32=YqurqlWrktWbrNJVqYwkNzM6MDcsIlxVzspMzY3IXjk7OlZVMdmN6EwmLSqPbu2q8HGtqh8+qeptg6mq9LHp6v6BKAo"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       2689
+      ]
+     },
+     "img_hash": "v3|H32=YIsrilWrkmWDJMB1rCSMnQ2LLJ0tinR0anJMdw9DXhuaClZVOcmN68c2LbrHfK2q8Ietqj/46So/sOmq8GEtyw+P4Is"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       2690
+      ]
+     },
+     "img_hash": "v3|H32=QqvrqkWphjWLLJJ1qSokNy2qOJetKlxVSmpMXS9aWtobilZVMdGN6Ea+raqPL62q8HytqjgPqar0sOmq8Glpqnwb6Gg"
+    },
+    {
+     "card_number": "hBP01-104",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       2691
+      ]
+     },
+     "img_hash": "v3|H32=7Kqpqt2rEsWTpFJV6XBEcVM7WB88jhTXv45G1Y9glnC2KlZVMcmN6Ew+LSrHJq2r+IOpqnh4qeqXg6mL8MPp6n44KDo"
+    }
+   ]
+  },
+  "hBP05-074": {
+   "card_number": "hBP05-074",
+   "illustrations": [
+    {
+     "card_number": "hBP05-074",
+     "rarity": "C",
+     "manage_id": {
+      "en": [
+       1231
+      ]
+     },
+     "img_hash": "v3|H32=KJmpu1Sn1mbnbqRkq1krkTubUJnLrtts1G5WbjNbZhM2k5JduMllog/eLermhz26T1uNi7C06eoPx42P8PCp6w8f4OE"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       1264
+      ]
+     },
+     "img_hash": "v3|H32=0qqzqpSqIaqriCtVKlUKVetUXFUWqxSrVKpULlZcXFU8VXJNB5EtsCMGD6o7Sy/izhztrLjw4et4eOAr+DDgK/B44Hk"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       1768
+      ],
+      "en": [
+       1702
+      ]
+     },
+     "img_hash": "v3|H32=NrOjKkDliM2Nztzcu5h0M5MzVjMvqxbNyYpMHJs4TDbKJlZVYxyhqmDzjcucty26GFstKrCk6ehPy42uHj7peHh4qKs"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "C",
+     "manage_id": {
+      "jp": [
+       2567
+      ],
+      "en": [
+       1834
+      ]
+     },
+     "img_hash": "v3|H32=kJ+rqgmVCMVqZVJl0+x2pHe0TpYtFixdb2pkLS2pTauZqlZVIDOx7HgK5cuW5OWqT0utqpa0qepLS6mq4Kdp+g8HrvA"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "S",
+     "manage_id": {
+      "en": [
+       1354
+      ]
+     },
+     "img_hash": "v3|H32=KJmpu1Sn1mbnbqRkq1krkTubUJnLrtts1G5WbjNbZhM2k5JduMllog+eLermhz26T1uNi7C06eoPx42P8PCpyw8P4OE"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "S",
+     "manage_id": {
+      "jp": [
+       1375
+      ]
+     },
+     "img_hash": "v3|H32=0qqxqpSqIaqrnCtVKlUqVetUVFU2q1SrVKpUKlZ8VFUcVTJdB8ktsCMGLaIzQy/izpztuPjw4et4+OAr+HjgK/B44Hk"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       1455
+      ]
+     },
+     "img_hash": "v3|H32=GqnsDMyzNnK2VGxmLd2bLUut04qZbdaWbFO0tHbZCi20rJrV8OpMZI2Vs2hCZSyf1S5JlSqaVqlfUvnqq6VS1Q4rkio"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "manage_id": {
+      "en": [
+       1950
+      ]
+     },
+     "img_hash": "v3|H32=pNutslZzkrZjZKgWhM1DTlCpGWvOpJJqtXZO6rdUaqtWWpJOkW1LJSuvGRmzpc0tadpZq6kw2XVNqqpUUriVVtqltFo"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       2693
+      ],
+      "en": [
+       2035
+      ]
+     },
+     "img_hash": "v3|H32=NrOjKkDliM2Njpzcq5h0M7MzVjMvqxbNrYpcHJs4TDbKJlZVYxyhomDzjcucpa2qGFstqrCk6ehPy42rHj5peHh4qK4"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       3014
+      ]
+     },
+     "img_hash": "v3|H32=GHXtJVWdl1KRltKac1IbjW3sO0mpZ9ZJW1N2tWuZabWnLVSWKloeaaOV1SpOjWzb+3qNJuilN0npWlm1Cq1p0qSjWzQ"
+    },
+    {
+     "card_number": "hBP05-074",
+     "rarity": "P",
+     "manage_id": {
+      "jp": [
+       3017
+      ]
+     },
+     "img_hash": "v3|H32=kJ+rqomVamVK5VJl86xWpee0bJYtUmxcL0pkbW2oHauZqlZVAHuxrLCkpatJ2u2KngatqgeUKctLS6mq4OOpqA+HK+g"
+    }
+   ]
+  }
+ },
+ "same_printing": {
+  "hBP01-104": [
+   0,
+   9,
+   8,
+   7,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6
+  ],
+  "hBP05-074": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   8,
+   7,
+   9
+  ]
+ }
+}

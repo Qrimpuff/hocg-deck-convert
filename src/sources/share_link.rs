@@ -6,8 +6,9 @@
 //!   easy to write, for other sites to link to the app.
 //!
 //! Shared links must keep working, so a deck code never changes meaning: a different layout needs
-//! a new [`VERSION`], and [`SharedDeck::decode`] must still read the old ones. Cards are stored as
-//! in saved decks (see [`CardReference`]), never by their position in the database.
+//! a new [`VERSION`], and [`SharedDeck::decode`] must still read the old ones. The cards must also
+//! be found in later card databases, so they are never stored by their position in it, see
+//! [`Printing`].
 //!
 //! A version 1 code is the character `1`, then these bytes as URL-safe base64 without padding.
 //! Numbers are LEB128 varints, and strings are their length in bytes, then UTF-8.
@@ -25,14 +26,14 @@
 //! - maybe one unused zero byte
 //! - checksum of everything before (CRC-16/XMODEM, big-endian), to notice cut or altered links
 
-use std::fmt;
+use std::{cmp::Reverse, collections::BTreeSet, fmt};
 
-use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use hocg_fan_sim_assets_model::{
-    CardIllustration, CardRarity, CardReference, CardsDatabase, IllustrationId, Localized,
+use base64::{
+    Engine,
+    prelude::{BASE64_STANDARD_NO_PAD, BASE64_URL_SAFE_NO_PAD},
 };
+use hocg_fan_sim_assets_model::{CardIllustration, CardRarity, CardsDatabase};
 use indexmap::IndexSet;
-use serde::{Deserialize, Serialize};
 
 use crate::CardLanguage;
 
@@ -124,16 +125,16 @@ pub fn deck_link(
     Ok(link)
 }
 
-/// Same as [`CardReference`], whose fields are private.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-struct ReferenceParts {
-    card_number: String,
-    rarity: CardRarity,
-    id: IllustrationId,
-}
-
-/// How a printing is stored. The order of preference is the one of [`CardReference`].
+/// Which printing of a card it is, in a way that lasts.
+///
+/// This was chosen by making links with each version of the card database since April 2025, and
+/// opening them with the one of January 2027:
+/// - official ids find the same printing 99.9% of the time
+/// - cards have no official id for weeks or months before their release, often more than 50 at
+///   once. At release, their image is replaced (1/8 of the bits of its hash change), and the
+///   printings of a card are reordered. The rarity and a small [`Fingerprint`] find the same
+///   printing 99.6% of the time, as often as the whole hash, which is 10 times larger. The rarity
+///   alone is right 87% of the time with the first printing, and 95% with the last one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Printing {
     /// 0: only the card number is known
@@ -142,53 +143,68 @@ enum Printing {
     Japanese(u32),
     /// 2: same, on the English site
     English(u32),
-    /// 3: rarity and image hash
-    ImageHash(String, String),
-    /// 4: rarity and holoDelta art index
-    DeltaArtIndex(String, u32),
-    /// 5: rarity and holoBuri art key
-    HoloburiArtKey(String, String),
+    /// 3: rarity (string) and image (8 bytes), for cards that aren't released yet
+    Image(String, Fingerprint),
+    /// 4: rarity (string), without an image
+    Rarity(String),
 }
 
 impl Printing {
     fn from_illustration(illustration: &CardIllustration) -> Self {
-        let parts = CardIllustration::to_card_ref(illustration)
-            .and_then(|reference| serde_json::to_value(reference).ok())
-            .and_then(|value| serde_json::from_value::<ReferenceParts>(value).ok());
-        let Some(ReferenceParts { rarity, id, .. }) = parts else {
-            return Printing::Unknown;
-        };
-        match id {
-            IllustrationId::ManageId(Localized {
-                japanese: Some(id), ..
-            }) => Printing::Japanese(id),
-            IllustrationId::ManageId(Localized {
-                english: Some(id), ..
-            }) => Printing::English(id),
-            IllustrationId::ImageHash(hash) => Printing::ImageHash(rarity.into(), hash),
-            IllustrationId::DeltaArtIndex(index) => Printing::DeltaArtIndex(rarity.into(), index),
-            IllustrationId::HoloburiArtKey(key) => Printing::HoloburiArtKey(rarity.into(), key),
-            IllustrationId::ManageId(_) | IllustrationId::Index(_) => Printing::Unknown,
+        let first = |ids: &Option<BTreeSet<u32>>| ids.as_ref()?.first().copied();
+        if let Some(id) = first(&illustration.manage_id.japanese) {
+            return Printing::Japanese(id);
+        }
+        if let Some(id) = first(&illustration.manage_id.english) {
+            return Printing::English(id);
+        }
+        let rarity = illustration.rarity.clone().into();
+        match Fingerprint::from_illustration(illustration) {
+            Some(fingerprint) => Printing::Image(rarity, fingerprint),
+            None => Printing::Rarity(rarity),
         }
     }
 
-    fn to_reference(&self, card_number: &str) -> Option<CardReference> {
-        let (rarity, id) = match self.clone() {
+    /// The card number and position of the printing in this database.
+    fn find(&self, card_number: &str, db: &CardsDatabase) -> Option<CommonCard> {
+        let (rarity, fingerprint) = match self {
             Printing::Unknown => return None,
-            Printing::Japanese(id) => (String::new(), IllustrationId::ManageId(Localized::jp(id))),
-            Printing::English(id) => (String::new(), IllustrationId::ManageId(Localized::en(id))),
-            Printing::ImageHash(rarity, hash) => (rarity, IllustrationId::ImageHash(hash)),
-            Printing::DeltaArtIndex(rarity, index) => {
-                (rarity, IllustrationId::DeltaArtIndex(index))
-            }
-            Printing::HoloburiArtKey(rarity, key) => (rarity, IllustrationId::HoloburiArtKey(key)),
+            // on any card, its number may have been corrected since
+            Printing::Japanese(id) => return find_manage_id(CardLanguage::Japanese, *id, db),
+            Printing::English(id) => return find_manage_id(CardLanguage::English, *id, db),
+            Printing::Image(rarity, fingerprint) => (rarity, Some(fingerprint)),
+            Printing::Rarity(rarity) => (rarity, None),
         };
-        let parts = ReferenceParts {
-            card_number: card_number.into(),
-            rarity: rarity.into(),
-            id,
-        };
-        serde_json::from_value(serde_json::to_value(parts).ok()?).ok()
+        let rarity = CardRarity::from(rarity.clone());
+        let (idx, _) = db
+            .get(card_number)?
+            .illustrations
+            .iter()
+            .enumerate()
+            // same rarity only without an image, but rarities are sometimes corrected
+            .filter(|(_, illustration)| fingerprint.is_some() || illustration.rarity == rarity)
+            // the newest one if nothing tells them apart, older ones had an official id
+            .min_by_key(|(idx, illustration)| {
+                let distance = fingerprint.map_or(0, |fingerprint| {
+                    Fingerprint::from_illustration(illustration)
+                        .map_or(Fingerprint::UNRELATED, |other| fingerprint.distance(other))
+                });
+                let other_rarity = illustration.rarity != rarity;
+                (
+                    distance
+                        + if other_rarity {
+                            OTHER_RARITY_DISTANCE
+                        } else {
+                            0
+                        },
+                    Reverse(*idx),
+                )
+            })?;
+        Some(CommonCard::from_card_number_and_illustration_idx(
+            card_number.into(),
+            idx,
+            0,
+        ))
     }
 
     fn kind(&self) -> u8 {
@@ -196,9 +212,8 @@ impl Printing {
             Printing::Unknown => 0,
             Printing::Japanese(_) => 1,
             Printing::English(_) => 2,
-            Printing::ImageHash(..) => 3,
-            Printing::DeltaArtIndex(..) => 4,
-            Printing::HoloburiArtKey(..) => 5,
+            Printing::Image(..) => 3,
+            Printing::Rarity(_) => 4,
         }
     }
 
@@ -206,14 +221,11 @@ impl Printing {
         match self {
             Printing::Unknown => {}
             Printing::Japanese(id) | Printing::English(id) => writer.number(*id),
-            Printing::DeltaArtIndex(rarity, index) => {
+            Printing::Image(rarity, Fingerprint(bits)) => {
                 writer.string(rarity);
-                writer.number(*index);
+                writer.0.extend(bits.to_be_bytes());
             }
-            Printing::ImageHash(rarity, text) | Printing::HoloburiArtKey(rarity, text) => {
-                writer.string(rarity);
-                writer.string(text);
-            }
+            Printing::Rarity(rarity) => writer.string(rarity),
         }
     }
 
@@ -222,11 +234,48 @@ impl Printing {
             0 => Printing::Unknown,
             1 => Printing::Japanese(reader.number()?),
             2 => Printing::English(reader.number()?),
-            3 => Printing::ImageHash(reader.string()?, reader.string()?),
-            4 => Printing::DeltaArtIndex(reader.string()?, reader.number()?),
-            5 => Printing::HoloburiArtKey(reader.string()?, reader.string()?),
+            3 => Printing::Image(
+                reader.string()?,
+                Fingerprint(u64::from_be_bytes(reader.bytes()?)),
+            ),
+            4 => Printing::Rarity(reader.string()?),
             _ => return None,
         })
+    }
+}
+
+fn find_manage_id(language: CardLanguage, id: u32, db: &CardsDatabase) -> Option<CommonCard> {
+    Some(CommonCard::from_manage_id((language, id), 0, db)).filter(|card| !card.is_unknown(db))
+}
+
+/// How much another rarity counts, in bits of a [`Fingerprint`].
+const OTHER_RARITY_DISTANCE: u32 = 10;
+
+/// 64 bits of the 544 of the perceptual hash of a card image (`H32` in the card database), evenly
+/// spread over the card: the first ones are only the top of it, which looks alike on all the
+/// printings of a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fingerprint(u64);
+
+impl Fingerprint {
+    /// The distance between images that have nothing in common.
+    const UNRELATED: u32 = 32;
+
+    fn from_illustration(illustration: &CardIllustration) -> Option<Self> {
+        let hash = illustration
+            .img_hash
+            .split('|')
+            .find_map(|part| part.strip_prefix("H32="))?;
+        let hash: [u8; 544 / 8] = BASE64_STANDARD_NO_PAD.decode(hash).ok()?.try_into().ok()?;
+        Some(Self((0..64).fold(0, |bits, i| {
+            // the middle of each 64th
+            let position = (17 * i + 8) / 2;
+            bits | u64::from(hash[position / 8] >> (position % 8) & 1) << i
+        })))
+    }
+
+    fn distance(self, other: Self) -> u32 {
+        (self.0 ^ other.0).count_ones()
     }
 }
 
@@ -251,29 +300,10 @@ impl SharedCard {
     /// The card, and whether its printing was found. Another printing is used if not, and a card
     /// that isn't in the database is kept as unknown.
     fn to_common_card(&self, db: &CardsDatabase) -> (CommonCard, bool) {
-        if let Some(illustration) = self
-            .printing
-            .to_reference(&self.card_number)
-            .as_ref()
-            .and_then(|reference| reference.find_in(db))
-        {
-            let card = CommonCard::from_card_illustration(illustration, self.amount, db);
-            return (card, true);
+        if let Some(card) = self.printing.find(&self.card_number, db) {
+            let amount = self.amount;
+            return (CommonCard { amount, ..card }, true);
         }
-
-        // the card number may have been corrected since
-        let manage_id = match self.printing {
-            Printing::Japanese(id) => Some((CardLanguage::Japanese, id)),
-            Printing::English(id) => Some((CardLanguage::English, id)),
-            _ => None,
-        };
-        if let Some(manage_id) = manage_id {
-            let card = CommonCard::from_manage_id(manage_id, self.amount, db);
-            if !card.is_unknown(db) {
-                return (card, true);
-            }
-        }
-
         let card = CommonCard::from_card_number(self.card_number.clone(), self.amount, db);
         (card, self.printing == Printing::Unknown)
     }
@@ -534,6 +564,12 @@ impl Reader<'_> {
         None
     }
 
+    fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (bytes, rest) = self.0.split_first_chunk()?;
+        self.0 = rest;
+        Some(*bytes)
+    }
+
     fn string(&mut self) -> Option<String> {
         let length = self.number()? as usize;
         let (text, rest) = self.0.split_at_checked(length)?;
@@ -551,12 +587,8 @@ mod tests {
     fn fixture_db() -> CardsDatabase {
         let mut db: CardsDatabase =
             serde_json::from_str(include_str!("testdata/csv_cards.json")).unwrap();
-        // printings without any other id, like in the real database
-        for illustration in db.values_mut().flat_map(|card| &mut card.illustrations) {
-            if CardIllustration::to_card_ref(illustration).is_none() {
-                illustration.img_hash = "v3|H32=pKqmXxNzsYpZVbIT|CYM=5B6B27|L=JP".into();
-            }
-        }
+        // no official id yet: this one has an image, and the one of hBP01-032 doesn't
+        db.get_mut("hBP08-068").unwrap().illustrations[1].img_hash = "v3|H32=pKqmXxNzsYpZVbITyawVVawqK0xCTnY10kpo5LZyqR2KbZSyplija2GmqagrqdEsKlu2S0td0ixL1STJam2ydEm6qNI|CYM=5B6B27|L=JP".into();
         db
     }
 
@@ -644,6 +676,7 @@ mod tests {
             card("hBP01-007", 0, 1),
             card("hBP01-081", 2, 300),
             card("hBP08-068", 1, 2),
+            card("hBP01-032", 2, 1),
             CommonCard {
                 card_number: "NEW".into(),
                 illustration_idx: None,
@@ -652,29 +685,56 @@ mod tests {
         ])
     }
     const DECK_V1: &str = "1ABzjgZnjgYTjgZvjgYTjg4fjg4Pjgq0g4piE77iPBAVoQlAwMQVoU0QxMwVoQlAwOQRoWTAxAQkACCUEIQAW6xT5ARL5DQEgABY1CQJfsBcBoQMC7hRzUA";
-    const PILE_V1: &str = "1AQADBWhCUDAxBWhCUDA4A05FVwQJAAgjAqwCAFLlARMBRQFTJ3YzfEgzMj1wS3FtWHhOenNZcFpWYklUfENZTT01QjZCMjd8TD1KUBgCAADKMw";
+    const PILE_V1: &str =
+        "1AQADBWhCUDAxBWhCUDA4A05FVwUJAAgjAqwCAFLlARMBRQFTRmBSp-ywteQMACEBQxgCAABlgA";
 
+    /// Real cards, shared before some of their printings were released (2026-04-16 and 2026-10-01),
+    /// then opened on 2027-01-02. In between, they got an official id, another image, and another
+    /// position.
     #[test]
-    fn printings_without_official_id_round_trip() {
-        for printing in [
-            Printing::DeltaArtIndex("SR".into(), 3),
-            Printing::HoloburiArtKey("SR".into(), "SR_2".into()),
-        ] {
-            let shared = SharedDeck {
-                name: None,
-                cards: SharedCards::Pile(vec![SharedCard {
-                    card_number: "hBP01-081".into(),
-                    printing,
-                    amount: 1,
-                }]),
-            };
-            assert_eq!(SharedDeck::decode(&shared.encode().unwrap()), Ok(shared));
+    fn links_made_before_a_release_find_the_same_printings() {
+        #[derive(serde::Deserialize)]
+        struct Aging {
+            then: CardsDatabase,
+            now: CardsDatabase,
+            same_printing: std::collections::BTreeMap<String, Vec<usize>>,
         }
-        // found with the rarity
-        let printing = Printing::DeltaArtIndex("SR".into(), 5);
-        let db = fixture_db();
-        let reference = printing.to_reference("hBP01-081").unwrap();
-        assert_eq!(reference.find_in(&db), db["hBP01-081"].illustrations.get(4));
+        let Aging {
+            then,
+            now,
+            same_printing,
+        } = serde_json::from_str(include_str!("testdata/share_link_aging.json")).unwrap();
+
+        let mut moved = 0;
+        for (card_number, now_indices) in &same_printing {
+            for (idx, now_idx) in now_indices.iter().enumerate() {
+                let link = deck_link(APP_URL, &pile(vec![card(card_number, idx, 1)]), &then);
+                assert_eq!(
+                    open(&link.unwrap(), &now),
+                    (pile(vec![card(card_number, *now_idx, 1)]), vec![]),
+                    "printing {idx} of {card_number}"
+                );
+                moved += usize::from(idx != *now_idx);
+            }
+        }
+        assert!(moved > 5, "{moved}");
+    }
+
+    /// A deck made only of cards that aren't released yet must fit, with room for a long name.
+    #[test]
+    fn unreleased_decks_are_short() {
+        let unreleased = |i: u32| SharedCard {
+            card_number: format!("hBP{:02}-{i:03}", 12 + i % 2),
+            printing: Printing::Image("OSR".into(), Fingerprint(u64::MAX / u64::from(i))),
+            amount: 4,
+        };
+        let deck = SharedDeck {
+            name: Some("ホロライブ".into()),
+            cards: SharedCards::Pile((1..=20).map(unreleased).collect()),
+        };
+        let code = deck.encode().unwrap();
+        assert!(code.len() < 450, "{} characters", code.len());
+        assert_eq!(SharedDeck::decode(&code), Ok(deck));
     }
 
     #[test]
