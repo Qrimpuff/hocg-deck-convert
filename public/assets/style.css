@@ -577,7 +577,7 @@
 }
 
 .hand-odds-card.is-picked {
-    box-shadow: 0 0 0 1px var(--bulma-scheme-main), 0 0 0 3px var(--bulma-link);
+    box-shadow: 0 0 0 1px var(--bulma-scheme-main), 0 0 0 2.5px var(--bulma-link);
 }
 
 .hand-odds-card:focus-visible {
@@ -589,17 +589,17 @@
 .picked-star {
     align-items: center;
     background-color: var(--bulma-link);
-    border: 2px solid var(--bulma-scheme-main);
+    border: 1px solid var(--bulma-scheme-main);
     border-radius: 50%;
     color: #fff;
     display: flex;
-    font-size: 0.6rem;
-    height: 1.35rem;
+    font-size: 0.45rem;
+    height: 1rem;
     justify-content: center;
-    left: -0.45rem;
+    left: -0.35rem;
     position: absolute;
-    top: -0.45rem;
-    width: 1.35rem;
+    top: -0.35rem;
+    width: 1rem;
 }
 
 .hand-odds-copies {
@@ -814,16 +814,16 @@
 
 /* the cards that can start in the center */
 .test-hand-card.is-debut {
-    box-shadow: 0 0 0 2px var(--bulma-scheme-main), 0 0 0 4px var(--bulma-success), 0 0.25rem 0.75rem rgba(10, 10, 30, 0.3);
+    box-shadow: 0 0 0 1px var(--bulma-scheme-main), 0 0 0 2.5px var(--bulma-success), 0 0.25rem 0.75rem rgba(10, 10, 30, 0.3);
 }
 
 /* the specific cards picked in the odds */
 .test-hand-card.is-picked {
-    box-shadow: 0 0 0 2px var(--bulma-scheme-main), 0 0 0 5px var(--bulma-link), 0 0.25rem 0.75rem rgba(10, 10, 30, 0.3);
+    box-shadow: 0 0 0 1px var(--bulma-scheme-main), 0 0 0 2.5px var(--bulma-link), 0 0.25rem 0.75rem rgba(10, 10, 30, 0.3);
 }
 
 .test-hand-card.is-debut.is-picked {
-    box-shadow: 0 0 0 2px var(--bulma-scheme-main), 0 0 0 4px var(--bulma-success), 0 0 0 7px var(--bulma-link), 0 0.25rem 0.75rem rgba(10, 10, 30, 0.3);
+    box-shadow: 0 0 0 1px var(--bulma-scheme-main), 0 0 0 2.5px var(--bulma-success), 0 0 0 4px var(--bulma-link), 0 0.25rem 0.75rem rgba(10, 10, 30, 0.3);
 }
 
 .test-hand-card:focus-visible {
