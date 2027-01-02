@@ -76,7 +76,10 @@ struct Layout {
     width: f64,
     height: f64,
     card_width: f64,
-    oshi: Section,
+    /// The oshi of a deck is larger, in the top left corner: how wide it is.
+    oshi_width: Option<f64>,
+    /// the left of the title, next to the oshi
+    title_x: f64,
     cheers: Section,
     main: Section,
 }
@@ -84,53 +87,58 @@ struct Layout {
 impl Layout {
     /// For these numbers of different cards (only `main` ones for a card list). `None` when there
     /// are too many to be readable in a picture.
-    fn new(oshi: usize, cheers: usize, main: usize) -> Option<Self> {
+    fn new(has_oshi: bool, cheers: usize, main: usize) -> Option<Self> {
         SIZES.into_iter().find_map(|(width, fewest, most)| {
             (fewest..=most)
-                .map(|columns| Self::with_columns(width, columns, oshi, cheers, main))
+                .map(|columns| Self::with_columns(width, columns, has_oshi, cheers, main))
                 .find(|layout| layout.height <= width)
         })
     }
 
-    fn with_columns(width: f64, columns: usize, oshi: usize, cheers: usize, main: usize) -> Self {
+    fn with_columns(
+        width: f64,
+        columns: usize,
+        has_oshi: bool,
+        cheers: usize,
+        main: usize,
+    ) -> Self {
         let inside = width - MARGIN * 2.0;
-        let card_width = inside / (columns as f64 + GAP * (columns - 1) as f64);
+        let section = |cards| Section {
+            x: MARGIN,
+            y: MARGIN + TITLE_HEIGHT,
+            columns,
+            cards,
+        };
         let mut layout = Layout {
             width,
             height: 0.0,
-            card_width,
-            oshi: Section {
-                x: MARGIN,
-                y: MARGIN + TITLE_HEIGHT,
-                columns: 1,
-                cards: oshi,
-            },
-            cheers: Section {
-                x: MARGIN,
-                y: MARGIN + TITLE_HEIGHT,
-                columns,
-                cards: cheers,
-            },
-            main: Section {
-                x: MARGIN,
-                y: MARGIN + TITLE_HEIGHT,
-                columns,
-                cards: main,
-            },
+            card_width: inside / (columns as f64 + GAP * (columns - 1) as f64),
+            oshi_width: None,
+            title_x: MARGIN,
+            cheers: section(cheers),
+            main: section(main),
         };
         let (step, _) = layout.steps();
-        if oshi > 0 {
-            layout.cheers.x += step + SECTION_GAP;
+        if has_oshi {
+            // as high as the title and a row of cheers
+            let oshi_height = TITLE_HEIGHT + HEADING_HEIGHT + layout.card_height();
+            let oshi_width = (oshi_height / CARD_RATIO).round();
+            layout.oshi_width = Some(oshi_width);
+            layout.title_x += oshi_width + SECTION_GAP;
+            layout.cheers.x = layout.title_x;
+            layout.main.y += HEADING_HEIGHT + layout.card_height() + SECTION_GAP;
         }
         // (the cheers don't go under the corner)
-        let room = width - MARGIN - CORNER - SECTION_GAP - layout.cheers.x;
-        layout.cheers.columns = (((room + step - card_width) / step) as usize).max(1);
-        let top = layout
-            .bottom(&layout.oshi)
-            .max(layout.bottom(&layout.cheers));
-        layout.main.y = top;
+        let room = layout.title_width() + step - layout.card_width;
+        layout.cheers.columns = ((room / step) as usize).max(1);
+        layout.main.y = layout.main.y.max(layout.bottom(&layout.cheers));
         layout.height = layout.bottom(&layout.main) + FOOTER_HEIGHT;
         layout
+    }
+
+    /// Up to the corner.
+    fn title_width(&self) -> f64 {
+        self.width - MARGIN - CORNER - SECTION_GAP - self.title_x
     }
 
     fn card_height(&self) -> f64 {
@@ -246,6 +254,7 @@ fn fit_text(
 struct PlacedCard {
     x: f64,
     y: f64,
+    width: f64,
     image_url: Option<String>,
     /// what is written when there is no image
     card_number: String,
@@ -284,17 +293,38 @@ impl Plan {
             DeckOrPile::Pile(pile) => (&[][..], &[][..], &pile.cards[..], "Cards"),
         };
         let different = oshi.len() + cheers.len() + main.len();
-        let layout = Layout::new(oshi.len(), cheers.len(), main.len()).ok_or_else(|| {
+        let layout = Layout::new(!oshi.is_empty(), cheers.len(), main.len()).ok_or_else(|| {
             format!(
                 "There are too many different cards for one picture ({different}). \
-                 Try the Card list (CSV) export instead."
+                     Try the Card list (CSV) export instead."
             )
         })?;
 
+        let place = |card: &CommonCard, (x, y): (f64, f64), width: f64| PlacedCard {
+            x,
+            y,
+            width,
+            image_url: image_url(card, language, db),
+            card_number: card.card_number.clone(),
+            name: card.card_info(db).and_then(|info| {
+                let name = &info.name;
+                let (first, second) = match language {
+                    CardLanguage::Japanese => (&name.japanese, &name.english),
+                    CardLanguage::English => (&name.english, &name.japanese),
+                };
+                first.as_ref().or(second.as_ref()).cloned()
+            }),
+            amount: Some(card.amount),
+        };
         let mut headings = vec![];
         let mut placed = vec![];
+        if let (Some(oshi), Some(width)) = (oshi.first(), layout.oshi_width) {
+            let mut oshi = place(oshi, (MARGIN, MARGIN), width);
+            // (a deck has one oshi)
+            oshi.amount = oshi.amount.filter(|&amount| amount != 1);
+            placed.push(oshi);
+        }
         for (section, heading, cards) in [
-            (&layout.oshi, "Oshi", oshi),
             (&layout.cheers, "Cheer deck", cheers),
             (&layout.main, main_heading, main),
         ] {
@@ -302,32 +332,11 @@ impl Plan {
                 continue;
             }
             let copies: u32 = cards.iter().map(|c| c.amount).sum();
-            let is_oshi = heading == "Oshi";
-            let heading = if is_oshi {
-                heading.to_string()
-            } else {
-                format!("{heading} ({copies})")
-            };
-            headings.push((section.x, section.y, heading));
-            placed.extend(cards.iter().enumerate().map(|(i, card)| {
-                let (x, y) = layout.card(section, i);
-                PlacedCard {
-                    x,
-                    y,
-                    image_url: image_url(card, language, db),
-                    card_number: card.card_number.clone(),
-                    name: card.card_info(db).and_then(|info| {
-                        let name = &info.name;
-                        let (first, second) = match language {
-                            CardLanguage::Japanese => (&name.japanese, &name.english),
-                            CardLanguage::English => (&name.english, &name.japanese),
-                        };
-                        first.as_ref().or(second.as_ref()).cloned()
-                    }),
-                    // (a deck has one oshi)
-                    amount: (!is_oshi || card.amount != 1).then_some(card.amount),
-                }
-            }));
+            headings.push((section.x, section.y, format!("{heading} ({copies})")));
+            placed.extend(
+                (cards.iter().enumerate())
+                    .map(|(i, card)| place(card, layout.card(section, i), layout.card_width)),
+            );
         }
         Ok(Self {
             title: deck.required_deck_name(language, db),
@@ -374,17 +383,15 @@ async fn draw_on(canvas: &HtmlCanvasElement, plan: &Plan) -> Result<Drawn, JsVal
     context.set_fill_style_str(BACKGROUND);
     context.fill_rect(0.0, 0.0, layout.width, layout.height.ceil());
 
-    // (the corner is kept empty)
-    let width = layout.width - MARGIN * 2.0 - CORNER - SECTION_GAP;
     let styles = [(56.0, 1), (46.0, 1), (36.0, 2)];
-    let (size, lines) = fit_text(&plan.title, width, &styles, |text, size| {
+    let (size, lines) = fit_text(&plan.title, layout.title_width(), &styles, |text, size| {
         measure(&context, text, &font("bold", size))
     });
     context.set_fill_style_str(TEXT);
     context.set_font(&font("bold", size));
     context.set_text_baseline("top");
     for (i, line) in lines.iter().enumerate() {
-        context.fill_text(line, MARGIN, MARGIN + size * 1.2 * i as f64)?;
+        context.fill_text(line, layout.title_x, MARGIN + size * 1.2 * i as f64)?;
     }
 
     context.set_fill_style_str(FAINT_TEXT);
@@ -462,7 +469,7 @@ fn draw_card(
     image: Option<&web_sys::ImageBitmap>,
 ) -> Result<(), JsValue> {
     let (x, y) = (card.x, card.y);
-    let (width, height) = (layout.card_width, layout.card_height());
+    let (width, height) = (card.width, (card.width * CARD_RATIO).round());
     context.save();
     context.begin_path();
     context.round_rect_with_f64(x, y, width, height, width * 0.049)?;
@@ -495,13 +502,14 @@ fn draw_card(
     }
     context.restore();
 
+    let card_height = height;
     if let Some(amount) = card.amount {
         let label = format!("×{amount}");
         let height = layout.label_height();
         let font = format!("bold {}px {LABEL_FONT}", height * 0.84);
         let width = measure(context, &label, &font) + height * 0.6;
-        let middle = x + layout.card_width / 2.0;
-        let y = y + layout.card_height() - height / 2.0;
+        let middle = x + card.width / 2.0;
+        let y = y + card_height - height / 2.0;
         context.set_fill_style_str(LABEL_BACKGROUND);
         context.begin_path();
         context.round_rect_with_f64(middle - width / 2.0, y, width, height, height * 0.3)?;
@@ -836,47 +844,68 @@ mod tests {
         text.chars().count() as f64 * size
     }
 
-    /// The top left corners of all the cards.
-    fn cards(layout: &Layout) -> Vec<(f64, f64)> {
-        [layout.oshi, layout.cheers, layout.main]
-            .iter()
-            .flat_map(|s| (0..s.cards).map(|i| layout.card(s, i)))
-            .collect()
+    /// The areas of all the cards, with their labels: left, top, right, bottom.
+    fn cards(layout: &Layout) -> Vec<[f64; 4]> {
+        let label = layout.label_height() / 2.0;
+        let oshi = layout.oshi_width.map(|width| {
+            let height = (width * CARD_RATIO).round();
+            [MARGIN, MARGIN, MARGIN + width, MARGIN + height + label]
+        });
+        let others = [layout.cheers, layout.main].into_iter().flat_map(|s| {
+            (0..s.cards).map(move |i| {
+                let (x, y) = layout.card(&s, i);
+                let bottom = y + layout.card_height() + label;
+                [x, y, x + layout.card_width, bottom]
+            })
+        });
+        oshi.into_iter().chain(others).collect()
+    }
+
+    /// (by more than what is rounded)
+    fn overlap(a: &[f64; 4], b: &[f64; 4]) -> bool {
+        a[0] + 1.0 < b[2] && b[0] + 1.0 < a[2] && a[1] + 1.0 < b[3] && b[1] + 1.0 < a[3]
     }
 
     #[test]
     fn nothing_overlaps_or_is_cut() {
-        for (oshi, cheers, main) in [
-            (1, 1, 1),
-            (1, 2, 20),
-            (1, 6, 30),
-            (1, 12, 50),
-            (0, 3, 0),
-            (1, 0, 50),
-            (0, 0, 1),
-            (0, 0, 40),
-            (0, 0, 150),
-            (0, 0, 180),
+        for (has_oshi, cheers, main) in [
+            (true, 1, 1),
+            (true, 2, 20),
+            (true, 6, 30),
+            (true, 12, 50),
+            (true, 0, 50),
+            (true, 0, 0),
+            (false, 3, 0),
+            (false, 3, 20),
+            (false, 0, 1),
+            (false, 0, 40),
+            (false, 0, 150),
+            (false, 0, 180),
         ] {
-            let layout = Layout::new(oshi, cheers, main).unwrap();
-            let name = format!("{oshi} {cheers} {main}: {layout:?}");
+            let layout = Layout::new(has_oshi, cheers, main).unwrap();
+            let name = format!("{has_oshi} {cheers} {main}: {layout:?}");
             assert!(layout.height <= layout.width, "{name}");
-            let (width, height) = (
-                layout.card_width,
-                layout.card_height() + layout.label_height() / 2.0,
-            );
-            let cards = cards(&layout);
-            assert_eq!(cards.len(), oshi + cheers + main);
-            for (i, &(x, y)) in cards.iter().enumerate() {
-                assert!(
-                    x >= MARGIN && x + width <= layout.width - MARGIN + 1.0,
-                    "{name}"
-                );
-                assert!(y >= MARGIN + TITLE_HEIGHT + HEADING_HEIGHT, "{name}");
-                assert!(y + height <= layout.height - FOOTER_HEIGHT, "{name}");
-                for &(other_x, other_y) in &cards[..i] {
-                    let apart = (x - other_x).abs() >= width || (y - other_y).abs() >= height;
-                    assert!(apart, "{name}");
+            let title = [
+                layout.title_x,
+                MARGIN,
+                layout.title_x + layout.title_width(),
+                MARGIN + TITLE_HEIGHT,
+            ];
+            let headings = [layout.cheers, layout.main]
+                .into_iter()
+                .filter(|s| s.cards > 0)
+                .map(|s| [s.x, s.y, s.x + 260.0, s.y + HEADING_HEIGHT]);
+            let areas: Vec<_> = (cards(&layout).into_iter())
+                .chain([title])
+                .chain(headings)
+                .collect();
+            assert!(areas.len() > has_oshi as usize + cheers + main);
+            for (i, area) in areas.iter().enumerate() {
+                assert!(area[0] >= MARGIN && area[1] >= MARGIN, "{name}");
+                assert!(area[2] <= layout.width - MARGIN + 1.0, "{name}");
+                assert!(area[3] <= layout.height - FOOTER_HEIGHT, "{name}");
+                for other in &areas[..i] {
+                    assert!(!overlap(area, other), "{name}: {area:?} {other:?}");
                 }
             }
         }
@@ -885,24 +914,32 @@ mod tests {
     #[test]
     fn corner_of_a_deck_is_empty() {
         for (cheers, main) in [(1, 20), (6, 25), (12, 50), (30, 50)] {
-            let layout = Layout::new(1, cheers, main).unwrap();
-            for (x, y) in cards(&layout) {
-                let is_in =
-                    x + layout.card_width > layout.width - MARGIN - CORNER && y < MARGIN + CORNER;
-                assert!(!is_in, "{cheers} {main}: {x} {y}");
+            let layout = Layout::new(true, cheers, main).unwrap();
+            let right = layout.width - MARGIN;
+            let corner = [right - CORNER, MARGIN, right, MARGIN + CORNER];
+            for card in cards(&layout) {
+                assert!(!overlap(&card, &corner), "{cheers} {main}: {card:?}");
             }
+        }
+    }
+
+    #[test]
+    fn oshi_is_larger() {
+        for (cheers, main) in [(0, 0), (2, 20), (6, 50)] {
+            let layout = Layout::new(true, cheers, main).unwrap();
+            assert!(layout.oshi_width.unwrap() > layout.card_width * 1.5);
         }
     }
 
     #[test]
     fn size_follows_number_of_cards() {
         // a usual deck is not shrunk by chat apps, and its cards are large
-        let deck = Layout::new(1, 3, 22).unwrap();
+        let deck = Layout::new(true, 3, 22).unwrap();
         assert_eq!(deck.width, 1600.0);
         assert!(deck.card_width > 150.0);
-        let pile = Layout::new(0, 0, 180).unwrap();
+        let pile = Layout::new(false, 0, 180).unwrap();
         assert_eq!(pile.width, 2000.0);
-        assert_eq!(Layout::new(0, 0, 1000), None);
+        assert_eq!(Layout::new(false, 0, 1000), None);
     }
 
     #[test]
@@ -956,7 +993,7 @@ mod tests {
         let plan = Plan::new(&deck, CardLanguage::English, &db).unwrap();
         assert_eq!(plan.title, "Custom deck - Hoshimachi Suisei");
         let headings: Vec<_> = plan.headings.iter().map(|h| h.2.as_str()).collect();
-        assert_eq!(headings, ["Oshi", "Cheer deck (20)", "Main deck (6)"]);
+        assert_eq!(headings, ["Cheer deck (20)", "Main deck (6)"]);
         let cards: Vec<_> = (plan.cards.iter())
             .map(|c| (c.card_number.as_str(), c.amount, c.image_url.is_some()))
             .collect();
