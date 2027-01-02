@@ -401,6 +401,7 @@ fn StartingHand(
         DeckOrPile::Deck(deck) => cards_by_number(deck, &db.read()),
         DeckOrPile::Pile(_) => vec![],
     });
+    let mut show_cards = use_signal(|| false);
     let mut picked_numbers = use_signal(Vec::<String>::new);
     let mut toggle_card = move |card_number: String| {
         let mut numbers = picked_numbers.write();
@@ -451,8 +452,24 @@ fn StartingHand(
 
             div { class: "hand-odds mt-4",
                 div { class: "hand-odds-cards-title",
-                    strong { class: "hand-odds-group", "Specific cards" }
-                    if !picked.is_empty() {
+                    a {
+                        href: "#",
+                        role: "button",
+                        class: "hand-odds-toggle",
+                        "aria-expanded": "{show_cards}",
+                        onclick: move |evt| {
+                            evt.prevent_default();
+                            show_cards.toggle();
+                        },
+                        span { class: "icon",
+                            i {
+                                class: "fa-solid",
+                                class: if *show_cards.read() { "fa-chevron-down" } else { "fa-chevron-right" },
+                            }
+                        }
+                        "Specific cards"
+                    }
+                    if *show_cards.read() && !picked.is_empty() {
                         button {
                             r#type: "button",
                             class: "button is-small",
@@ -461,6 +478,7 @@ fn StartingHand(
                         }
                     }
                 }
+                if *show_cards.read() {
                 div {
                     class: "hand-odds-cards",
                     class: if !picked.is_empty() { "has-picked" },
@@ -504,6 +522,7 @@ fn StartingHand(
                     p { class: "deck-stats-note",
                         "These odds only count hands with a Debut, since you need one to start."
                     }
+                }
                 }
             }
 

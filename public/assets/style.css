@@ -541,6 +541,14 @@
     min-height: 1.9rem;
 }
 
+.hand-odds-toggle {
+    align-items: center;
+    display: inline-flex;
+    font-size: 0.9rem;
+    font-weight: 600;
+    margin-left: -0.25rem;
+}
+
 .hand-odds-cards {
     display: grid;
     gap: 0.5rem;
