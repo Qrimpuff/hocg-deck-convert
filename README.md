@@ -29,7 +29,7 @@ Not sure what kind of file you have? Use the **"I don't know..."** import option
 
 - Search and filter cards in English or Japanese by name, text, card type, color, bloom level, tag, rarity, release, or product/set.
 - Click any card to view its English and Japanese text, alternate arts and rarities, product and promo sources, official Q&As, store links, and price history.
-- Export to **Deck stats and test hands** to see your deck by bloom level and color, check the odds of starting without a Debut, and draw test hands.
+- Export to **Deck stats and test hands** to see your deck by bloom level and color, check starting hand odds for Debuts and specific cards, and draw test hands.
 - Validate decks against game rules, or switch to **Pile of cards** mode to manage collections and custom proxy lists without deck structure limits.
 
 ![Deck builder and card browser](docs/images/edit-deck.png)

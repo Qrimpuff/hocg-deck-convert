@@ -15,7 +15,7 @@ use crate::{
     tracker::{EventType, TrackEvent, track_event},
 };
 
-use super::{CommonCard, CommonDeck, DeckLike, DeckOrPile, ImageOptions};
+use super::{CommonCard, CommonDeck, DeckLike, DeckOrPile, ImageOptions, MergeCommonCards};
 
 /// Cards in a starting hand. (comprehensive rules 1.10.0, 6.2.1.6)
 const HAND_SIZE: u32 = 7;
@@ -118,6 +118,48 @@ impl DeckStats {
             .sum::<f64>();
         (1.0 - fewer).clamp(0.0, 1.0)
     }
+
+    /// Chance that a starting hand has any of these cards, and a Debut to start with.
+    fn any_card_chance(&self, cards: &[PickedCard]) -> f64 {
+        let debuts = self.level(hocg::BloomLevel::Debut).cards;
+        let copies = cards.iter().map(|card| card.copies).sum::<u32>();
+        let debut_copies = cards
+            .iter()
+            .filter(|card| card.is_debut)
+            .map(|card| card.copies)
+            .sum::<u32>();
+        let none_of = |cards| chance_of_exactly(0, self.main_deck, cards, HAND_SIZE);
+        let chance =
+            1.0 - none_of(copies) - none_of(debuts) + none_of(copies + debuts - debut_copies);
+        chance.clamp(0.0, 1.0)
+    }
+
+    /// Chance that a starting hand has all of these cards, and a Debut to start with.
+    fn all_cards_chance(&self, cards: &[PickedCard]) -> f64 {
+        let debuts = self.level(hocg::BloomLevel::Debut).cards;
+        let copies = cards.iter().map(|card| card.copies).collect_vec();
+        let others = self.main_deck - copies.iter().sum::<u32>();
+        let mut hands = hands_with_all(&copies, others);
+        if !cards.iter().any(|card| card.is_debut) {
+            hands -= hands_with_all(&copies, others - debuts);
+        }
+        (hands / combinations(self.main_deck, HAND_SIZE)).clamp(0.0, 1.0)
+    }
+}
+
+/// A card of the main deck, with all its printings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PickedCard {
+    copies: u32,
+    is_debut: bool,
+}
+
+/// The different cards of the main deck, with the copies of all their printings.
+fn cards_by_number(deck: &CommonDeck, db: &CardsDatabase) -> Vec<CommonCard> {
+    main_deck_cards(deck, db)
+        .cloned()
+        .collect_vec()
+        .merge_without_rarity()
 }
 
 /// Cards of the main deck. Oshi and cheers are never drawn, wherever they were imported.
@@ -150,6 +192,24 @@ fn combinations(total: u32, picked: u32) -> f64 {
 fn chance_of_exactly(count: u32, total: u32, wanted: u32, drawn: u32) -> f64 {
     let others = total.saturating_sub(wanted);
     combinations(wanted, count) * combinations(others, drawn - count) / combinations(total, drawn)
+}
+
+/// Number of hands with at least one copy of each card, when the deck also has `others` cards.
+fn hands_with_all(copies: &[u32], others: u32) -> f64 {
+    // ways to fill 0, 1, 2... cards of the hand, adding one card of the deck at a time
+    let mut ways = (0..=HAND_SIZE)
+        .map(|size| combinations(others, size))
+        .collect_vec();
+    for copies in copies {
+        ways = (0..=HAND_SIZE)
+            .map(|size| {
+                (1..=size)
+                    .map(|drawn| combinations(*copies, drawn) * ways[(size - drawn) as usize])
+                    .sum()
+            })
+            .collect();
+    }
+    ways[HAND_SIZE as usize]
 }
 
 /// Chance of something in the first hand or, failing that, after the free redraw: the hand is
@@ -300,7 +360,14 @@ pub fn Export(
     rsx! {
         div { class: "deck-stats",
             if let Some(chance) = stats.no_debut_chance() {
-                StartingHand { chance, stats: stats.clone() }
+                StartingHand {
+                    no_debut: chance,
+                    stats: stats.clone(),
+                    card_lang,
+                    image_options,
+                    db,
+                    common_deck,
+                }
                 TestHands {
                     card_lang,
                     image_options,
@@ -320,52 +387,126 @@ pub fn Export(
     }
 }
 
+/// The odds of the starting hand, all in one table: the Debuts, then the cards picked in the deck.
 #[component]
-fn StartingHand(chance: f64, stats: DeckStats) -> Element {
+fn StartingHand(
+    no_debut: f64,
+    stats: DeckStats,
+    card_lang: Signal<CardLanguage>,
+    image_options: Signal<ImageOptions>,
+    db: Signal<CardsDatabase>,
+    common_deck: Signal<DeckOrPile>,
+) -> Element {
+    let cards = use_memo(move || match &*common_deck.read() {
+        DeckOrPile::Deck(deck) => cards_by_number(deck, &db.read()),
+        DeckOrPile::Pile(_) => vec![],
+    });
+    let mut picked_numbers = use_signal(Vec::<String>::new);
+    let mut toggle_card = move |card_number: String| {
+        let mut numbers = picked_numbers.write();
+        if let Some(idx) = numbers.iter().position(|number| *number == card_number) {
+            numbers.remove(idx);
+        } else {
+            numbers.push(card_number);
+        }
+    };
+
+    let cards = cards.read();
+    let db_read = db.read();
+    let is_picked = |card: &CommonCard| picked_numbers.read().contains(&card.card_number);
+    // cards that left the deck are not counted
+    let picked = cards
+        .iter()
+        .filter(|card| is_picked(card))
+        .map(|card| PickedCard {
+            copies: card.amount,
+            is_debut: is_debut(card, &db_read),
+        })
+        .collect_vec();
+
     let main_deck = stats.main_deck;
     let has_unknown = stats.unknown > 0;
 
     rsx! {
         section {
-            h3 { class: "deck-stats-title", "Starting without a Debut" }
-            div { class: "deck-stats-odds",
-                div {
-                    div { class: "deck-stats-odd", "{format_chance(chance)}" }
-                    div { class: "deck-stats-note", "in your first {HAND_SIZE} cards" }
-                }
-                i { class: "fa-solid fa-arrow-right", "aria-hidden": "true" }
-                div {
-                    div { class: "deck-stats-odd", "{format_chance(chance * chance)}" }
-                    div { class: "deck-stats-note", "even after the free redraw" }
-                }
-            }
-            // what players aim for: 3 Debuts is a comfortable start
-            h3 { class: "deck-stats-title mt-4", "Starting with more Debuts" }
-            div { class: "deck-stats-more",
-                div { class: "deck-stats-more-row deck-stats-note",
-                    span {}
-                    span {}
+            h3 { class: "deck-stats-title", "Starting hand odds" }
+            div { class: "hand-odds",
+                div { class: "hand-odds-row deck-stats-note",
+                    strong { class: "hand-odds-group", "Debuts" }
                     span { class: "has-text-right", "First hand" }
-                    span { class: "has-text-right", "With free redraw" }
+                    span { class: "has-text-right", "With redraw" }
                 }
-                for count in [2, 3] {
-                    {
-                        let first = stats.debuts_chance(count);
-                        let redrawn = with_redraw(first);
-                        rsx! {
-                            div { key: "{count}", class: "deck-stats-more-row",
-                                span { "{count} or more" }
-                                div { class: "deck-stats-meter", "aria-hidden": "true",
-                                    span { class: "is-redrawn", width: "{redrawn * 100.0}%" }
-                                    span { width: "{first * 100.0}%" }
-                                }
-                                span { class: "deck-stats-count", "{format_chance(first)}" }
-                                span { class: "deck-stats-count", "{format_chance(redrawn)}" }
-                            }
-                        }
+                // what players aim for: 3 Debuts is a comfortable start
+                for count in 1..=3 {
+                    OddsRow {
+                        key: "{count}",
+                        label: "{count} or more",
+                        chance: stats.debuts_chance(count),
                     }
                 }
             }
+            p { class: "deck-stats-note mt-2",
+                "No Debut: {format_chance(no_debut)} of first hands, {format_chance(no_debut * no_debut)} after the free redraw."
+            }
+
+            div { class: "hand-odds mt-4",
+                div { class: "hand-odds-cards-title",
+                    strong { class: "hand-odds-group", "Specific cards" }
+                    if !picked.is_empty() {
+                        button {
+                            r#type: "button",
+                            class: "button is-small",
+                            onclick: move |_| picked_numbers.write().clear(),
+                            "Clear"
+                        }
+                    }
+                }
+                div {
+                    class: "hand-odds-cards",
+                    class: if !picked.is_empty() { "has-picked" },
+                    for card in cards.iter().cloned() {
+                        button {
+                            key: "{card.card_number}",
+                            r#type: "button",
+                            class: "hand-odds-card",
+                            class: if is_picked(&card) { "is-picked" },
+                            title: card_name(&card, *card_lang.read(), &db_read),
+                            "aria-pressed": is_picked(&card),
+                            onclick: {
+                                let card_number = card.card_number.clone();
+                                move |_| toggle_card(card_number.clone())
+                            },
+                            CardImg {
+                                img: CardImageSource::new(
+                                    Some(&card),
+                                    card.image_path(&db_read, *card_lang.read(), *image_options.read()),
+                                    CardType::Main,
+                                    &db_read,
+                                ),
+                            }
+                            span { class: "hand-odds-copies", "{card.amount}" }
+                        }
+                    }
+                }
+                match picked.as_slice() {
+                    [] => rsx! {
+                        p { class: "deck-stats-note", "Pick the cards you want to start with." }
+                    },
+                    [_] => rsx! {
+                        OddsRow { label: "This card", chance: stats.any_card_chance(&picked) }
+                    },
+                    _ => rsx! {
+                        OddsRow { label: "Any of them", chance: stats.any_card_chance(&picked) }
+                        OddsRow { label: "All of them", chance: stats.all_cards_chance(&picked) }
+                    },
+                }
+                if !picked.is_empty() {
+                    p { class: "deck-stats-note",
+                        "These odds only count hands with a Debut, since you need one to start."
+                    }
+                }
+            }
+
             if main_deck != 50 || has_unknown {
                 p { class: "deck-stats-note mt-2",
                     if main_deck != 50 {
@@ -377,6 +518,35 @@ fn StartingHand(chance: f64, stats: DeckStats) -> Element {
                 }
             }
         }
+    }
+}
+
+/// A chance in the first hand, and with the free redraw.
+#[component]
+fn OddsRow(label: String, chance: f64) -> Element {
+    let redrawn = with_redraw(chance);
+
+    rsx! {
+        div { class: "hand-odds-row",
+            span { class: "hand-odds-label", "{label}" }
+            div { class: "hand-odds-meter", "aria-hidden": "true",
+                span { class: "is-redrawn", width: "{redrawn * 100.0}%" }
+                span { width: "{chance * 100.0}%" }
+            }
+            span { class: "deck-stats-count", "{format_chance(chance)}" }
+            span { class: "deck-stats-count", "{format_chance(redrawn)}" }
+        }
+    }
+}
+
+fn card_name(card: &CommonCard, lang: CardLanguage, db: &CardsDatabase) -> String {
+    let name = card.card_info(db).and_then(|info| {
+        let name = info.name.value(lang.into()).as_deref();
+        name.or_else(|| info.names().first().copied())
+    });
+    match name {
+        Some(name) => format!("{name} ({})", card.card_number),
+        None => card.card_number.clone(),
     }
 }
 
@@ -851,6 +1021,86 @@ mod tests {
         assert_eq!(chances(&[("item", 50)]), (0.0, 0.0));
         assert_eq!(chances(&[("debut", 2), ("item", 48)]).1, 0.0);
         assert_eq!(chances(&[("debut", 50)]), (1.0, 1.0));
+    }
+
+    #[test]
+    fn chance_of_picked_cards() {
+        let stats = stats(
+            &[("debut", 16), ("first", 4), ("second", 4), ("item", 26)],
+            &[],
+        );
+        let card = |copies, is_debut| PickedCard { copies, is_debut };
+        let close = |chance: f64, expected: f64| {
+            assert!((chance - expected).abs() < 1e-9, "{chance} {expected}");
+        };
+        let hands = combinations(50, 7);
+
+        // a Debut is enough to start
+        close(
+            stats.any_card_chance(&[card(16, true)]),
+            stats.debuts_chance(1),
+        );
+        close(
+            stats.all_cards_chance(&[card(16, true)]),
+            stats.debuts_chance(1),
+        );
+
+        // all hands, without the ones with no 1st, no Debut, or neither
+        let first = 1.0 - (combinations(46, 7) + combinations(34, 7) - combinations(30, 7)) / hands;
+        close(stats.any_card_chance(&[card(4, false)]), first);
+        close(stats.all_cards_chance(&[card(4, false)]), first);
+
+        // counted one hand at a time, by copies of each card
+        let (mut any, mut all) = (0.0, 0.0);
+        for debuts in 1..=7 {
+            for firsts in 0..=4 {
+                for seconds in (0..=4).filter(|seconds| debuts + firsts + seconds <= 7) {
+                    let chance = combinations(16, debuts)
+                        * combinations(4, firsts)
+                        * combinations(4, seconds)
+                        * combinations(26, 7 - debuts - firsts - seconds)
+                        / hands;
+                    any += if firsts + seconds > 0 { chance } else { 0.0 };
+                    all += if firsts > 0 && seconds > 0 {
+                        chance
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+        let both = [card(4, false), card(4, false)];
+        close(stats.any_card_chance(&both), any);
+        close(stats.all_cards_chance(&both), all);
+
+        // 8 different cards don't fit in a hand
+        assert_eq!(stats.all_cards_chance(&[card(1, true); 8]), 0.0);
+    }
+
+    #[test]
+    fn cards_without_a_debut_cannot_start() {
+        let stats = stats(&[("first", 4), ("item", 46)], &[]);
+        let first = PickedCard {
+            copies: 4,
+            is_debut: false,
+        };
+        assert_eq!(stats.any_card_chance(&[first]), 0.0);
+        assert_eq!(stats.all_cards_chance(&[first]), 0.0);
+    }
+
+    #[test]
+    fn printings_of_a_card_are_counted_together() {
+        let mut main_deck = cards(&[("debut", 3), ("item", 2), ("debut", 1)]);
+        main_deck[2].illustration_idx = Some(1);
+        let deck = CommonDeck {
+            main_deck,
+            ..Default::default()
+        };
+        let counts = cards_by_number(&deck, &fixture_db())
+            .into_iter()
+            .map(|card| (card.card_number, card.amount))
+            .collect_vec();
+        assert_eq!(counts, [("debut".to_string(), 4), ("item".to_string(), 2)]);
     }
 
     #[test]
