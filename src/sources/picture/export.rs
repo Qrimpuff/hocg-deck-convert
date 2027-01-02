@@ -41,6 +41,9 @@ const CARD_RATIO: f64 = 560.0 / 400.0;
 /// The height of a label, compared with its card, and at least in pixels.
 const LABEL: f64 = 0.17;
 const SMALLEST_LABEL: f64 = 28.0;
+/// The frame around the oshi. The import finds a much larger card by its edges, and the ones of
+/// some oshis can't be seen on the background.
+const FRAME: f64 = 4.0;
 
 const LABEL_BACKGROUND: &str = "#0a0c12";
 const LABEL_TEXT: &str = "#ffffff";
@@ -582,9 +585,22 @@ fn draw_card(
 ) -> Result<(), JsValue> {
     let (x, y) = (card.x, card.y);
     let (width, height) = (card.width, (card.width * CARD_RATIO).round());
+    let corner = width * 0.049;
+    if width > layout.card_width {
+        context.set_fill_style_str(colors.faint_text);
+        context.begin_path();
+        context.round_rect_with_f64(
+            x - FRAME,
+            y - FRAME,
+            width + FRAME * 2.0,
+            height + FRAME * 2.0,
+            corner + FRAME,
+        )?;
+        context.fill();
+    }
     context.save();
     context.begin_path();
-    context.round_rect_with_f64(x, y, width, height, width * 0.049)?;
+    context.round_rect_with_f64(x, y, width, height, corner)?;
     context.clip();
     if let Some(image) = image {
         context.draw_image_with_image_bitmap_and_dw_and_dh(image, x, y, width, height)?;
