@@ -20,8 +20,8 @@ use super::{
 
 /// Cheers in a cheer deck. (comprehensive rules 1.10.0, 6.1.3.2)
 const CHEER_DECK_SIZE: u32 = 20;
-/// How many more cheers than the cost are in the second column of the odds.
-const MORE_CHEERS: u32 = 2;
+/// How much later the second column of the odds is. Each turn sends one cheer. (7.4.2)
+const LATER_TURNS: u32 = 2;
 
 /// How well the cheer deck fits what the cards need.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -42,7 +42,7 @@ struct ArtsCost {
     cards: Vec<CommonCard>,
     /// chance to pay it with as many cheers as the cost
     on_time: f64,
-    /// chance to pay it with a few more cheers
+    /// chance to pay it a few turns later, with one more cheer per turn
     later: f64,
 }
 
@@ -101,7 +101,7 @@ impl CheerCoverage {
             .into_iter()
             .map(|(cost, cards)| ArtsCost {
                 on_time: coverage.cost_chance(&cost, 0),
-                later: coverage.cost_chance(&cost, MORE_CHEERS),
+                later: coverage.cost_chance(&cost, LATER_TURNS),
                 cost,
                 cards,
             })
@@ -248,7 +248,7 @@ pub(super) fn CheerCoverageSection(
                         div { class: "hand-odds-row deck-stats-note",
                             strong { class: "hand-odds-group", "Arts cost" }
                             span { class: "has-text-right", "On time" }
-                            span { class: "has-text-right", "+{MORE_CHEERS} cheers" }
+                            span { class: "has-text-right", "{LATER_TURNS} turns later" }
                         }
                         for arts in chancy.iter() {
                             div { key: "{arts.cost:?}",
@@ -294,7 +294,7 @@ pub(super) fn CheerCoverageSection(
                 }
                 if !chancy.is_empty() {
                     p { class: "deck-stats-note mt-2",
-                        "Odds of having the right colors with just enough cheers for the cost, or {MORE_CHEERS} more, if all cheers go to one holomem."
+                        "Chance to have the right colors as soon as you have enough cheers, or {LATER_TURNS} turns later. This counts 1 cheer per turn, all on the same holomem."
                     }
                 }
                 if !coverage.named.is_empty() {
