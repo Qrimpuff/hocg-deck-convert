@@ -15,7 +15,10 @@ use crate::{
     tracker::{EventType, TrackEvent, track_event},
 };
 
-use super::{CommonCard, CommonDeck, DeckLike, DeckOrPile, ImageOptions, MergeCommonCards};
+use super::{
+    CommonCard, CommonDeck, DeckLike, DeckOrPile, ImageOptions, MergeCommonCards,
+    cheer_coverage::CheerCoverageSection,
+};
 
 /// Cards in a starting hand. (comprehensive rules 1.10.0, 6.2.1.6)
 const HAND_SIZE: u32 = 7;
@@ -137,11 +140,11 @@ impl DeckStats {
     /// Chance that a starting hand has all of these cards, and a Debut to start with.
     fn all_cards_chance(&self, cards: &[PickedCard]) -> f64 {
         let debuts = self.level(hocg::BloomLevel::Debut).cards;
-        let copies = cards.iter().map(|card| card.copies).collect_vec();
-        let others = self.main_deck - copies.iter().sum::<u32>();
-        let mut hands = hands_with_all(&copies, others);
+        let needed = cards.iter().map(|card| (card.copies, 1)).collect_vec();
+        let others = self.main_deck - cards.iter().map(|card| card.copies).sum::<u32>();
+        let mut hands = draws_with(&needed, others, HAND_SIZE);
         if !cards.iter().any(|card| card.is_debut) {
-            hands -= hands_with_all(&copies, others - debuts);
+            hands -= draws_with(&needed, others - debuts, HAND_SIZE);
         }
         (hands / combinations(self.main_deck, HAND_SIZE)).clamp(0.0, 1.0)
     }
@@ -155,7 +158,7 @@ struct PickedCard {
 }
 
 /// The different cards of the main deck, with the copies of all their printings.
-fn cards_by_number(deck: &CommonDeck, db: &CardsDatabase) -> Vec<CommonCard> {
+pub(super) fn cards_by_number(deck: &CommonDeck, db: &CardsDatabase) -> Vec<CommonCard> {
     main_deck_cards(deck, db)
         .cloned()
         .collect_vec()
@@ -181,10 +184,12 @@ fn is_debut(card: &CommonCard, db: &CardsDatabase) -> bool {
 }
 
 /// Ways to pick `picked` of the `total` cards.
-fn combinations(total: u32, picked: u32) -> f64 {
+pub(super) fn combinations(total: u32, picked: u32) -> f64 {
     (0..picked)
         .map(|i| f64::from(total.saturating_sub(i)) / f64::from(i + 1))
-        .product()
+        .product::<f64>()
+        // a whole number, without the errors of the divisions
+        .round()
 }
 
 /// Chance of drawing exactly `count` of the `wanted` cards when drawing `drawn` of the `total`
@@ -194,22 +199,23 @@ fn chance_of_exactly(count: u32, total: u32, wanted: u32, drawn: u32) -> f64 {
     combinations(wanted, count) * combinations(others, drawn - count) / combinations(total, drawn)
 }
 
-/// Number of hands with at least one copy of each card, when the deck also has `others` cards.
-fn hands_with_all(copies: &[u32], others: u32) -> f64 {
-    // ways to fill 0, 1, 2... cards of the hand, adding one card of the deck at a time
-    let mut ways = (0..=HAND_SIZE)
+/// Ways to draw `drawn` cards with enough of each needed card, when the deck also has `others`
+/// cards. The needed cards are their copies in the deck, and how many of them to draw.
+pub(super) fn draws_with(needed: &[(u32, u32)], others: u32, drawn: u32) -> f64 {
+    // ways to draw 0, 1, 2... cards, adding one card of the deck at a time
+    let mut ways = (0..=drawn)
         .map(|size| combinations(others, size))
         .collect_vec();
-    for copies in copies {
-        ways = (0..=HAND_SIZE)
+    for (copies, at_least) in needed {
+        ways = (0..=drawn)
             .map(|size| {
-                (1..=size)
-                    .map(|drawn| combinations(*copies, drawn) * ways[(size - drawn) as usize])
+                (*at_least..=size)
+                    .map(|count| combinations(*copies, count) * ways[(size - count) as usize])
                     .sum()
             })
             .collect();
     }
-    ways[HAND_SIZE as usize]
+    ways[drawn as usize]
 }
 
 /// Chance of something in the first hand or, failing that, after the free redraw: the hand is
@@ -219,7 +225,7 @@ fn with_redraw(chance: f64) -> f64 {
 }
 
 /// e.g. 5.4%, without rounding a small chance to 0%, or a high one to 100%.
-fn format_chance(chance: f64) -> String {
+pub(super) fn format_chance(chance: f64) -> String {
     let percent = chance * 100.0;
     if percent <= 0.0 {
         "0%".into()
@@ -388,6 +394,12 @@ pub fn Export(
             LevelBars { stats: stats.clone() }
             if !stats.colors.is_empty() {
                 ColorBars { stats: stats.clone() }
+            }
+            CheerCoverageSection {
+                card_lang,
+                image_options,
+                db,
+                common_deck,
             }
         }
     }
@@ -592,7 +604,7 @@ fn OddsRow(label: String, chance: f64) -> Element {
     }
 }
 
-fn card_name(card: &CommonCard, lang: CardLanguage, db: &CardsDatabase) -> String {
+pub(super) fn card_name(card: &CommonCard, lang: CardLanguage, db: &CardsDatabase) -> String {
     let name = card.card_info(db).and_then(|info| {
         let name = info.name.value(lang.into()).as_deref();
         name.or_else(|| info.names().first().copied())
@@ -729,6 +741,40 @@ fn ColorBars(stats: DeckStats) -> Element {
     }
 }
 
+fn track_stats(action: &'static str) {
+    #[derive(Serialize)]
+    struct EventData {
+        format: &'static str,
+        action: &'static str,
+    }
+    impl TrackEvent for EventData {}
+
+    track_event(
+        EventType::Export("Deck stats".into()),
+        EventData {
+            format: "Deck stats",
+            action,
+        },
+    );
+}
+
+/// Opens a card, with the ones to step through. The popup looks them up, so each one must be there
+/// only once.
+pub(super) fn show_card_details(
+    card: CommonCard,
+    card_type: CardType,
+    nav_cards: Vec<(CommonCard, CardType)>,
+) {
+    show_popup(Popup::CardDetails {
+        card,
+        card_type,
+        is_edit: false,
+        show_price: false,
+        nav_cards,
+    });
+    track_stats("Card details");
+}
+
 #[component]
 fn TestHands(
     picked_numbers: Signal<Vec<String>>,
@@ -737,22 +783,6 @@ fn TestHands(
     db: Signal<CardsDatabase>,
     common_deck: Signal<DeckOrPile>,
 ) -> Element {
-    #[derive(Serialize)]
-    struct EventData {
-        format: &'static str,
-        action: &'static str,
-    }
-    impl TrackEvent for EventData {}
-    let track = |action| {
-        track_event(
-            EventType::Export("Deck stats".into()),
-            EventData {
-                format: "Deck stats",
-                action,
-            },
-        );
-    };
-
     let main_deck = use_memo(move || match &*common_deck.read() {
         DeckOrPile::Deck(deck) => main_deck_cards(deck, &db.read()).cloned().collect_vec(),
         DeckOrPile::Pile(_) => vec![],
@@ -772,7 +802,7 @@ fn TestHands(
     };
     let new_hand = move |_| {
         hand.set(Some(TestHand::new(draw())));
-        track("Draw test hand");
+        track_stats("Draw test hand");
     };
     let redraw = move |_| {
         let redrawn = hand
@@ -780,10 +810,9 @@ fn TestHands(
             .as_ref()
             .map(|hand| hand.redraw(draw(), &db.peek()));
         hand.set(redrawn);
-        track("Redraw test hand");
+        track_stats("Redraw test hand");
     };
     let show_details = move |card: CommonCard| {
-        // the popup looks cards up to step through the hand, so each one is there once
         let nav_cards = hand
             .peek()
             .iter()
@@ -791,14 +820,7 @@ fn TestHands(
             .unique()
             .map(|card| (card.clone(), CardType::Main))
             .collect();
-        show_popup(Popup::CardDetails {
-            card,
-            card_type: CardType::Main,
-            is_edit: false,
-            show_price: false,
-            nav_cards,
-        });
-        track("Card details");
+        show_card_details(card, CardType::Main, nav_cards);
     };
 
     let is_picked = |card: &CommonCard| picked_numbers.read().contains(&card.card_number);
@@ -966,7 +988,7 @@ fn step_text(hand: &TestHand, step: NextStep, db: &CardsDatabase) -> String {
     }
 }
 
-fn color_name(color: hocg::Color) -> &'static str {
+pub(super) fn color_name(color: hocg::Color) -> &'static str {
     color_label(color, CardLanguage::English).unwrap_or("Colorless")
 }
 
@@ -983,7 +1005,7 @@ fn bar_color(color: hocg::Color) -> &'static str {
     }
 }
 
-fn color_icon(color: hocg::Color) -> &'static str {
+pub(super) fn color_icon(color: hocg::Color) -> &'static str {
     match color {
         hocg::Color::White => "/hocg-deck-convert/assets/arts_white.png",
         hocg::Color::Green => "/hocg-deck-convert/assets/arts_green.png",

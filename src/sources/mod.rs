@@ -18,6 +18,7 @@ use crate::{
     sources::price_check::{PriceCacheKey, PriceCheckService},
 };
 
+mod cheer_coverage;
 pub mod csv;
 pub mod deck_file;
 pub mod deck_log;
