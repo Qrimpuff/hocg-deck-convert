@@ -71,6 +71,14 @@ const GRID_ART_SCAN: &[(f32, f32, f32, f32)] = &[
     (1.38, 0.0, 0.08, 6000.0),
     (1.50, 0.0, 0.08, 6000.0),
 ];
+/// The oshi of a deck list can be even larger: when none was found, it is looked for up to about twice
+/// as large as the other cards.
+const OSHI_ART_SCAN: &[(f32, f32, f32, f32)] = &[
+    (1.65, 0.0, 0.08, 6000.0),
+    (1.82, 0.0, 0.08, 6000.0),
+    (2.0, 0.0, 0.08, 6000.0),
+];
+const LARGE_OSHI: std::ops::RangeInclusive<f32> = 1.3..=2.2;
 /// Windows of the other sizes of the cards found in a screenshot (its sections can have different
 /// ones, e.g. a large oshi next to large cheers): (step in card sizes, at most this many windows).
 const SECTION_ART_SCAN: (f32, f32) = (0.06, 3000.0);
@@ -136,6 +144,9 @@ pub struct Search {
     rejected: Vec<Rect>,
     /// the ones that could be parts of cards under others
     parts: Vec<Rect>,
+    /// a large oshi is looked for in a deck list without one, and it was before
+    for_oshi: bool,
+    looked_for_oshi: bool,
     /// the artworks were looked for with windows of large cards (no card was found before)
     alone: bool,
     /// a large card alone that shines was looked for
@@ -293,6 +304,13 @@ fn grid_of(
     }
 }
 
+/// Whether a card is the large oshi of a deck list with these cards, for sure.
+fn is_large_oshi(f: &Found, cards: &[Found], m: &Matcher) -> bool {
+    m.index.entries[f.entry].is_oshi()
+        && !f.uncertain
+        && LARGE_OSHI.contains(&(f.rect.w / median_size(cards).0))
+}
+
 /// In a real photo (never a flat deck-builder screenshot with a large Oshi), `< 4` tiny
 /// edge-clutter detections must not outvote a large confident card and hijack `median_size`.
 fn drop_photo_clutter(found: &mut Vec<Found>, img_w: f32) {
@@ -424,6 +442,8 @@ impl Search {
             last_grid: false,
             rejected: vec![],
             parts: vec![],
+            for_oshi: false,
+            looked_for_oshi: false,
             alone: false,
             looked_alone: false,
             looked_askew: false,
@@ -659,6 +679,26 @@ impl Search {
         self.stage = Stage::Alone(Box::new(Foils::alone(m, windows)));
     }
 
+    /// Whether an oshi was found.
+    fn has_oshi(&self, m: &Matcher) -> bool {
+        (self.found.iter()).any(|f| m.index.entries[f.entry].is_oshi())
+    }
+
+    /// Windows across the picture, compared with the size of the cards found: (scale, turn, step in
+    /// card sizes, at most this many windows).
+    fn scan_windows(&self, scans: &[(f32, f32, f32, f32)]) -> Vec<Rect> {
+        if self.found.is_empty() {
+            return vec![];
+        }
+        let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+        let (cw, ch) = median_size(&self.found);
+        (scans.iter())
+            .flat_map(|&(scale, a, step, max)| {
+                art_scan_windows((cw * scale, ch * scale), w, h, a, step, max)
+            })
+            .collect()
+    }
+
     /// Windows of the size of the cards found across the uncovered areas.
     fn art_scan_windows(&self) -> Vec<Rect> {
         let (w, h) = (self.img.width() as f32, self.img.height() as f32);
@@ -673,12 +713,8 @@ impl Search {
             let smaller = self.found.len() < 3 || min_w < mw * 0.94;
             [ART_SCAN, if smaller { ART_SCAN_SMALLER } else { &[] }].concat()
         };
-        let (cw, ch) = median_size(&self.found);
-        let mut windows: Vec<Rect> = (scans.into_iter())
-            .flat_map(|(scale, a, step, max)| {
-                art_scan_windows((cw * scale, ch * scale), w, h, a, step, max)
-            })
-            .collect();
+        let mut windows = self.scan_windows(&scans);
+        let (cw, _) = median_size(&self.found);
         if self.in_columns {
             let (step, max) = SECTION_ART_SCAN;
             let others = sizes(&self.found).into_iter();
@@ -769,6 +805,14 @@ impl Search {
                         && !self.found.is_empty()
                         && self.edges.flatness() >= SCREENSHOT_FLATNESS
                     {
+                        // (fewer cards tell it in a screenshot: the places of its grid first)
+                        let (w, h) = (self.img.width() as f32, self.img.height() as f32);
+                        let (grid, in_columns) = grid_of(&mut self.found, m, img, (w, h), true);
+                        if in_columns {
+                            self.in_columns = true;
+                            self.stage = Stage::Grid(grid, 0, false);
+                            return false;
+                        }
                         self.maybe_columns = Some(self.found.clone());
                         self.in_columns = true;
                     }
@@ -874,7 +918,10 @@ impl Search {
                     if !on_card(&self.found, r, max_overlap)
                         && on_lines(r)
                         && let Some((art, r)) = m.art_hash_of_window(fields, img, r)
-                        && let Some(d) = m.closest_art(&art)
+                        && let Some(d) = match self.for_oshi {
+                            true => m.closest_oshi_art(&art),
+                            false => m.closest_art(&art),
+                        }
                         && d <= ART_NEAR
                     {
                         near.push((d, r));
@@ -906,6 +953,7 @@ impl Search {
                 let free =
                     (*next..all.len()).find(|&i| !on_card(&self.found, &all[i], max_overlap));
                 let Some(i) = free else {
+                    self.for_oshi = false;
                     if self.alone && !self.found.is_empty() {
                         // the cards found by large windows show the size of the others
                         self.enter_art_screen();
@@ -925,6 +973,12 @@ impl Search {
                             return false;
                         }
                     }
+                    if self.in_columns && !self.looked_for_oshi && !self.has_oshi(m) {
+                        (self.for_oshi, self.looked_for_oshi) = (true, true);
+                        let all = self.scan_windows(OSHI_ART_SCAN);
+                        self.stage = Stage::ArtScreen(all, 0, vec![], Fields::default());
+                        return false;
+                    }
                     drop_small(&mut self.found);
                     if !self.in_columns
                         && self.maybe_columns.is_none()
@@ -940,7 +994,15 @@ impl Search {
                         self.stage = if in_columns {
                             Stage::Grid(grid, 0, false)
                         } else {
-                            self.found = before;
+                            // (but the large oshi of a deck list with too few cards to tell)
+                            let all = std::mem::replace(&mut self.found, before);
+                            if !self.found.is_empty() && !self.has_oshi(m) {
+                                let oshi = all.into_iter().find(|f| {
+                                    is_large_oshi(f, &self.found, m)
+                                        && !on_card(&self.found, &f.rect, 0.1)
+                                });
+                                self.found.extend(oshi);
+                            }
                             Stage::TurnedHypotheses(0, vec![])
                         };
                         return false;
@@ -996,8 +1058,12 @@ impl Search {
                     let near = |o: &Found| (0.94..=1.06).contains(&(o.rect.w / f.rect.w));
                     self.in_columns && self.found.iter().any(near)
                 };
+                let fits = |f: &Found| match self.for_oshi {
+                    true => is_large_oshi(f, &self.found, m),
+                    false => about_size(&self.found, f, min_scale, max_scale) || section_size(f),
+                };
                 if let Some(f) = m.try_art(img, all[i], self.in_columns)
-                    && (about_size(&self.found, &f, min_scale, max_scale) || section_size(&f))
+                    && fits(&f)
                     && !conflicts(&f)
                 {
                     self.found.push(f);
@@ -1177,11 +1243,17 @@ mod tests {
         let mut search = Search::new(RgbImage::from_pixel(900, 900, image::Rgb([40; 3])));
         search.found = cards.to_vec();
         search.stage = Stage::Grid(vec![], 0, false);
-        search.step(&matcher);
+        // (first at the places of its columns)
+        while matches!(search.stage, Stage::Grid(..)) {
+            search.step(&matcher);
+        }
         assert!(search.in_columns && matches!(search.stage, Stage::ArtScreen(..)));
         search.found.push(found(420.0, 420.0, 100.0));
         search.stage = Stage::ArtTries(vec![], 0);
-        search.step(&matcher);
+        // (a large oshi is looked for too)
+        while matches!(search.stage, Stage::ArtTries(..) | Stage::ArtScreen(..)) {
+            search.step(&matcher);
+        }
         search
     }
 
@@ -1358,6 +1430,65 @@ mod tests {
 
         // with none of them, there is nothing to tell that there is a section
         assert!(!search(&[]).in_columns);
+    }
+
+    /// A deck picture with a large oshi, and smaller cards at these places (x, y). Searched with only
+    /// the smaller cards found.
+    fn with_a_large_oshi(scale: f32, places: &[(f32, f32)]) -> Search {
+        use crate::matcher::tests::{blocks, matcher_of_arts};
+
+        let all: Vec<RgbImage> = (1..places.len() as u32 + 2)
+            .map(|seed| blocks(200, 280, seed))
+            .collect();
+        let mut index = matcher_of_arts(&all).index;
+        (index.entries[0].is_main, index.entries[0].max_amount) = (false, 1);
+        let matcher = Matcher::new(index);
+        let rects = std::iter::once(found(20.0, 20.0, 90.0 * scale).rect)
+            .chain(places.iter().map(|&(x, y)| found(x, y, 90.0).rect));
+        let mut page = RgbImage::from_pixel(900, 720, image::Rgb([240; 3]));
+        let mut cards = vec![];
+        for (entry, (card, rect)) in all.iter().zip(rects).enumerate() {
+            let small = image::imageops::thumbnail(card, rect.w as u32, rect.h as u32);
+            image::imageops::replace(&mut page, &small, rect.x as i64, rect.y as i64);
+            cards.push(Found {
+                entry,
+                rect,
+                ..found(0.0, 0.0, 90.0)
+            });
+        }
+        let mut search = Search::new(page);
+        search.found = cards.split_off(1);
+        search.stage = Stage::Grid(vec![], 0, false);
+        while !search.step(&matcher) && !matches!(search.stage, Stage::TurnedHypotheses(..)) {}
+        search
+    }
+
+    #[test]
+    fn an_oshi_much_larger_than_the_other_cards_is_found() {
+        let places: Vec<(f32, f32)> = (0..12)
+            .map(|i| ((i % 6) as f32, (i / 6) as f32))
+            .map(|(column, row)| (20.0 + column * 100.0, 360.0 + row * 150.0))
+            .collect();
+        for scale in [1.4, 1.63, 1.83, 2.0] {
+            let search = with_a_large_oshi(scale, &places);
+            assert!(search.in_columns);
+            let oshi = search.found().iter().find(|f| f.entry == 0);
+            let oshi = oshi.unwrap_or_else(|| panic!("no oshi of scale {scale}"));
+            let place = found(20.0, 20.0, 90.0 * scale).rect;
+            assert!(oshi.rect.iou(&place) > 0.7, "{:?}", oshi.rect);
+            assert_eq!(search.found().len(), 13);
+        }
+    }
+
+    #[test]
+    fn the_large_oshi_of_a_few_cards_is_kept() {
+        // a cheer next to the oshi, and two other cards: there is nothing to tell a grid
+        let places = [(220.0, 60.0), (20.0, 360.0), (120.0, 360.0)];
+        let search = with_a_large_oshi(1.63, &places);
+        assert!(!search.in_columns);
+        let mut entries: Vec<usize> = search.found().iter().map(|f| f.entry).collect();
+        entries.sort();
+        assert_eq!(entries, [0, 1, 2, 3]);
     }
 
     #[test]

@@ -1045,7 +1045,7 @@ fn found_cards(
     let rects: Vec<_> = found.iter().map(|f| f.rect).collect();
     // deck builders show their cards upright, and more than one: the labels next to cards
     // turned sideways, or next to a card alone, are something else (e.g. the cards of a photo,
-    // the case of a card)
+    // the case of a card), except a clear one in a screenshot
     let is_upright = (searched.turn, searched.pre_turn) == (Turn::Upright, Turn::Upright);
     let mut amounts = vec![None; rects.len()];
     let mut kept: Vec<usize> = (0..found.len()).collect();
@@ -1079,6 +1079,18 @@ fn found_cards(
             amounts = numbers;
             kept = cards;
         }
+    } else if let [card] = rects[..]
+        && is_upright
+        && !searched.as_taken
+        && !search.is_photo()
+    {
+        amounts = vec![match details {
+            Some(details) => {
+                let scale = details.width() as f32 / search.image().width() as f32;
+                labels::label_alone(details, &card.scaled(scale))
+            }
+            None => labels::label_alone(search.image(), &card),
+        }];
     }
     // (copies of a card in a photo, or tiles of a deck builder, are given a single printing, but
     // the ones partly under others can't be compared as a whole)

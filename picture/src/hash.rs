@@ -43,6 +43,13 @@ pub struct Entry {
     pub is_main: bool,
 }
 
+impl Entry {
+    /// It is an oshi: a deck has a single one.
+    pub(crate) fn is_oshi(&self) -> bool {
+        !self.is_main && self.max_amount <= 1
+    }
+}
+
 /// The hashes of all the illustrations of the card database.
 pub struct HashIndex {
     pub entries: Vec<Entry>,

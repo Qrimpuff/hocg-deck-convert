@@ -7,7 +7,7 @@ use crate::field::Fields;
 use crate::hash::{self, CardHasher, HashIndex, WORK_H, WORK_W};
 use crate::integral::Integral;
 use crate::partial::Artworks;
-use crate::rect::Rect;
+use crate::rect::{CARD_RATIO, Rect};
 use crate::whole::Illustration;
 use hocg_fan_sim_assets_model::{ArtHash, ImgHash};
 use std::sync::{Arc, OnceLock};
@@ -133,6 +133,8 @@ impl Found {
 pub struct Matcher {
     pub index: HashIndex,
     screen: Screen,
+    /// only the artworks of the oshis
+    oshi_screen: Screen,
     hasher: CardHasher,
     artworks: OnceLock<Arc<Artworks>>,
     wholes: OnceLock<Arc<Vec<Illustration>>>,
@@ -140,8 +142,13 @@ pub struct Matcher {
 
 impl Matcher {
     pub fn new(index: HashIndex) -> Self {
+        let is_oshi = |&&(_, i): &&(ArtHash, usize)| index.entries[i].is_oshi();
+        let oshis: Vec<ArtHash> = (index.arts.iter().filter(is_oshi))
+            .map(|(art, _)| *art)
+            .collect();
         Self {
             screen: Screen::new(&index.unique_arts),
+            oshi_screen: Screen::new(&oshis),
             index,
             hasher: CardHasher::new(),
             artworks: OnceLock::new(),
@@ -212,6 +219,11 @@ impl Matcher {
     /// The distance to the closest artwork.
     pub fn closest_art(&self, art: &ArtHash) -> Option<u32> {
         self.screen.closest(art)
+    }
+
+    /// The distance to the closest artwork of an oshi.
+    pub(crate) fn closest_oshi_art(&self, art: &ArtHash) -> Option<u32> {
+        self.oshi_screen.closest(art)
     }
 
     /// The closest of some illustrations: (distance, entry).
@@ -520,6 +532,15 @@ impl Matcher {
             if other.is_some_and(|d| d <= ART_ACCEPT && d + ART_MARGIN <= ad) {
                 return None;
             }
+            // (or it looks like it once the rectangle has the shape of a card: it can be on the
+            // label over a side of the card, or on something next to it)
+            if ad > ART_ACCEPT
+                && let Some(other) = self.try_art_of_shape(img, &rect)
+                && self.index.entries[other.entry].card_number
+                    != self.index.entries[entry].card_number
+            {
+                return Some(other);
+            }
             Some(ad)
         } else {
             None
@@ -560,6 +581,21 @@ impl Matcher {
             ART_ACCEPT
         };
         self.try_art_within(img, r, in_columns, max_dist)
+    }
+
+    /// Checks if a rectangle that is a bit too wide or too high is a card, for sure, by the hash of its
+    /// artwork: with the shape of a card, at its top.
+    fn try_art_of_shape(&self, img: &Integral, r: &Rect) -> Option<Found> {
+        let (w, h) = (r.h * CARD_RATIO, r.w / CARD_RATIO);
+        let of_height = Rect {
+            x: r.x + (r.w - w) / 2.0,
+            w,
+            ..*r
+        };
+        [of_height, Rect { h, ..*r }]
+            .into_iter()
+            .filter_map(|r| self.try_art_within(img, r, true, GRID_ART_ACCEPT))
+            .find(|f| !f.uncertain)
     }
 
     /// Checks if a place of a grid of cards is a card by the hash of its artwork: a farther one is
@@ -952,6 +988,35 @@ pub(crate) mod tests {
         let matcher = with_arts(vec![near(), far()], &[&img, &other]);
         let found = matcher.try_rect(&integral, whole, false).unwrap();
         assert_eq!(found.entry, 0);
+    }
+
+    #[test]
+    fn a_stretched_card_is_told_by_its_artwork() {
+        let (img, other) = (blocks(200, 280, 1), blocks(200, 280, 2));
+        let mut page = RgbImage::from_pixel(500, 500, image::Rgb([30; 3]));
+        image::imageops::replace(&mut page, &img, 100, 100);
+        let page = Integral::new(&page);
+        // a rectangle that ends at the label over the bottom of the card, where the whole card looks
+        // more like another one
+        let card = Rect::upright(100.0, 100.0, 200.0, 280.0);
+        let short = Rect { h: 225.0, ..card };
+        let whole = Rect::upright(0.0, 0.0, 200.0, 280.0);
+        let hash = |img, rect| CardHasher::new().hash(&Integral::new(img).crop(rect));
+        let seen = {
+            let mut cut = RgbImage::new(200, 225);
+            image::imageops::replace(&mut cut, &img, 0, 0);
+            hash_near(&cut, 130)
+        };
+        let entries = vec![
+            make_entry("hBP01-001", 0, CardRarity::Common, hash(&img, &whole)),
+            make_entry("hBP01-002", 0, CardRarity::Common, seen),
+        ];
+        let matcher = with_arts(entries, &[&img, &other]);
+        let found = matcher.try_art_of_shape(&page, &short).unwrap();
+        assert_eq!(found.entry, 0);
+        assert!(found.rect.iou(&card) > 0.95, "{:?}", found.rect);
+        let found = matcher.try_rect(&page, short, false);
+        assert!(found.is_none_or(|found| found.entry == 0));
     }
 
     #[test]
