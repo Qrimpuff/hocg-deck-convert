@@ -576,6 +576,7 @@ fn Form() -> Element {
                                 Some(DeckType::TabletopSim) => ImageOptions::deck_log(),
                                 Some(DeckType::ProxySheets) => ImageOptions::proxy_print(),
                                 Some(DeckType::PriceCheck) => ImageOptions::price_check(),
+                                Some(DeckType::DeckStats) => ImageOptions::holodelta(),
                                 Some(DeckType::Csv) => ImageOptions::card_details(),
                                 _ => ImageOptions::holodelta(),
                             };
@@ -761,6 +762,7 @@ pub fn ExportPage() -> Element {
                                 "oshipocket" => ImageOptions::holodelta(),
                                 "proxy_sheets" => ImageOptions::proxy_print(),
                                 "price_check" => ImageOptions::price_check(),
+                                "deck_stats" => ImageOptions::holodelta(),
                                 "csv" => ImageOptions::card_details(),
                                 _ => ImageOptions::holodelta(),
                             };
@@ -774,6 +776,7 @@ pub fn ExportPage() -> Element {
                                 "oshipocket" => Some(DeckType::OshiPocket),
                                 "proxy_sheets" => Some(DeckType::ProxySheets),
                                 "price_check" => Some(DeckType::PriceCheck),
+                                "deck_stats" => Some(DeckType::DeckStats),
                                 "csv" => Some(DeckType::Csv),
                                 _ => None,
                             };
@@ -788,6 +791,11 @@ pub fn ExportPage() -> Element {
                             value: "price_check",
                             selected: *export_format.read() == Some(DeckType::PriceCheck),
                             "Price check"
+                        }
+                        option {
+                            value: "deck_stats",
+                            selected: *export_format.read() == Some(DeckType::DeckStats),
+                            "Deck stats and test hands"
                         }
                         option {
                             value: "proxy_sheets",
@@ -863,6 +871,14 @@ pub fn ExportPage() -> Element {
                     prices: CARDS_PRICES.signal(),
                     price_service: PRICE_SERVICE.signal(),
                     show_price: SHOW_PRICE.signal(),
+                }
+            }
+            if *export_format.read() == Some(DeckType::DeckStats) {
+                deck_stats::Export {
+                    common_deck: COMMON_DECK.signal(),
+                    db: CARDS_DB.signal(),
+                    card_lang: PREVIEW_CARD_LANG.signal(),
+                    image_options: PREVIEW_IMAGE_OPTIONS.signal(),
                 }
             }
         }
