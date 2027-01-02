@@ -89,7 +89,7 @@ where
 
     // https://posthog.com/docs/data/events#default-properties
     let mut properties = json!({
-        "$current_url": window().location().href().ok(),
+        "$current_url": window().location().href().ok().map(without_fragment),
         "$host": window().location().hostname().ok(),
         "$pathname": window().location().pathname().ok(),
         "$raw_user_agent": window().navigator().user_agent().ok(),
@@ -177,6 +177,12 @@ pub fn track_error(message: &str) {
     track_event(EventType::Error, EventData { message });
 }
 
+/// The fragment can have a whole deck, see [`crate::sources::share_link`].
+fn without_fragment(mut url: String) -> String {
+    url.truncate(url.find('#').unwrap_or(url.len()));
+    url
+}
+
 fn no_tracking() -> bool {
     let Some(ls) = window().local_storage().ok().flatten() else {
         return false;
@@ -216,5 +222,17 @@ fn session_id() -> Option<String> {
         let new_session_id = uuid::Uuid::now_v7().to_string();
         ss.set_item(SESSION_ID_KEY, &new_session_id).ok()?;
         Some(new_session_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_are_tracked_without_their_fragment() {
+        let url = "https://qrimpuff.github.io/hocg-deck-convert/";
+        assert_eq!(without_fragment(format!("{url}#deck=1AQ")), url);
+        assert_eq!(without_fragment(url.into()), url);
     }
 }

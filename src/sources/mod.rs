@@ -29,6 +29,7 @@ pub mod picture;
 pub mod price_check;
 pub mod products;
 pub mod proxy_sheets;
+pub mod share_link;
 pub mod starter_decks;
 pub mod tabletop_sim;
 

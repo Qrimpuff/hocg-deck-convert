@@ -7,6 +7,7 @@ use crate::{
     IMPORT_FORMAT, PRICE_SERVICE, Page,
     components::{
         card::{Card, CardNavList},
+        share_link::CopyLinkButton,
         tooltip::Tooltip,
     },
     settings::SETTINGS,
@@ -265,6 +266,7 @@ pub fn DeckPreview(
         }
     };
 
+    let db_signal = db;
     let db = db.read();
 
     let prices = CARDS_PRICES.read();
@@ -356,6 +358,7 @@ pub fn DeckPreview(
                     }
                 }
             }
+            CopyLinkButton { common_deck, db: db_signal }
         }
         div { style: "--card-img-width: {SETTINGS.read().card_img_width}px", {preview} }
     }
