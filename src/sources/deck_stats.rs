@@ -474,6 +474,18 @@ fn StartingHand(
                             }
                         }
                         "Specific cards"
+                        // the picks are hidden when folded, but still highlighted in the test hands
+                        if !*show_cards.read() && !picked.is_empty() {
+                            span {
+                                class: "hand-odds-picked-count",
+                                "aria-label": "{picked.len()} selected",
+                                i {
+                                    class: "fa-solid fa-star",
+                                    "aria-hidden": "true",
+                                }
+                                "{picked.len()}"
+                            }
+                        }
                     }
                     if *show_cards.read() && !picked.is_empty() {
                         button {
