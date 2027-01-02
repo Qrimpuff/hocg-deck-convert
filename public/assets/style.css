@@ -466,6 +466,42 @@
     width: 100%;
 }
 
+/* edit deck: the numbers of the deck and the test hands */
+.deck-stats-toggle {
+    align-items: center;
+    display: inline-flex;
+    font-weight: 600;
+}
+
+.deck-stats-numbers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+    margin: 0.5rem 0 0.75rem;
+}
+
+.deck-stats-label {
+    color: var(--bulma-text-weak);
+    font-size: 0.75rem;
+}
+
+.deck-stats-number {
+    font-size: 1.25rem;
+    font-weight: 600;
+    line-height: 1.2;
+}
+
+.deck-stats .table.deck-stats-colors {
+    background-color: transparent;
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 0.25rem;
+}
+
+.deck-stats-title {
+    font-weight: 600;
+    margin-top: 0.75rem;
+}
+
 .changelog-dot {
     display: inline-block;
     width: 0.45rem;

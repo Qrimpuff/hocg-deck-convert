@@ -7,6 +7,7 @@ use crate::{
     IMPORT_FORMAT, PRICE_SERVICE, Page,
     components::{
         card::{Card, CardNavList},
+        deck_stats::DeckStatsPanel,
         tooltip::Tooltip,
     },
     settings::SETTINGS,
@@ -265,6 +266,7 @@ pub fn DeckPreview(
         }
     };
 
+    let db_signal = db;
     let db = db.read();
 
     let prices = CARDS_PRICES.read();
@@ -357,6 +359,16 @@ pub fn DeckPreview(
                 }
             }
         }
-        div { style: "--card-img-width: {SETTINGS.read().card_img_width}px", {preview} }
+        div { style: "--card-img-width: {SETTINGS.read().card_img_width}px",
+            if *is_edit.read() {
+                DeckStatsPanel {
+                    card_lang,
+                    image_options,
+                    db: db_signal,
+                    common_deck,
+                }
+            }
+            {preview}
+        }
     }
 }
