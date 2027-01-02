@@ -30,6 +30,7 @@ Not sure what kind of file you have? Use the **"I don't know..."** import option
 - Search and filter cards in English or Japanese by name, text, card type, color, bloom level, tag, rarity, release, or product/set.
 - Click any card to view its English and Japanese text, alternate arts and rarities, product and promo sources, official Q&As, store links, and price history.
 - Validate decks against game rules, or switch to **Pile of cards** mode to manage collections and custom proxy lists without deck structure limits.
+- Share a deck or card pile with **Copy link**: the link opens it in the app, no account needed.
 
 ![Deck builder and card browser](docs/images/edit-deck.png)
 

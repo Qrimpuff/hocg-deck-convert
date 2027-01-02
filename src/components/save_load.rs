@@ -25,6 +25,11 @@ const SAVE_DB_NAME: &str = "hocg-deck-convert";
 const SAVE_STORE_NAME: &str = "saved_decks";
 const AUTO_SAVE_KEY: &str = "hocg-deck-convert.auto_saved_deck";
 const AUTO_SAVE_DEBOUNCE_MS: u64 = 500;
+/// The deck last opened from a link (see [`SaveDeckOrPile::content_key`]).
+const OPENED_DECK_KEY: &str = "hocg-deck-convert.opened_deck";
+
+/// Changes when decks are saved from outside of the page, so it lists them again.
+static SAVED_DECKS_VERSION: GlobalSignal<u32> = Signal::global(|| 0);
 
 enum SavedResult {
     Ok(SaveData),
@@ -103,6 +108,36 @@ impl SaveDeckOrPile {
             SaveDeckOrPile::Deck(save_deck) => save_deck.name.as_ref(),
             SaveDeckOrPile::Pile(save_pile) => save_pile.name.as_ref(),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            SaveDeckOrPile::Deck(deck) => {
+                deck.oshi.is_none() && deck.main_deck.is_empty() && deck.cheer_deck.is_empty()
+            }
+            SaveDeckOrPile::Pile(pile) => pile.cards.is_empty(),
+        }
+    }
+
+    /// The same for decks with the same name and cards, in any order.
+    fn content_key(&self) -> String {
+        let sorted = |cards: &[SaveCard]| {
+            cards
+                .iter()
+                .map(|card| serde_json::to_string(card).unwrap_or_default())
+                .sorted()
+                .join(",")
+        };
+        let name = self.name().map_or("", |name| name.trim());
+        let lists = match self {
+            SaveDeckOrPile::Deck(deck) => vec![
+                sorted(deck.oshi.as_slice()),
+                sorted(&deck.main_deck),
+                sorted(&deck.cheer_deck),
+            ],
+            SaveDeckOrPile::Pile(pile) => vec![sorted(&pile.cards)],
+        };
+        format!("{} {name:?} {lists:?}", self.kind())
     }
 
     fn kind(&self) -> &'static str {
@@ -313,6 +348,71 @@ fn load_auto_saved_deck() -> Option<SaveData> {
     Some(save_data)
 }
 
+/// Adds the decks the user was working on to the saved decks, before the deck of a link replaces
+/// them: the current one, and the auto-saved one, which can be another one (e.g. from another tab).
+/// Skips the ones that are already saved, and a deck that was opened from a link and not changed.
+/// Returns whether a deck was added.
+pub async fn keep_replaced_decks(
+    current: SaveDeckOrPile,
+    new_deck: SaveDeckOrPile,
+) -> Result<bool, String> {
+    let new_key = new_deck.content_key();
+    let opened_key = window()
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|ls| ls.get_item(OPENED_DECK_KEY).ok().flatten());
+    let replaced = load_auto_saved_deck()
+        .map(|save| save.deck)
+        .into_iter()
+        .chain([current])
+        .map(|deck| (deck.content_key(), deck))
+        .filter(|(key, deck)| {
+            !deck.is_empty() && *key != new_key && Some(key) != opened_key.as_ref()
+        })
+        .unique_by(|(key, _)| key.clone())
+        .collect_vec();
+    if replaced.is_empty() {
+        return Ok(false);
+    }
+
+    let saved_keys = list_saved_decks()
+        .await?
+        .into_iter()
+        .filter_map(|save| match save {
+            SavedResult::Ok(save) => Some(save.deck.content_key()),
+            SavedResult::Err { .. } => None,
+        })
+        .collect_vec();
+    let mut added = false;
+    for (key, deck) in replaced {
+        if !saved_keys.contains(&key) {
+            save_deck(&SaveData::new(deck)).await?;
+            added = true;
+        }
+    }
+    if added {
+        *SAVED_DECKS_VERSION.write() += 1;
+    }
+    Ok(added)
+}
+
+/// Auto-saves a deck right away. One `from_link` is remembered as not being the work of the user,
+/// until it's changed.
+pub fn auto_save_opened_deck(deck: &DeckOrPile, from_link: bool, db: &CardsDatabase) {
+    let save = SaveData::from_deck_or_pile(deck.clone(), db);
+    let (Some(ls), Ok(json)) = (
+        window().local_storage().ok().flatten(),
+        serde_json::to_string(&save),
+    ) else {
+        return;
+    };
+    let _ = ls.set_item(AUTO_SAVE_KEY, &json);
+    if from_link {
+        let _ = ls.set_item(OPENED_DECK_KEY, &save.deck.content_key());
+    }
+}
+
 async fn open_save_db() -> Result<Rexie, String> {
     Rexie::builder(SAVE_DB_NAME)
         .version(1)
@@ -421,6 +521,7 @@ pub fn SaveLoadPage(mut common_deck: Signal<DeckOrPile>, db: Signal<CardsDatabas
     let mut container_ref = use_signal(|| None::<web_sys::Element>);
 
     use_effect(move || {
+        let _ = SAVED_DECKS_VERSION.read();
         spawn(async move {
             match list_saved_decks().await {
                 Ok(saves) => {

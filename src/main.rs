@@ -37,6 +37,7 @@ use crate::{
         changelog::{has_unseen_changes, show_changelog},
         modal_popup::ModalPopupStack,
         save_load::{SaveDeckOrPile, SaveLoadPage},
+        share_link::{self, ShareLinkNotice},
         tooltip::Tooltip,
     },
     sources::price_check::PriceCheckService,
@@ -168,8 +169,20 @@ async fn load_qnas_db() {
 fn App() -> Element {
     done_loading();
     use_hook(app_state::restore);
+    use_hook(share_link::restore_link);
     use_effect(app_state::save);
-    use_effect(|| app_state::apply_pending_deck(&CARDS_DB.read()));
+    use_effect(|| {
+        let db = CARDS_DB.read();
+        // first, so opening a link knows which deck it replaces
+        app_state::apply_pending_deck(&db);
+        share_link::open_pending_link(&db);
+    });
+    // a link followed while the app is already open
+    let _link_listener = use_signal(|| {
+        EventListener::new(&window(), "hashchange", |_| {
+            share_link::take_link_from_url()
+        })
+    });
 
     // Loads the cards, then again whenever the service worker finds a newer card database
     // after serving its cached copy.
@@ -298,11 +311,13 @@ fn App() -> Element {
                 div { class: "columns is-tablet",
                     div { class: "column is-two-fifths",
                         GlobalErrors { class: "is-hidden-tablet" }
+                        ShareLinkNotice { class: "is-hidden-tablet" }
 
                         Form {}
                     }
                     div { class: "column is-three-fifths",
                         GlobalErrors { class: "is-hidden-mobile" }
+                        ShareLinkNotice { class: "is-hidden-mobile" }
 
                         DeckPreview {
                             card_lang: PREVIEW_CARD_LANG.signal(),

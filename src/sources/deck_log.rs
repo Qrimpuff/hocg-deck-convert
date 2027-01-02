@@ -102,8 +102,11 @@ impl Deck {
             .send()
             .await
             .map_err(|_| "service unavailable")?;
+        if resp.status().is_server_error() {
+            return Err("service unavailable".into());
+        }
 
-        let content = resp.text().await.unwrap();
+        let content = resp.text().await.map_err(|_| "service unavailable")?;
         debug!("{:?}", content);
 
         let mut deck: Deck = serde_json::from_str(&content).map_err(|_| content)?;
@@ -209,10 +212,10 @@ impl Deck {
         })
     }
 
-    fn to_common_deck(value: Self, db: &CardsDatabase) -> CommonDeck {
+    pub fn to_common_deck(value: Self, db: &CardsDatabase) -> CommonDeck {
         CommonDeck {
             name: Some(value.title),
-            oshi: Some(Card::build_common_deck(value.p_list, db).swap_remove(0)),
+            oshi: Card::build_common_deck(value.p_list, db).into_iter().next(),
             main_deck: Card::build_common_deck(value.list, db),
             cheer_deck: Card::build_common_deck(value.sub_list, db),
         }
