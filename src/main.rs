@@ -577,6 +577,7 @@ fn Form() -> Element {
                                 Some(DeckType::ProxySheets) => ImageOptions::proxy_print(),
                                 Some(DeckType::PriceCheck) => ImageOptions::price_check(),
                                 Some(DeckType::Csv) => ImageOptions::card_details(),
+                                Some(DeckType::Picture) => ImageOptions::card_details(),
                                 _ => ImageOptions::holodelta(),
                             };
                         },
@@ -762,6 +763,7 @@ pub fn ExportPage() -> Element {
                                 "proxy_sheets" => ImageOptions::proxy_print(),
                                 "price_check" => ImageOptions::price_check(),
                                 "csv" => ImageOptions::card_details(),
+                                "picture" => ImageOptions::card_details(),
                                 _ => ImageOptions::holodelta(),
                             };
                             *export_format.write() = match ev.value().as_str() {
@@ -775,6 +777,7 @@ pub fn ExportPage() -> Element {
                                 "proxy_sheets" => Some(DeckType::ProxySheets),
                                 "price_check" => Some(DeckType::PriceCheck),
                                 "csv" => Some(DeckType::Csv),
+                                "picture" => Some(DeckType::Picture),
                                 _ => None,
                             };
                             *SHOW_PRICE.write() = *export_format.read() == Some(DeckType::PriceCheck);
@@ -793,6 +796,11 @@ pub fn ExportPage() -> Element {
                             value: "proxy_sheets",
                             selected: *export_format.read() == Some(DeckType::ProxySheets),
                             "Proxy sheets (PDF)"
+                        }
+                        option {
+                            value: "picture",
+                            selected: *export_format.read() == Some(DeckType::Picture),
+                            "Picture to share"
                         }
                         option {
                             value: "deck_log",
@@ -847,6 +855,9 @@ pub fn ExportPage() -> Element {
             }
             if *export_format.read() == Some(DeckType::ProxySheets) {
                 proxy_sheets::Export { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
+            }
+            if *export_format.read() == Some(DeckType::Picture) {
+                picture::Export { common_deck: COMMON_DECK.signal(), db: CARDS_DB.signal() }
             }
             if *export_format.read() == Some(DeckType::Csv) {
                 csv::Export {
