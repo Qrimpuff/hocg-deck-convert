@@ -753,6 +753,12 @@
     --picture-zoom: 1;
 }
 
+/* The picture of a deck to share. */
+.deck-picture {
+    display: block;
+    border-radius: 4px;
+}
+
 .picture-preview img {
     max-width: 100%;
     max-height: 70vh;
