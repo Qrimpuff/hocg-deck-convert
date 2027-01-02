@@ -56,6 +56,7 @@ Not sure what kind of file you have? Use the **"I don't know..."** import option
 
 - Check card and total deck prices on [Yuyu-tei](https://yuyu-tei.jp/top/hocg) (JPY) or [TCGplayer](https://www.tcgplayer.com/categories/trading-and-collectible-card-games/hololive-official-card-game) (USD), complete with price history charts for the deck and individual cards.
 - Convert every card in your deck to its lowest- or highest-priced printing in one click, optionally treat basic cheers as free, or open your list directly in **TCGplayer Mass Entry**.
+- Compare your deck with a saved collection to see which cards you're missing and what they cost.
 
 ![Price check and deck price history chart](docs/images/price-check.png)
 

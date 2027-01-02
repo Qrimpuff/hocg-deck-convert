@@ -14,7 +14,7 @@ use super::CardsDatabase;
 use crate::{
     CardLanguage, EventType, FREE_BASIC_CHEERS, PREVIEW_CARD_LANG,
     sources::{
-        DeckLike, DeckOrPile,
+        CommonCard, DeckLike, DeckOrPile,
         price_check::PriceCheckService::{TcgPlayer, Yuyutei},
     },
     track_event,
@@ -397,7 +397,13 @@ fn step_value(series: &[(i64, f64)], ts: i64) -> Option<f64> {
     count.checked_sub(1).map(|i| series[i].1)
 }
 
-fn tcgplayer_mass_entry_url(
+pub fn is_on_tcgplayer(card: &CommonCard, db: &CardsDatabase) -> bool {
+    card.card_illustration(db)
+        .and_then(|illustration| illustration.tcgplayer_product_ids.as_ref())
+        .is_some_and(|ids| !ids.is_empty())
+}
+
+pub fn tcgplayer_mass_entry_url(
     deck: &DeckOrPile,
     free_basic_cheers: bool,
     db: &CardsDatabase,
@@ -749,6 +755,17 @@ pub fn Export(
             }
         }
         if !common_deck.read().is_empty() {
+            crate::components::missing_cards::MissingCards {
+                common_deck,
+                db,
+                prices,
+                price_service,
+                has_prices,
+                loading,
+                load_prices: move |_| {
+                    spawn(price_check());
+                },
+            }
             crate::components::price_history::DeckPriceHistory {
                 chart_id: "deck-price-history".to_string(),
                 common_deck,
